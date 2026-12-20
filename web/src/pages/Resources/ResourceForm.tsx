@@ -3,38 +3,43 @@ import {
   ProFormSelect,
   ProFormText,
 } from "@ant-design/pro-components";
-import type { ReactNode } from "react";
 import { Alert } from "antd";
-import { canonicalId, validUserName } from "../../api/proxy";
-import { validCidr, validIp, type ResourceKind } from "../../api/routing";
+import { enums, schemas, type Schema } from "../../api/contract";
+import { canonicalId, validName } from "../../api/proxy";
+import {
+  validCidr,
+  validIp,
+  type ResourceKind,
+  type RoutingMutation,
+} from "../../api/routing";
+import { fieldRule } from "../../components/fieldRule";
 import { useMessages } from "../../hooks/useMessages";
 
-export interface ResourceFields {
+interface ResourceFields {
   name: string;
   cidr: string;
   ip: string;
   prefix_id: string;
-  family: "v4" | "v6";
+  family: Schema<"AddressFamily">;
 }
 export default function ResourceForm({
   kind,
   busy,
-  blocked,
-  notice,
   close,
   submit,
 }: {
   kind: ResourceKind;
   busy: boolean;
-  blocked: boolean;
-  notice: ReactNode;
   close: () => void;
-  submit: (values: ResourceFields) => Promise<boolean>;
+  submit: (
+    change: Extract<RoutingMutation, { name: string }>,
+  ) => Promise<boolean>;
 }) {
   const { t } = useMessages();
   return (
     <ModalForm<ResourceFields>
       open
+      disabled={busy}
       title={t("resources.register")}
       initialValues={{
         name: "",
@@ -45,8 +50,8 @@ export default function ResourceForm({
       }}
       modalProps={{
         destroyOnHidden: true,
-        onCancel: close,
-        maskClosable: false,
+        onCancel: () => !busy && close(),
+        mask: { closable: false },
         closable: !busy,
       }}
       submitter={{
@@ -54,12 +59,25 @@ export default function ResourceForm({
           submitText: t("users.save"),
           resetText: t("users.cancel"),
         },
-        submitButtonProps: { loading: busy, disabled: busy || blocked },
-        resetButtonProps: { disabled: busy, onClick: close },
+        submitButtonProps: { loading: busy, disabled: busy },
+        resetButtonProps: { disabled: busy },
       }}
-      onFinish={submit}
+      onFinish={({ name, cidr, ip, prefix_id, family }) => {
+        switch (kind) {
+          case "prefixes":
+            return submit({ action: "create_prefix", name, cidr });
+          case "addresses":
+            return submit({
+              action: "create_address",
+              name,
+              ip,
+              prefix_id: prefix_id || null,
+            });
+          case "pools":
+            return submit({ action: "create_pool", name, family });
+        }
+      }}
     >
-      {notice}
       <Alert
         type="info"
         showIcon
@@ -74,29 +92,23 @@ export default function ResourceForm({
       <ProFormText
         name="name"
         label={t("resources.name")}
-        fieldProps={{ maxLength: 128, disabled: busy, autoComplete: "off" }}
+        fieldProps={{ maxLength: schemas.Name.maxLength, autoComplete: "off" }}
         rules={[
-          { required: true, message: t("users.nameRule") },
-          {
-            validator: async (_, value) => {
-              if (value && !validUserName(value))
-                throw new Error(t("users.nameRule"));
-            },
-          },
+          { required: true, ...fieldRule(validName, t("users.nameRule")) },
         ]}
       />
       {kind === "prefixes" && (
         <ProFormText
           name="cidr"
           label={t("resources.cidr")}
-          fieldProps={{ maxLength: 49, disabled: busy, autoComplete: "off" }}
+          fieldProps={{
+            maxLength: schemas.RoutingCidr.maxLength,
+            autoComplete: "off",
+          }}
           rules={[
-            { required: true, message: t("resources.cidrRule") },
             {
-              validator: async (_, value) => {
-                if (value && !validCidr(value))
-                  throw new Error(t("resources.cidrRule"));
-              },
+              required: true,
+              ...fieldRule(validCidr, t("resources.cidrRule")),
             },
           ]}
         />
@@ -106,28 +118,23 @@ export default function ResourceForm({
           <ProFormText
             name="ip"
             label={t("resources.ip")}
-            fieldProps={{ maxLength: 45, disabled: busy, autoComplete: "off" }}
+            fieldProps={{ maxLength: 45, autoComplete: "off" }}
             rules={[
-              { required: true, message: t("resources.ipRule") },
-              {
-                validator: async (_, value) => {
-                  if (value && !validIp(value))
-                    throw new Error(t("resources.ipRule"));
-                },
-              },
+              { required: true, ...fieldRule(validIp, t("resources.ipRule")) },
             ]}
           />
           <ProFormText
             name="prefix_id"
             label={t("resources.prefixId")}
-            fieldProps={{ maxLength: 22, disabled: busy, autoComplete: "off" }}
+            fieldProps={{
+              maxLength: schemas.Id.maxLength,
+              autoComplete: "off",
+            }}
             rules={[
-              {
-                validator: async (_, value) => {
-                  if (value && !canonicalId(value))
-                    throw new Error(t("resources.idRule"));
-                },
-              },
+              fieldRule(
+                (value) => !value || canonicalId(value),
+                t("resources.idRule"),
+              ),
             ]}
           />
         </>
@@ -136,11 +143,10 @@ export default function ResourceForm({
         <ProFormSelect
           name="family"
           label={t("resources.family")}
-          disabled={busy}
-          options={[
-            { label: "IPv4", value: "v4" },
-            { label: "IPv6", value: "v6" },
-          ]}
+          options={enums.AddressFamily.map((value) => ({
+            value,
+            label: `IP${value}`,
+          }))}
           rules={[{ required: true }]}
         />
       )}

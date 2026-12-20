@@ -10,6 +10,7 @@ on:
       - "build.rs"
       - ".github/workflows/web.yml"
       - ".github/check_management_contract.mjs"
+      - ".github/check_management_contract.test.mjs"
   push:
     branches: ["main"]
     paths:
@@ -20,6 +21,7 @@ on:
       - "build.rs"
       - ".github/workflows/web.yml"
       - ".github/check_management_contract.mjs"
+      - ".github/check_management_contract.test.mjs"
   workflow_dispatch:
   workflow_call:
 
@@ -90,3 +92,7 @@ jobs:
           cargo run --quiet --no-default-features --features management --locked --bin vproxy -- manage api-spec > "$RUNNER_TEMP/management.openapi.json"
           cargo run --quiet --no-default-features --features management --locked --bin vproxy -- manage api-spec --automation > "$RUNNER_TEMP/users-read.openapi.json"
           node .github/check_management_contract.mjs "$RUNNER_TEMP/management.openapi.json" "$RUNNER_TEMP/users-read.openapi.json"
+          node web/tools/contract.mjs --check "$RUNNER_TEMP/management.openapi.json"
+          VPROXY_CONTRACT_SESSION="$RUNNER_TEMP/management.openapi.json" \
+          VPROXY_CONTRACT_AUTOMATION="$RUNNER_TEMP/users-read.openapi.json" \
+            node --test .github/check_management_contract.test.mjs

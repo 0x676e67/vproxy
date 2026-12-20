@@ -1,115 +1,154 @@
-//! Session/CSRF-only process-local maintenance. Admission pause is a separate
-//! durable action; no endpoint waits for or retries a forwarding drain.
+//! A drain identifies one process and one request. After cancellation the
+//! status route can still read that exact request without resubmitting it.
 
-use super::*;
-use crate::manage::{drain, policy::Coordinator, proxy, store};
 use axum::extract::{Path, rejection::PathRejection};
 
-pub(super) fn routes(state: Arc<AppState>) -> Router<Arc<AppState>> {
-    Router::new()
-        .route("/api/v1/proxy/runtime", get(status))
-        .route("/api/v1/proxy/runtime/drain", post(start))
-        .route(
-            "/api/v1/proxy/runtime/drains/{runtime_id}/{request_id}",
-            get(original),
-        )
-        .route_layer(middleware::from_fn_with_state(state, users::authenticated))
+use super::{
+    scope::{Executor, Scope},
+    *,
+};
+use crate::manage::{DrainRequestId, RuntimeId, drain, node::control::Query, store};
+
+pub(super) fn definition() -> OpenApiRouter<Arc<AppState>> {
+    OpenApiRouter::new()
+        .routes(routes!(proxy_runtime))
+        .routes(routes!(drain_proxy))
+        .routes(routes!(get_proxy_drain))
 }
 
-fn policy(state: &AppState) -> Result<Arc<Coordinator>, ApiError> {
-    state.policy.clone().ok_or_else(|| {
-        ApiError::new(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "management_upgrade_required",
-        )
-    })
+#[derive(Deserialize, utoipa::IntoParams)]
+struct Selection {
+    runtime_id: RuntimeId,
+    request_id: DrainRequestId,
 }
 
-fn no_query(uri: &Uri) -> Result<(), ApiError> {
-    if uri.query().is_some() {
-        return Err(ApiError::new(StatusCode::BAD_REQUEST, "invalid_query"));
-    }
-    Ok(())
+/// Read the node's proxy runtime
+///
+/// Read ownership, saved admission, durable publication and listener status
+/// together. An API-only node has no current runtime. Durable publication can
+/// describe an earlier process.
+#[utoipa::path(
+    get, path = "/runtime", tag = "Maintenance",
+    extensions(("x-vproxy-max-query-bytes" = json!(0))),
+    responses(
+        (status = 200, description = "Current admission and listener status.", body = drain::Status),
+        (status = 503, description = "Runtime status unavailable.", body = ErrorBody),
+    )
+)]
+async fn proxy_runtime(
+    scope: Scope,
+    Extension(actor): Extension<AdminId>,
+    _: NoQuery,
+) -> Result<Response, ApiError> {
+    status(scope, actor, None).await
 }
 
-pub(super) fn storage_error(error: io::Error) -> ApiError {
-    if let Some(error) = error
-        .get_ref()
-        .and_then(|error| error.downcast_ref::<drain::Error>())
-    {
-        return ApiError::new(StatusCode::CONFLICT, error.code());
-    }
-    if let Some(error) = error
-        .get_ref()
-        .and_then(|error| error.downcast_ref::<proxy::Error>())
-    {
-        return ApiError::new(
-            StatusCode::CONFLICT,
-            match error {
-                proxy::Error::RuntimeChanged => "proxy_runtime_changed",
-                proxy::Error::AlreadyDraining => "proxy_already_draining",
-                proxy::Error::Stopping => "proxy_runtime_stopping",
-            },
-        );
-    }
-    if let Some(error) = error
-        .get_ref()
-        .and_then(|error| error.downcast_ref::<store::admission::Error>())
-    {
-        return ApiError::new(StatusCode::SERVICE_UNAVAILABLE, error.code());
-    }
-    users::storage_error(error)
+/// Read the original process drain
+///
+/// Both IDs must match the original request. Drain history belongs to the
+/// original process. An unavailable record does not prove that the drain
+/// was rejected and must not trigger an automatic replacement request.
+#[utoipa::path(
+    get, path = "/runtime/drains/{runtime_id}/{request_id}", tag = "Maintenance",
+    params(Selection),
+    extensions(("x-vproxy-max-query-bytes" = json!(0))),
+    responses(
+        (status = 200, description = "The original accepted drain.", body = drain::Status),
+        (status = 404, description = "The original drain is unavailable.", body = ErrorBody),
+    )
+)]
+async fn get_proxy_drain(
+    scope: Scope,
+    Extension(actor): Extension<AdminId>,
+    path: Result<Path<Selection>, PathRejection>,
+    _: NoQuery,
+) -> Result<Response, ApiError> {
+    let Path(Selection {
+        runtime_id,
+        request_id,
+    }) = path.map_err(|_| invalid())?;
+    status(scope, actor, Some((runtime_id, request_id))).await
 }
 
 async fn status(
-    State(state): State<Arc<AppState>>,
-    Extension(users::Administrator(actor)): Extension<users::Administrator>,
-    uri: Uri,
+    scope: Scope,
+    actor: AdminId,
+    exact: Option<(RuntimeId, DrainRequestId)>,
 ) -> Result<Response, ApiError> {
-    no_query(&uri)?;
-    let value = policy(&state)?
-        .runtime_status(actor, None)
+    scope
+        .read(
+            exact,
+            async move |state, exact| {
+                state
+                    .policy
+                    .runtime_status(store::admission::Authority::Local(actor), exact)
+                    .await
+                    .map_err(policy_error)
+            },
+            |exact| match exact {
+                Some((runtime, request)) => Query::drain_status(runtime, request),
+                None => Query::runtime(),
+            },
+        )
         .await
-        .map_err(storage_error)?;
-    value.validate(&state.node.node_id).map_err(storage_error)?;
-    Ok(Json(value).into_response())
 }
 
-async fn original(
-    State(state): State<Arc<AppState>>,
-    Extension(users::Administrator(actor)): Extension<users::Administrator>,
-    path: Result<Path<(String, String)>, PathRejection>,
-    uri: Uri,
-) -> Result<Response, ApiError> {
-    no_query(&uri)?;
-    let Path((runtime_id, request_id)) =
-        path.map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "invalid_request"))?;
-    if !store::valid_id(&runtime_id) || !store::valid_id(&request_id) {
-        return Err(ApiError::new(StatusCode::BAD_REQUEST, "invalid_request"));
-    }
-    let value = policy(&state)?
-        .runtime_status(actor, Some((runtime_id, request_id)))
-        .await
-        .map_err(storage_error)?;
-    value.validate(&state.node.node_id).map_err(storage_error)?;
-    Ok(Json(value).into_response())
-}
-
-async fn start(
-    State(state): State<Arc<AppState>>,
-    Extension(users::Administrator(actor)): Extension<users::Administrator>,
+/// Accept one explicit drain of this runtime
+///
+/// Pause admission and confirm publication of that exact revision first.
+/// The server checks the caller, node, ownership epoch, policy and runtime.
+/// A registered target also requires its current registration revision.
+/// Draining closes listeners while admitted drivers finish. Management stays
+/// online. Restart explicitly to restore listeners. A lost reply leaves the
+/// outcome unknown. Read the original runtime_id and request_id without
+/// automatically posting again or assigning a new ID.
+#[utoipa::path(
+    post, path = "/runtime/drain", tag = "Maintenance",
+    request_body = drain::Request,
+    extensions(("x-vproxy-max-query-bytes" = json!(0))),
+    responses(
+        (status = 202, description = "Accepted. Inspect the original request to confirm completion.", body = drain::Status,
+            headers(("Location" = String, description = "Read this URL to check the original runtime and request, including after a disconnect."))),
+        (status = 400, description = "Invalid drain request.", body = ErrorBody),
+        (status = 409, description = "The runtime, admission, owner or revision changed.", body = ErrorBody),
+    )
+)]
+async fn drain_proxy(
+    scope: Scope,
+    Extension(actor): Extension<AdminId>,
     request: Request,
 ) -> Result<Response, ApiError> {
-    no_query(request.uri())?;
-    let input: drain::Request = json(request).await?;
-    if input.expected_node_id != state.node.node_id {
-        return Err(ApiError::new(StatusCode::CONFLICT, "target_mismatch"));
-    }
-    input.numbers().map_err(storage_error)?;
-    let value = policy(&state)?
-        .request_drain(actor, input)
-        .await
-        .map_err(storage_error)?;
-    value.validate(&state.node.node_id).map_err(storage_error)?;
-    Ok((StatusCode::ACCEPTED, Json(value)).into_response())
+    let (executor, input) = scope
+        .command(request, |input: &drain::Request| &input.expected_node_id)
+        .await?;
+    let lookup = format!(
+        "proxy/runtime/drains/{}/{}",
+        input.runtime_id, input.request_id
+    );
+    let (location, value) = match executor {
+        Executor::Local(policy) => (
+            format!("/api/v1/{lookup}"),
+            policy
+                .request_drain(actor, None, input)
+                .await
+                .map_err(policy_error)?,
+        ),
+        Executor::Target { service, revision } => (
+            format!("/api/v1/targets/{}/{lookup}", input.expected_node_id),
+            service
+                .drain_runtime(actor, revision, input)
+                .await
+                .map_err(targets::remote_error)?,
+        ),
+    };
+    Ok((
+        StatusCode::ACCEPTED,
+        [(header::LOCATION, location)],
+        Json(value),
+    )
+        .into_response())
+}
+
+fn invalid() -> ApiError {
+    ApiError::new(StatusCode::BAD_REQUEST, "invalid_request")
 }

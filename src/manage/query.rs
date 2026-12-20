@@ -6,16 +6,18 @@
 
 mod operations;
 
+use crate::access::{Name, UserId};
 use std::{
     io::{self, Write},
     time::Duration,
 };
 
 use super::{
+    api::pagination::{DEFAULT_LIMIT, MAX_LIMIT},
     client::{self as transport, Connection, ConnectionArgs},
     store,
-    user_search::{Mode, Query as Search},
-    views::{self, Page, User},
+    user_search::{Query as Search, Term, UserSearchCursor},
+    views::{Page, User},
 };
 use clap::Subcommand;
 
@@ -38,15 +40,19 @@ pub struct UsersArgs {
     connection: ConnectionArgs,
     /// Literal display-name substring, not a wildcard or an identity
     #[arg(long, conflicts_with = "id")]
-    name: Option<String>,
+    name: Option<Name>,
     /// Exact user ID, distinct from a display name
     #[arg(long, conflicts_with_all = ["name", "after"])]
-    id: Option<String>,
+    id: Option<UserId>,
     /// Continuation from the same listing or search with unchanged options
     #[arg(long)]
     after: Option<String>,
     /// Page size (1 to 50); this command never reads all pages automatically
-    #[arg(long, default_value_t = 25, value_parser = clap::value_parser!(u32).range(1..=50))]
+    #[arg(
+        long,
+        default_value_t = DEFAULT_LIMIT,
+        value_parser = clap::value_parser!(u32).range(1..=i64::from(MAX_LIMIT))
+    )]
     limit: u32,
     /// Include permanently deleted user metadata
     #[arg(long)]
@@ -56,12 +62,11 @@ pub struct UsersArgs {
 /// Validated fixed read, not an arbitrary request path or a mutation envelope.
 enum Read {
     List {
-        after: Option<String>,
-        limit: u32,
+        page: store::PageRequest<UserId>,
         include_deleted: bool,
     },
     Search(Search),
-    Operations(operations::Read),
+    Operations(operations::Command),
 }
 
 /// Validated public data only; arbitrary peer JSON is never printed directly.
@@ -69,138 +74,87 @@ enum Read {
 #[serde(untagged)]
 enum Response {
     Users(Page<User>),
+    Matches(Page<User, UserSearchCursor>),
     OperationContext(operations::Context),
     Operations(operations::Page),
-    Operation(views::Operation),
+    Operation(store::operations::Operation),
+}
+
+impl UsersArgs {
+    fn prepare(self) -> io::Result<Prepared> {
+        let filter = self.name.map(Term::name).or_else(|| self.id.map(Term::Id));
+        let read = match filter {
+            Some(term) => Read::Search(Search::new(
+                term,
+                self.include_deleted,
+                self.limit,
+                self.after,
+            )?),
+            None => Read::List {
+                page: store::PageRequest {
+                    after: self
+                        .after
+                        .map(|id| id.parse())
+                        .transpose()
+                        .map_err(|_| input("invalid user listing options"))?,
+                    limit: self.limit,
+                },
+                include_deleted: self.include_deleted,
+            },
+        };
+        Ok(Prepared {
+            connection: Connection::prepare(&self.connection)?,
+            read,
+        })
+    }
 }
 
 impl Read {
-    fn from_args(args: &UsersArgs) -> io::Result<Self> {
-        match (&args.name, &args.id) {
-            (Some(_), Some(_)) => Err(input("choose either --name or --id")),
-            (name, id) if name.is_some() || id.is_some() => {
-                let (mode, term) = match (name, id) {
-                    (Some(name), _) => (Mode::Name, name),
-                    (_, Some(id)) => (Mode::Id, id),
-                    _ => return Err(input("missing search input")),
-                };
-                Search::new(
-                    mode,
-                    term.clone(),
-                    args.include_deleted,
-                    args.limit,
-                    args.after.clone(),
-                )
-                .map(Self::Search)
-            }
-            _ => {
-                if !(1..=50).contains(&args.limit)
-                    || args.after.as_deref().is_some_and(|id| !store::valid_id(id))
-                {
-                    return Err(input("invalid user listing options"));
-                }
-                Ok(Self::List {
-                    after: args.after.clone(),
-                    limit: args.limit,
-                    include_deleted: args.include_deleted,
-                })
-            }
-        }
-    }
-
     /// Fixed resources only; no input can select a write or arbitrary route.
     fn path(&self) -> String {
-        let mut parameters = url::form_urlencoded::Serializer::new(String::new());
-        let (path, after, limit, include_deleted) = match self {
-            Self::List {
-                after,
-                limit,
-                include_deleted,
-            } => (
-                "/api/v1/proxy/users",
-                after.as_deref(),
-                *limit,
-                *include_deleted,
-            ),
-            Self::Search(query) => {
-                parameters.append_pair("mode", query.mode().as_str());
-                parameters.append_pair("q", query.q());
-                (
-                    "/api/v1/proxy/users/search",
-                    query.after(),
-                    query.limit(),
-                    query.include_deleted(),
-                )
-            }
-            Self::Operations(read) => return read.path(),
-        };
-        parameters.append_pair("limit", &limit.to_string());
-        parameters.append_pair(
-            "include_deleted",
-            if include_deleted { "true" } else { "false" },
-        );
-        if let Some(after) = after {
-            parameters.append_pair("after", after);
-        }
-        format!("{path}?{}", parameters.finish())
-    }
-
-    /// Check relationships as well as types before any response reaches stdout.
-    /// A search cursor is an observation, not independent proof of node identity.
-    fn validate_page(&self, page: &Page<User>) -> io::Result<()> {
-        let revision = views::revision(&page.revision)?;
-        let (limit, include_deleted, mut previous) = match self {
-            Self::List {
-                after,
-                limit,
-                include_deleted,
-            } => (*limit, *include_deleted, after.as_deref()),
-            Self::Search(query) => (query.limit(), query.include_deleted(), None),
-            Self::Operations(_) => return Err(response_error()),
-        };
-        if page.items.len() > limit as usize {
-            return Err(response_error());
-        }
-        for user in &page.items {
-            views::validate_user(user)?;
-            if views::revision(&user.revision)? > revision
-                || (!include_deleted && user.deleted)
-                || previous.is_some_and(|id| user.id.as_str() <= id)
-                || matches!(self, Self::Search(query) if !query.matches(&user.id, &user.name))
-            {
-                return Err(response_error());
-            }
-            previous = Some(&user.id);
-        }
-        if page.next_cursor.is_some() && page.items.len() != limit as usize {
-            return Err(response_error());
-        }
-        let first = page.items.first().map(|user| user.id.as_str());
-        let last = page.items.last().map(|user| user.id.as_str());
         match self {
-            Self::List { .. } => {
-                if let Some(cursor) = page.next_cursor.as_deref()
-                    && (Some(cursor) != last || !store::valid_id(cursor))
-                {
-                    return Err(response_error());
+            Self::List {
+                page,
+                include_deleted,
+            } => {
+                let mut parameters = url::form_urlencoded::Serializer::new(String::new());
+                parameters.append_pair("limit", &page.limit.to_string());
+                parameters.append_pair(
+                    "include_deleted",
+                    if *include_deleted { "true" } else { "false" },
+                );
+                if let Some(after) = &page.after {
+                    parameters.append_pair("after", after);
                 }
+                format!("/api/v1/proxy/users?{}", parameters.finish())
             }
-            Self::Search(query) => query
-                .check_page(revision, first, last, page.next_cursor.as_deref())
-                .map_err(|_| response_error())?,
-            Self::Operations(_) => return Err(response_error()),
+            Self::Search(query) => format!("/api/v1/proxy/users/search?{}", query.encode()),
+            Self::Operations(read) => read.path(),
         }
-        Ok(())
     }
 
     /// Decode the selected resource and check its relationships before output.
     fn decode(&self, bytes: &[u8]) -> io::Result<Response> {
-        if let Self::Operations(read) = self {
-            return read.decode(bytes);
+        match self {
+            Self::Operations(read) => read.decode(bytes),
+            Self::List {
+                page: request,
+                include_deleted,
+            } => {
+                let page: Page<User> =
+                    serde_json::from_slice(bytes).map_err(|_| response_error())?;
+                page.check_users(request, *include_deleted)
+                    .map_err(|_| response_error())?;
+                Ok(Response::Users(page))
+            }
+            Self::Search(query) => {
+                let page = serde_json::from_slice(bytes).map_err(|_| response_error())?;
+                query
+                    .check_page(&page, None)
+                    .map_err(|_| response_error())?;
+                Ok(Response::Matches(page))
+            }
         }
-        let page = serde_json::from_slice::<Page<User>>(bytes).map_err(|_| response_error())?;
-        self.validate_page(&page)?;
-        Ok(Response::Users(page))
     }
 }
 
@@ -210,20 +164,6 @@ struct Prepared {
     read: Read,
 }
 
-/// Finish all input and synchronous file checks before any socket is opened.
-fn prepare(args: UsersArgs) -> io::Result<Prepared> {
-    let read = Read::from_args(&args)?;
-    prepare_read(args.connection, read)
-}
-
-/// Resolve only validated reads. No synchronous input failure opens a socket.
-fn prepare_read(args: ConnectionArgs, read: Read) -> io::Result<Prepared> {
-    Ok(Prepared {
-        connection: Connection::prepare(args)?,
-        read,
-    })
-}
-
 /// Query once, then write one JSON document. Errors never print an HTTP body.
 ///
 /// Network and response waits share ten seconds. The runtime allows five more
@@ -231,11 +171,11 @@ fn prepare_read(args: ConnectionArgs, read: Read) -> io::Result<Prepared> {
 /// This is not a hard whole-process deadline or a blocking-thread kill facility.
 pub(super) fn run(command: Command) -> io::Result<()> {
     let prepared = match command {
-        Command::Users(args) => prepare(args)?,
-        Command::Operations(command) => {
-            let (connection, read) = operations::Read::from_command(command)?;
-            prepare_read(connection, Read::Operations(read))?
-        }
+        Command::Users(args) => args.prepare()?,
+        Command::Operations(command) => Prepared {
+            connection: Connection::prepare(command.connection())?,
+            read: Read::Operations(command),
+        },
     };
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -274,4 +214,28 @@ async fn request(prepared: Prepared, budget: Duration) -> io::Result<Response> {
     let bytes =
         transport::request(connection, transport::Request::Get(read.path()), budget).await?;
     read.decode(&bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_missing_cursor_cannot_end_a_full_page() -> io::Result<()> {
+        let read = Read::List {
+            page: store::PageRequest {
+                after: None,
+                limit: 1,
+            },
+            include_deleted: false,
+        };
+        let mut page = serde_json::json!({
+            "revision": "1",
+            "items": crate::access::tests::policy(1, 1).users,
+        });
+        assert!(read.decode(&serde_json::to_vec(&page)?).is_err());
+        page["next_cursor"] = serde_json::Value::Null;
+        read.decode(&serde_json::to_vec(&page)?)?;
+        Ok(())
+    }
 }

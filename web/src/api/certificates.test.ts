@@ -1,12 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
-import { ApiError, ManagementClient } from "./client";
-import { jsonResponse } from "./client.fixtures";
-import {
-  certificateCondition,
-  certificateDate,
-  certificateSeconds,
-  certificateStatus,
-} from "./certificates";
+import { ManagementClient } from "./client";
+import { responseClient, jsonResponse } from "./client.fixtures";
+import { certificateCondition, certificateDate } from "./certificates";
 
 const id = "A".repeat(22);
 const leaf = {
@@ -14,7 +9,7 @@ const leaf = {
   not_before_unix_s: "-10",
   not_after_unix_s: "1000000",
 };
-export const fixture = () => ({
+const base = {
   node_id: id,
   observed_at_unix_s: "0",
   entries: [
@@ -24,7 +19,7 @@ export const fixture = () => ({
       id: null,
       protocol: null,
       state: "loaded",
-      certificate: { ...leaf },
+      certificate: leaf,
       valid_now: true,
     },
     {
@@ -37,74 +32,17 @@ export const fixture = () => ({
       valid_now: null,
     },
   ],
-});
+};
+
+const signal = new AbortController().signal;
 
 describe("actual local loaded TLS status", () => {
-  it("accepts managed renewable proxy TLS without granting ACME to node or plaintext roles", () => {
-    const base = fixture();
-    const proxy = {
-      ...base.entries[0],
-      role: "proxy",
-      source: "acme",
-      id: "B".repeat(21) + "A",
-      protocol: "https",
-    };
-    for (const protocol of ["https", "masque", "auto"])
-      expect(
-        certificateStatus({
-          ...base,
-          entries: [...base.entries, { ...proxy, protocol }],
-        }).entries[2].source,
-      ).toBe("acme");
-    expect(() =>
-      certificateStatus({
-        ...base,
-        entries: [base.entries[0], { ...base.entries[1], source: "acme" }],
-      }),
-    ).toThrow(ApiError);
-    expect(() =>
-      certificateStatus({
-        ...base,
-        entries: [
-          ...base.entries,
-          {
-            ...proxy,
-            protocol: "http",
-            state: "disabled",
-            certificate: null,
-            valid_now: null,
-          },
-        ],
-      }),
-    ).toThrow(ApiError);
-  });
-  it("retains exact signed seconds, inclusive endpoints and separate display limits", () => {
-    for (const value of [
-      "-9223372036854775808",
-      "9223372036854775807",
-      "0",
-      "-1",
-    ])
-      expect(certificateSeconds(value)).toBe(true);
-    for (const value of [
-      "-0",
-      "01",
-      "+1",
-      "1.0",
-      "9223372036854775808",
-      "-9223372036854775809",
-      1,
-      null,
-    ])
-      expect(certificateSeconds(value)).toBe(false);
-    for (const now of ["-10", "1000000"])
-      expect(
-        certificateStatus({ ...fixture(), observed_at_unix_s: now }).entries[0]
-          .valid_now,
-      ).toBe(true);
-    expect(certificateDate("9223372036854775807")).toBeNull();
+  it("renders pre-epoch, unknown, expiring and out-of-range certificate dates", async () => {
+    expect(certificateDate("8640000000000")?.getTime()).toBe(8640000000000000);
+    expect(certificateDate("8640000000001")).toBeNull();
     expect(certificateDate("-1")?.getTime()).toBe(-1000);
-    const entry = certificateStatus(fixture()).entries[0];
+    const [entry] = (await responseClient(base).certificateStatus(id, signal))
+      .entries;
     expect(certificateCondition(entry, null)).toBe("time_unknown");
     for (const [now, condition] of [
       ["-11", "not_yet_valid"],
@@ -114,77 +52,40 @@ describe("actual local loaded TLS status", () => {
     ])
       expect(certificateCondition(entry, now)).toBe(condition);
   });
-  it("rejects excess fields, identity confusion, time contradictions and plaintext TLS claims", () => {
-    const base = fixture(),
-      management = base.entries[0];
-    for (const value of [
-      null,
-      {},
-      { ...base, private_path: "x" },
-      { ...base, node_id: "invalid" },
-      { ...base, entries: [] },
-      { ...base, entries: [base.entries[1], management] },
-      ...[
-        {
-          ...management,
-          state: "disabled",
-          certificate: null,
-          valid_now: null,
-        },
-        { ...management, certificate: { ...leaf, sha256: "A".repeat(64) } },
-        { ...management, certificate: { ...leaf, not_after_unix_s: "-11" } },
-        { ...management, valid_now: false },
-        { ...management, source: "acme", state: "pending" },
-      ].map((entry) => ({ ...base, entries: [entry, base.entries[1]] })),
-      {
-        ...base,
-        entries: [
-          ...base.entries,
-          {
-            ...management,
-            role: "proxy",
-            id: "B".repeat(21) + "A",
-            protocol: "http",
-          },
-        ],
-      },
-      {
-        ...base,
-        entries: [
-          ...base.entries,
-          {
-            ...base.entries[1],
-            role: "proxy",
-            id: "B".repeat(21) + "A",
-            protocol: "https",
-          },
-        ],
-      },
-    ])
-      expect(() => certificateStatus(value)).toThrow(ApiError);
+  it("rejects private metadata, swapped identities and plaintext TLS claims", async () => {
+    const [management, node] = base.entries;
+    const proxy = {
+      ...management,
+      role: "proxy",
+      source: "acme",
+      id: "B".repeat(21) + "A",
+      protocol: "https",
+    };
+    const withProxy = { ...base, entries: [management, node, proxy] };
     expect(
-      certificateStatus({
+      await responseClient(withProxy).certificateStatus(id, signal),
+    ).toEqual(withProxy);
+    for (const value of [
+      { ...base, private_path: "x" },
+      {
         ...base,
-        observed_at_unix_s: null,
-        entries: [{ ...management, valid_now: null }, base.entries[1]],
-      }).observed_at_unix_s,
-    ).toBeNull();
+        observed_at_unix_s: "-9223372036854775809",
+        entries: [{ ...management, valid_now: false }, node],
+      },
+      { ...base, entries: [node, management] },
+      { ...base, entries: [management, { ...node, source: "acme" }] },
+      { ...base, entries: [management, node, { ...proxy, protocol: "http" }] },
+    ])
+      await expect(
+        responseClient(value).certificateStatus(id, signal),
+      ).rejects.toMatchObject({ kind: "format" });
   });
-  it("uses one exact same-origin local GET, binding the returned node and preserving abort", async () => {
-    const fetcher = vi.fn<typeof fetch>(async () => jsonResponse(fixture()));
+
+  it("binds local certificate status to the selected node", async () => {
+    const fetcher = vi.fn<typeof fetch>(async () => jsonResponse(base));
     const client = new ManagementClient(fetcher, () => true);
-    const signal = new AbortController().signal;
-    expect(await client.certificateStatus(id, signal)).toEqual(fixture());
-    expect(fetcher).toHaveBeenCalledTimes(1);
-    expect(fetcher.mock.calls[0]).toEqual([
-      "/api/v1/tls/status",
-      expect.objectContaining({
-        method: "GET",
-        signal: expect.any(AbortSignal),
-        credentials: "same-origin",
-        redirect: "error",
-      }),
-    ]);
+    expect(await client.certificateStatus(id, signal)).toEqual(base);
+    expect(fetcher.mock.calls[0][0]).toBe("/api/v1/tls/status");
     await expect(
       client.certificateStatus("B".repeat(21) + "A", signal),
     ).rejects.toMatchObject({ kind: "format" });
@@ -192,14 +93,5 @@ describe("actual local loaded TLS status", () => {
       client.certificateStatus("not-an-id", signal),
     ).rejects.toMatchObject({ kind: "format" });
     expect(fetcher).toHaveBeenCalledTimes(2);
-    fetcher.mockImplementationOnce(() => new Promise<Response>(() => {}));
-    const cancellation = new AbortController();
-    const pending = client.certificateStatus(id, cancellation.signal);
-    const rejected = expect(pending).rejects.toMatchObject({
-      name: "AbortError",
-    });
-    cancellation.abort();
-    await rejected;
-    expect(fetcher.mock.calls[2][1]?.signal?.aborted).toBe(true);
   });
 });

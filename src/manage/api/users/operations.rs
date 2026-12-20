@@ -2,92 +2,18 @@
 //! every store snapshot rechecks the administrator or current machine key.
 
 use super::*;
-use crate::manage::store::operations::{
-    self, Caller, Operation, State as OperationState, UserChange,
+use crate::manage::{
+    OperationId,
+    changes::Input,
+    store::operations::{self, Caller, Context, Operation},
 };
 
-pub(super) fn routes() -> Router<Arc<AppState>> {
-    Router::new()
-        .route("/api/v1/proxy/user-operations", get(list).post(reserve))
-        .route("/api/v1/proxy/user-operations/context", get(context))
-        .route("/api/v1/proxy/user-operations/{id}", get(find))
-        .route("/api/v1/proxy/user-operations/{id}/execute", post(execute))
-}
-
-/// Revisions stay lossless decimal strings, with the actual actor supplied only
-/// by authentication middleware. No credential mutation or client-selected ID can
-/// enter a reservation through this vocabulary.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Input {
-    #[serde(default, deserialize_with = "node_binding")]
-    expected_node_id: Option<String>,
-    expected_revision: String,
-    expected_epoch: String,
-    change: UserChange,
-}
-
-impl Input {
-    fn into_store(self) -> Result<operations::Input, ApiError> {
-        if self
-            .expected_node_id
-            .as_deref()
-            .is_some_and(|id| !store::valid_id(id))
-        {
-            return Err(ApiError::new(StatusCode::BAD_REQUEST, "invalid_operation"));
-        }
-        Ok(operations::Input {
-            expected_node_id: self.expected_node_id,
-            expected_revision: revision(&self.expected_revision)?,
-            expected_epoch: revision(&self.expected_epoch)?,
-            change: self.change,
-        })
-    }
-}
-
-/// Missing keeps legacy clients compatible; a present null is not a binding.
-fn node_binding<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Option<String>, D::Error> {
-    String::deserialize(deserializer).map(Some)
-}
-
-/// A historical, non-secret result; Saved deliberately says nothing about the
-/// current running proxy or later edits. Input names and secrets are not stored
-/// in, or reconstructed by, these responses.
-#[derive(Serialize)]
-struct View {
-    id: String,
-    node_id: String,
-    sequence: String,
-    expected_revision: String,
-    expected_epoch: String,
-    action: String,
-    user_id: Option<String>,
-    state: &'static str,
-    saved_revision: Option<String>,
-    rejection: Option<String>,
-}
-
-impl From<Operation> for View {
-    fn from(operation: Operation) -> Self {
-        Self {
-            id: operation.id,
-            node_id: operation.node_id,
-            sequence: operation.sequence.to_string(),
-            expected_revision: operation.expected_revision.to_string(),
-            expected_epoch: operation.expected_epoch.to_string(),
-            action: operation.action.to_string(),
-            user_id: operation.user_id,
-            state: match operation.state {
-                OperationState::Reserved => "reserved",
-                OperationState::Saved => "saved",
-                OperationState::Rejected => "rejected",
-            },
-            saved_revision: operation.saved_revision.map(|value| value.to_string()),
-            rejection: operation.rejection.map(|value| value.to_string()),
-        }
-    }
+pub(super) fn definition() -> OpenApiRouter<Arc<AppState>> {
+    OpenApiRouter::new()
+        .routes(routes!(list_user_operations, reserve_user_operation))
+        .routes(routes!(user_operation_context))
+        .routes(routes!(get_user_operation))
+        .routes(routes!(execute_user_operation))
 }
 
 fn storage(error: io::Error) -> ApiError {
@@ -96,7 +22,6 @@ fn storage(error: io::Error) -> ApiError {
         .and_then(|error| error.downcast_ref::<operations::Error>())
     {
         let status = match known {
-            operations::Error::UpgradeRequired => StatusCode::SERVICE_UNAVAILABLE,
             operations::Error::InvalidOperation => StatusCode::BAD_REQUEST,
             operations::Error::NotQueryable => StatusCode::NOT_FOUND,
             operations::Error::Conflict | operations::Error::Capacity => StatusCode::CONFLICT,
@@ -107,153 +32,157 @@ fn storage(error: io::Error) -> ApiError {
     automation::storage_error(error)
 }
 
-fn caller(
-    administrator: Option<Extension<Administrator>>,
-    key: Option<Extension<automation::Key>>,
-) -> Result<Caller, ApiError> {
-    match (administrator, key) {
-        (Some(Extension(Administrator(id))), None) => Ok(Caller::Administrator(id)),
-        (None, Some(Extension(key))) => Ok(Caller::Automation(key)),
-        _ => Err(ApiError::authentication_required()),
+/// Authentication middleware installs exactly one caller. The store checks
+/// its current authority inside the snapshot that reads or writes the result.
+impl axum::extract::FromRequestParts<Arc<AppState>> for Caller {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        _: &Arc<AppState>,
+    ) -> Result<Self, Self::Rejection> {
+        let administrator = parts.extensions.remove::<AdminId>();
+        let key = parts.extensions.remove::<automation::Key>();
+        match (administrator, key) {
+            (Some(id), None) => Ok(Self::Administrator(id)),
+            (None, Some(key)) => Ok(Self::Automation(key)),
+            _ => Err(ApiError::authentication_required()),
+        }
     }
 }
 
-/// One authenticated snapshot for preparing a reservation, not a reusable
-/// authorization. Reserve and execute recheck caller, ownership and revision.
-async fn context(
+/// Read one local user-operation context snapshot
+///
+/// Requires an administrator session or a users:write key. Read node ID,
+/// policy revision, ownership epoch and local authority together. Local
+/// writes are blocked when local is false. Reserve and execute recheck the
+/// caller, ownership and revision. Unknown query fields are rejected.
+#[utoipa::path(
+    get, path = "/api/v1/proxy/user-operations/context", tag = "User operations",
+    extensions(("x-vproxy-max-query-bytes" = json!(0))),
+    responses(
+        (status = 200, description = "Current node, policy and ownership.", body = Context),
+    )
+)]
+async fn user_operation_context(
     State(state): State<Arc<AppState>>,
-    administrator: Option<Extension<Administrator>>,
-    key: Option<Extension<automation::Key>>,
-    uri: Uri,
-) -> Result<Response, ApiError> {
-    let caller = caller(administrator, key)?;
-    if uri.query().is_some_and(|query| !query.is_empty()) {
-        return Err(ApiError::new(StatusCode::BAD_REQUEST, "invalid_query"));
-    }
-    let context = coordinator(&state)?
+    caller: Caller,
+    _: NoQuery,
+) -> Result<Json<Context>, ApiError> {
+    let context = state
+        .policy
         .read(move |directory| operations::context(directory, &caller))
         .await
         .map_err(storage)?;
-    #[derive(Serialize)]
-    struct Context {
-        node_id: String,
-        policy_revision: String,
-        expected_epoch: String,
-        local: bool,
-    }
-    Ok(Json(Context {
-        node_id: context.node_id,
-        policy_revision: context.policy_revision.to_string(),
-        expected_epoch: context.expected_epoch.to_string(),
-        local: context.local,
-    })
-    .into_response())
+    Ok(Json(context))
 }
 
-async fn reserve(
+/// Reserve a local user operation identity
+///
+/// Requires an administrator session or a users:write key. The server checks
+/// the node, local ownership, epoch and policy revision before assigning a
+/// caller-bound ID. The reservation binds one validated user edit without
+/// changing policy. Credentials are excluded. If the response is lost, inspect
+/// history. Never guess the ID from the latest row or automatically resubmit.
+#[utoipa::path(
+    post, path = "/api/v1/proxy/user-operations", tag = "User operations",
+    responses(
+        (status = 201, description = "Reservation awaiting execution.", body = ref("#/components/schemas/OperationReserved")),
+    )
+)]
+async fn reserve_user_operation(
     State(state): State<Arc<AppState>>,
-    administrator: Option<Extension<Administrator>>,
-    key: Option<Extension<automation::Key>>,
-    request: Request,
-) -> Result<Response, ApiError> {
-    let actor = caller(administrator, key)?;
-    let input = json::<Input>(request).await?.into_store()?;
-    let operation = coordinator(&state)?
-        .reserve_user_operation(actor, input)
+    caller: Caller,
+    body::Json(input): body::Json<Input<store::UserChange>>,
+) -> Result<(StatusCode, Json<Operation>), ApiError> {
+    let operation = state
+        .policy
+        .reserve_user_operation(caller, input)
         .await
         .map_err(storage)?;
-    Ok((StatusCode::CREATED, Json(View::from(operation))).into_response())
+    Ok((StatusCode::CREATED, Json(operation)))
 }
 
-async fn execute(
+/// Execute one matching reserved user operation
+///
+/// Requires an administrator session or a users:write key. Supply the same
+/// change, revision, epoch and node used to reserve this ID. Each call checks
+/// the current caller, node and binding. A matching terminal replay returns
+/// history without changing policy. A new decision commits the change and its
+/// saved record together, or records rejection. A publication failure can
+/// follow a saved commit. After an error, timeout or disconnect, read this
+/// exact ID. Do not automatically execute again.
+#[utoipa::path(
+    post, path = "/api/v1/proxy/user-operations/{id}/execute", tag = "User operations",
+    responses(
+        (status = 200, description = "Read result.state for saved or rejected. Saved alone does not confirm runtime application.", body = ref("#/components/schemas/OperationTerminal")),
+    )
+)]
+async fn execute_user_operation(
     State(state): State<Arc<AppState>>,
-    administrator: Option<Extension<Administrator>>,
-    key: Option<Extension<automation::Key>>,
-    path: Result<Path<String>, PathRejection>,
-    request: Request,
-) -> Result<Response, ApiError> {
-    let actor = caller(administrator, key)?;
-    let id = resource_id(path)?;
-    let input = json::<Input>(request).await?.into_store()?;
-    let operation = coordinator(&state)?
-        .execute_user_operation(actor, id, input)
+    caller: Caller,
+    ResourcePath(id): ResourcePath<OperationId>,
+    body::Json(input): body::Json<Input<store::UserChange>>,
+) -> Result<Json<Operation>, ApiError> {
+    let operation = state
+        .policy
+        .execute_user_operation(caller, id, input)
         .await
         .map_err(storage)?;
-    Ok(Json(View::from(operation)).into_response())
+    Ok(Json(operation))
 }
 
-async fn find(
+/// Read an exact local user operation result
+///
+/// Requires an administrator session or a users:write key. The server checks
+/// current authority and only returns this caller's retained record, even
+/// after an ownership change. A rotated key retains the principal's history.
+/// A missing, pruned or inaccessible ID returns operation_not_queryable and
+/// does not justify a replacement write. No edit or secret is reconstructed.
+#[utoipa::path(
+    get, path = "/api/v1/proxy/user-operations/{id}", tag = "User operations",
+    responses(
+        (status = 200, description = "Exact retained reserved, saved or rejected record.", body = Operation),
+    )
+)]
+async fn get_user_operation(
     State(state): State<Arc<AppState>>,
-    administrator: Option<Extension<Administrator>>,
-    key: Option<Extension<automation::Key>>,
-    path: Result<Path<String>, PathRejection>,
-) -> Result<Response, ApiError> {
-    let actor = caller(administrator, key)?;
-    let id = resource_id(path)?;
-    let operation = coordinator(&state)?
-        .read(move |directory| match &actor {
-            Caller::Administrator(administrator) => operations::get(directory, administrator, &id),
-            Caller::Automation(_) => operations::get_as(directory, &actor, &id),
-        })
+    caller: Caller,
+    ResourcePath(id): ResourcePath<OperationId>,
+) -> Result<Json<Operation>, ApiError> {
+    let operation = state
+        .policy
+        .read(move |directory| operations::get(directory, &caller, &id))
         .await
         .map_err(storage)?;
-    Ok(Json(View::from(operation)).into_response())
+    Ok(Json(operation))
 }
 
-/// List only the authenticated caller's bounded records in descending durable
-/// sequence order. The cursor is an exclusive sequence bound, never a claim
-/// that the newest record belongs to a previously lost browser request.
-async fn list(
+/// Read this caller's local operation history
+///
+/// Requires an administrator session or a users:write key. Records are ordered
+/// by descending sequence. Pass next_cursor unchanged as the exclusive before
+/// bound. Invalid, unknown or duplicate query fields return invalid_pagination.
+/// Retention includes reservations and is bounded to 256 records per caller
+/// and 4096 per node. The latest record cannot identify a lost request.
+#[utoipa::path(
+    get, path = "/api/v1/proxy/user-operations", tag = "User operations",
+    params(pagination::History),
+    extensions(("x-vproxy-max-query-bytes" = json!(pagination::MAX_QUERY_BYTES))),
+    responses(
+        (status = 200, description = "Retained records without the original payload or a policy snapshot.", body = operations::Page),
+    )
+)]
+async fn list_user_operations(
     State(state): State<Arc<AppState>>,
-    administrator: Option<Extension<Administrator>>,
-    key: Option<Extension<automation::Key>>,
+    caller: Caller,
     uri: Uri,
-) -> Result<Response, ApiError> {
-    let actor = caller(administrator, key)?;
-    let (before, limit) = pagination(&uri)?;
-    let page = coordinator(&state)?
-        .read(move |directory| match &actor {
-            Caller::Administrator(administrator) => {
-                operations::list(directory, administrator, before, limit)
-            }
-            Caller::Automation(_) => operations::list_as(directory, &actor, before, limit),
-        })
+) -> Result<Json<operations::Page>, ApiError> {
+    let (before, limit) = pagination::history(&uri)?;
+    let page = state
+        .policy
+        .read(move |directory| operations::list(directory, &caller, before, limit))
         .await
         .map_err(storage)?;
-    #[derive(Serialize)]
-    struct Page {
-        items: Vec<View>,
-        next_cursor: Option<String>,
-    }
-    Ok(Json(Page {
-        items: page.items.into_iter().map(View::from).collect(),
-        next_cursor: page.next_cursor.map(|value| value.to_string()),
-    })
-    .into_response())
-}
-
-fn pagination(uri: &Uri) -> Result<(Option<u64>, u32), ApiError> {
-    let invalid = || ApiError::new(StatusCode::BAD_REQUEST, "invalid_pagination");
-    let query = uri.query().unwrap_or_default();
-    if query.len() > 1024 {
-        return Err(invalid());
-    }
-    let mut before = None;
-    let mut limit = None;
-    for (key, value) in url::form_urlencoded::parse(query.as_bytes()) {
-        match key.as_ref() {
-            "before" if before.is_none() => before = Some(revision(&value)?),
-            "limit" if limit.is_none() => {
-                let parsed = revision(&value)?;
-                limit = Some(
-                    u32::try_from(parsed)
-                        .ok()
-                        .filter(|n| *n <= 50)
-                        .ok_or_else(invalid)?,
-                );
-            }
-            _ => return Err(invalid()),
-        }
-    }
-    Ok((before, limit.unwrap_or(25)))
+    Ok(Json(page))
 }

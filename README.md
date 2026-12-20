@@ -45,7 +45,7 @@ Options:
   -V, --version  Print version
 ```
 
-This help is for the default proxy build. Builds with `management` or `web-ui`
+This help is for the default Linux proxy build. Builds with `management` or `web-ui`
 also provide `vproxy manage`. See [Web Management](#web-management) below.
 
 ## Installation
@@ -81,7 +81,7 @@ cargo install vproxy
 - Docker
 
 ```bash
-docker run --rm -it -p 127.0.0.1:8100:8100 ghcr.io/0x676e67/vproxy:latest run http
+docker run --rm -it -p 127.0.0.1:8100:8100 ghcr.io/0x676e67/vproxy:latest run --bind 0.0.0.0:8100 http
 ```
 
 ### Note
@@ -128,7 +128,7 @@ vproxy self update
 vproxy self uninstall
 
 # Test loop request
-while true; do curl -x http://127.0.0.1:8100 -s https://api.ip.sb/ip -A Mozilla; done
+while true; do curl -x http://127.0.0.1:1080 -s https://api.ip.sb/ip -A Mozilla; done
 ...
 2001:470:e953:5b75:c862:3328:3e8f:f4d1
 2001:470:e953:b84d:ad7d:7399:ade5:4c1c
@@ -299,8 +299,9 @@ Each node keeps its own state and can operate independently.
 
 - Manage proxy users, credentials and listeners
 - View saved proxy passwords and copy connection URLs, curl or Python examples
-- Control registered nodes and manage IP resources and device profiles
-- Inspect traffic, health and alerts; create backups and drain connections
+- [Manage online nodes](docs/nodes.md), IP resources and device profiles
+- Track HTTP, HTTPS, SOCKS5 and MASQUE traffic separately
+- Inspect health and alerts, create backups and drain connections
 
 Build the Web interface from a checkout:
 
@@ -321,11 +322,13 @@ listener and obtain a usable connection. Administrator credentials and proxy
 credentials are separate. The node's default outbound address works without
 manually adding IP resources.
 
-Management builds are under active development. Choose a release containing the
-required variant, or build from source; the installer will not substitute a
-different variant. The [user guide](docs/README.md) covers nodes, certificates,
-operations, monitoring and automation. See [Development](docs/development.md)
-for source changes.
+This checkout requires management schema 31. It rejects older data directories
+and backup packages without migrating or clearing them. Keep existing data and
+[initialize a new node](docs/getting-started.md) in a separate directory.
+
+The [user guide](docs/README.md) covers nodes, certificates, operations,
+monitoring and automation. See [Development](docs/development.md) for source
+changes.
 
 ## Benchmark
 

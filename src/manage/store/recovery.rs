@@ -1,41 +1,24 @@
 //! Restore configuration as a new, initially quarantined node, never roll back
 //! an existing identity. All writes stay offline and use the existing two gates.
 
-use std::{
-    collections::{HashMap, HashSet},
-    io::{self, Write},
-    path::Path,
-};
+use std::{collections::HashMap, io, path::Path};
 
-use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
+use rusqlite::{Connection, OpenFlags, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 use super::{
-    DATABASE_NAME, backup, configure, invalid_data, open, random_id, read_overview, sqlite_error,
-    validate_database, validate_directory,
+    DATABASE_NAME, Overview, SCHEMA_VERSION, backup, configure, invalid_data, open, read_node,
+    read_overview, sqlite_error, validate_database, validate_directory,
 };
 use crate::access::{
-    self, PolicyData,
-    presets::{PoolPreset, UserPreset},
-    routing::{ResourceState, RoutePermission},
+    Id, MAX_USERS, Name, PolicyData, Revision, UserRecord,
+    routing::{
+        AddressRecord, MAX_ADDRESSES, MAX_POOLS, MAX_PREFIXES, PoolRecord, PrefixRecord,
+        ResourceState,
+    },
 };
-
-const CURRENT_SOURCE_VERSIONS: &str = "13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29";
-const MAX_SOURCE_IDS: usize = 32_768;
-// The history reader accepts at most 16,384 typed rows, each with at most nine
-// identity references. Keep the old catalog bound intact and add only this
-// explicit metadata budget, not arbitrary payload strings or executable jobs.
-const MAX_HISTORY_SOURCE_IDS: usize = 16_384 * 9;
-// Each retained episode/event has at most six public observer/source node,
-// boot, resource and administrator IDs. Preserve the older independent budgets before adding this
-// bounded catalog; arbitrary payload strings never become identity candidates.
-const MAX_ALERT_SOURCE_IDS: usize = (super::alerts::history::MAX_ACTIVE
-    + super::alerts::history::MAX_CLOSED
-    + super::alerts::history::MAX_EVENTS)
-    * 6
-    + 1;
-const ID_ATTEMPTS: usize = 32;
+use crate::manage::{NodeId, RecoveryId, files};
 
 /// Caller-generated fresh node key and CSR. Neither secret key nor its PEM is
 /// ever included in status, errors, audit or backup manifests. The store checks
@@ -46,27 +29,21 @@ pub(in crate::manage) struct Identity {
     pub(in crate::manage) public_key_sha256: [u8; 32],
 }
 
-/// Persistent recovery admission. Ready starts no server; PendingTakeover has
-/// no activation transition here and requires the later witnessed workflow.
+/// A restored node needs one explicit review. Ready starts no server.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(in crate::manage) enum Phase {
     PendingReview,
     Ready,
-    /// A retained-identity copy, not an as-new import. Neither ordinary
-    /// finalization nor a successful backup verification can activate it.
-    PendingTakeover,
 }
 
 /// Non-secret provenance and counts of the imported live-object draft subset.
 /// Deleted/retired history, health and all old authorization are excluded.
-/// A retained snapshot has zero imported counts: its original objects were not
-/// reimported as drafts, and its earlier recovery record lives in the marker.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
-pub(in crate::manage) struct Record {
-    pub(in crate::manage) id: String,
-    pub(in crate::manage) source_node_id: String,
+pub struct Record {
+    pub(in crate::manage) id: RecoveryId,
+    pub(in crate::manage) source_node_id: NodeId,
     pub(in crate::manage) source_schema_version: u32,
     pub(in crate::manage) source_database_sha256: String,
     pub(in crate::manage) phase: Phase,
@@ -77,573 +54,52 @@ pub(in crate::manage) struct Record {
     pub(in crate::manage) imported_pools: u32,
 }
 
-/// Native/legacy state has no recovery record. A recovered Ready node retains
-/// its record and key pin permanently; finalize never turns it into Native.
-#[derive(Debug, Eq, PartialEq)]
-pub(in crate::manage) struct Status {
-    pub(in crate::manage) node_id: String,
-    pub(in crate::manage) schema_version: u32,
-    pub(in crate::manage) recovery: Option<Record>,
-}
-
-/// Non-secret identity of one newly claimed retained-identity output. Written
-/// before copying any SQL pages, then bound to the persistent takeover fence.
-/// This is a quarantine marker, never a witness receipt or activation permit.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub(in crate::manage) struct Snapshot {
-    format_version: u8,
-    pub(in crate::manage) id: String,
-    pub(in crate::manage) node_id: String,
-    pub(in crate::manage) schema_version: u32,
-    pub(in crate::manage) node_key_sha256: [u8; 32],
-    /// The SQL singleton becomes the takeover fence. Preserve its previous
-    /// provenance here instead of silently discarding an earlier as-new restore.
-    #[serde(deserialize_with = "Option::deserialize")]
-    previous_recovery: Option<Record>,
-    /// Version-two logical commitment to the original source rows and schema,
-    /// before this archive's recovery singleton becomes PendingTakeover.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(in crate::manage) database_content_sha256: Option<String>,
-}
-
-impl Snapshot {}
-
-/// Select a fresh quarantine ID inside the source's locked SQLite snapshot.
-/// A reviewed new-identity node must retain its existing key pin. Pending
-/// sources cannot be repackaged to obtain a different recovery workflow.
-pub(super) fn prepare_snapshot(
-    connection: &Connection,
-    node_key_sha256: [u8; 32],
-) -> io::Result<Snapshot> {
-    let status = status_in(connection)?;
-    if status.schema_version != super::SCHEMA_VERSION {
-        return Err(invalid_data(
-            "identity snapshot requires the current schema",
-        ));
-    }
-    if let Some(record) = &status.recovery {
-        if record.phase != Phase::Ready {
-            return Err(pending());
-        }
-        if record.node_key_sha256 != node_key_sha256 {
-            return Err(invalid_data(
-                "snapshot node key does not match its permanent pin",
-            ));
-        }
-    }
-    let mut ids = source_ids(connection, status.schema_version)?;
-    Ok(Snapshot {
-        format_version: 2,
-        id: fresh_id(&mut ids)?,
-        node_id: status.node_id,
-        schema_version: status.schema_version,
-        node_key_sha256,
-        previous_recovery: status.recovery,
-        database_content_sha256: Some(super::content::calculate(connection, None)?),
-    })
-}
-
-/// Seal only the caller-owned newly copied database, never the source. All
-/// existing users, credentials, revocations, owner and counters remain intact;
-/// the takeover phase prevents their use until a later witnessed recovery.
-pub(super) fn seal_snapshot(
-    connection: &mut Connection,
-    snapshot: &Snapshot,
-    source_database_sha256: &str,
-) -> io::Result<()> {
-    connection
-        .pragma_update(None, "synchronous", "FULL")
-        .map_err(|error| sqlite_error("cannot configure identity snapshot durability", error))?;
-    let transaction = connection
-        .transaction_with_behavior(TransactionBehavior::Immediate)
-        .map_err(|error| sqlite_error("cannot begin identity snapshot quarantine", error))?;
-    let before = status_in(&transaction)?;
-    if !snapshot_version(snapshot)
-        || !super::valid_id(&snapshot.id)
-        || snapshot.id == snapshot.node_id
-        || before.node_id != snapshot.node_id
-        || before.schema_version != snapshot.schema_version
-        || before.schema_version < 24
-        || before.recovery != snapshot.previous_recovery
-        || before.recovery.as_ref().is_some_and(|record| {
-            record.phase != Phase::Ready || record.node_key_sha256 != snapshot.node_key_sha256
-        })
-    {
-        return Err(invalid_data("identity snapshot does not match its source"));
-    }
-    if let Some(expected) = &snapshot.database_content_sha256
-        && super::content::calculate(&transaction, None)? != *expected
-    {
-        return Err(invalid_data(
-            "identity snapshot content does not match its source",
-        ));
-    }
-    let changed = transaction.execute(
-        "UPDATE recovery_state SET kind='snapshot',phase='pending_takeover',recovery_id=?1,source_node_id=?2,source_schema_version=?3,source_database_sha256=?4,node_key_sha256=?5,imported_users=0,imported_prefixes=0,imported_addresses=0,imported_pools=0 WHERE singleton=1 AND phase='ready' AND kind IN('native','restored')",
-        params![snapshot.id,snapshot.node_id,snapshot.schema_version,source_database_sha256,&snapshot.node_key_sha256[..]],
-    ).map_err(|error| sqlite_error("cannot quarantine retained identity", error))?;
-    if changed != 1 {
-        return Err(corrupt());
-    }
-    check_snapshot(&transaction, Some(snapshot))?;
-    transaction
-        .commit()
-        .map_err(|error| sqlite_error("cannot commit identity snapshot quarantine", error))
-}
-
-/// Recheck the marker against the SQL fence; file hashes alone must not let a
-/// native or ordinary Ready database masquerade as an inert identity snapshot.
-pub(super) fn check_snapshot(
-    connection: &Connection,
-    snapshot: Option<&Snapshot>,
-) -> io::Result<()> {
-    let status = status_in(connection)?;
-    let Some(snapshot) = snapshot else {
-        return if status
-            .recovery
-            .is_some_and(|record| record.phase == Phase::PendingTakeover)
-        {
-            Err(corrupt())
-        } else {
-            Ok(())
-        };
-    };
-    let Some(record) = status.recovery else {
-        return Err(corrupt());
-    };
-    if !snapshot_version(snapshot)
-        || snapshot.node_id != status.node_id
-        || snapshot.schema_version != status.schema_version
-        || record.id != snapshot.id
-        || record.phase != Phase::PendingTakeover
-        || record.node_key_sha256 != snapshot.node_key_sha256
-    {
-        return Err(corrupt());
-    }
-    if let Some(previous) = &snapshot.previous_recovery
-        && (previous.phase != Phase::Ready
-            || !super::valid_id(&previous.id)
-            || !super::valid_id(&previous.source_node_id)
-            || previous.id == snapshot.id
-            || previous.id == snapshot.node_id
-            || previous.source_node_id == snapshot.node_id
-            || previous.id == previous.source_node_id
-            || !(13..=snapshot.schema_version).contains(&previous.source_schema_version)
-            || previous.node_key_sha256 != snapshot.node_key_sha256
-            || previous.imported_users > 1024
-            || previous.imported_prefixes > 256
-            || previous.imported_addresses > 1024
-            || previous.imported_pools > 128
-            || previous.source_database_sha256.len() != 64
-            || !previous
-                .source_database_sha256
-                .bytes()
-                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)))
-    {
-        return Err(corrupt());
-    }
-    Ok(())
-}
-
-/// A legacy marker has no logical commitment. Stripping the new field without
-/// explicitly reverting to the legacy format is invalid, not an empty proof.
-fn snapshot_version(snapshot: &Snapshot) -> bool {
-    match (
-        snapshot.format_version,
-        snapshot.database_content_sha256.as_deref(),
-    ) {
-        (1, None) => true,
-        (2, Some(hash)) => snapshot.schema_version >= 25 && crate::manage::witness::digest(hash),
-        _ => false,
-    }
-}
-
-/// Project just the quarantine bookkeeping back to the checked source row.
-/// Called only after check_snapshot validates the actual fence and provenance;
-/// all other tables/rows are read unchanged from the caller's SQL snapshot.
-pub(super) fn source_recovery_row(snapshot: &Snapshot) -> Vec<rusqlite::types::Value> {
-    use rusqlite::types::Value;
-    let Some(previous) = &snapshot.previous_recovery else {
-        let mut row = vec![
-            Value::Integer(1),
-            Value::Text("native".into()),
-            Value::Text("ready".into()),
-        ];
-        row.extend(std::iter::repeat_n(Value::Null, 9));
-        return row;
-    };
-    vec![
-        Value::Integer(1),
-        Value::Text("restored".into()),
-        Value::Text("ready".into()),
-        Value::Text(previous.id.clone()),
-        Value::Text(previous.source_node_id.clone()),
-        Value::Integer(i64::from(previous.source_schema_version)),
-        Value::Text(previous.source_database_sha256.clone()),
-        Value::Blob(previous.node_key_sha256.to_vec()),
-        Value::Integer(i64::from(previous.imported_users)),
-        Value::Integer(i64::from(previous.imported_prefixes)),
-        Value::Integer(i64::from(previous.imported_addresses)),
-        Value::Integer(i64::from(previous.imported_pools)),
-    ]
-}
-
-/// Create the current singleton only in initialization or backed-up migration.
-/// A colliding table is an error, never an excuse to erase recovery state.
-pub(super) fn create_schema(connection: &Connection) -> io::Result<()> {
-    create_table(connection, "recovery_state", CURRENT_SOURCE_VERSIONS)?;
-    connection
-        .execute(
-            "INSERT INTO recovery_state(singleton,kind,phase) VALUES(1,'native','ready')",
-            [],
-        )
-        .map_err(|error| sqlite_error("cannot initialize management recovery fence", error))?;
-    Ok(())
-}
-
-/// Widen only the supported source-version vocabulary, preserving every v14..16
-/// phase, provenance, count and permanent key pin. The caller owns migration's
-/// backup and transaction; Pending is rejected before migration reaches here.
-pub(super) fn upgrade_schema(connection: &Connection) -> io::Result<()> {
-    let before = record_in(connection)?;
-    create_table(connection, "recovery_state_v17", CURRENT_SOURCE_VERSIONS)?;
-    connection.execute_batch("INSERT INTO recovery_state_v17 SELECT * FROM recovery_state; DROP TABLE recovery_state; ALTER TABLE recovery_state_v17 RENAME TO recovery_state;")
-        .map_err(|error|sqlite_error("cannot upgrade recovery provenance versions",error))?;
-    if record_in(connection)? != before {
-        return Err(corrupt());
-    }
-    Ok(())
-}
-
-/// Widen a schema19 fence without changing its phase, provenance or key pin.
-/// The caller retains the migration transaction and old-file backup. An
-/// existing temporary table is a conflict, not permission to overwrite it.
-pub(super) fn migrate_nineteen(connection: &Connection) -> io::Result<()> {
-    let before = record_in(connection)?;
-    create_table(connection, "recovery_state_v20", CURRENT_SOURCE_VERSIONS)?;
-    connection.execute_batch("INSERT INTO recovery_state_v20 SELECT * FROM recovery_state; DROP TABLE recovery_state; ALTER TABLE recovery_state_v20 RENAME TO recovery_state;")
-        .map_err(|error|sqlite_error("cannot upgrade schema nineteen recovery provenance",error))?;
-    if record_in(connection)? != before {
-        return Err(corrupt());
-    }
-    Ok(())
-}
-
-/// Widen only schema20's source-version fence in the migration's transaction.
-/// Existing controller history and every provenance/key-pin value stay intact.
-pub(super) fn migrate_twenty(connection: &Connection) -> io::Result<()> {
-    let before = record_in(connection)?;
-    create_table(connection, "recovery_state_v21", CURRENT_SOURCE_VERSIONS)?;
-    connection.execute_batch("INSERT INTO recovery_state_v21 SELECT * FROM recovery_state; DROP TABLE recovery_state; ALTER TABLE recovery_state_v21 RENAME TO recovery_state;")
-        .map_err(|error| sqlite_error("cannot upgrade schema twenty recovery provenance", error))?;
-    if record_in(connection)? != before {
-        return Err(corrupt());
-    }
-    Ok(())
-}
-
-/// Preserve schema21's event history and recovery fence while widening only
-/// the source-version vocabulary. Migration owns the backup and transaction.
-pub(super) fn migrate_twenty_one(connection: &Connection) -> io::Result<()> {
-    let before = record_in(connection)?;
-    create_table(connection, "recovery_state_v22", CURRENT_SOURCE_VERSIONS)?;
-    connection.execute_batch("INSERT INTO recovery_state_v22 SELECT * FROM recovery_state; DROP TABLE recovery_state; ALTER TABLE recovery_state_v22 RENAME TO recovery_state;")
-        .map_err(|error| sqlite_error("cannot upgrade schema twenty one recovery provenance", error))?;
-    if record_in(connection)? != before {
-        return Err(corrupt());
-    }
-    Ok(())
-}
-
-/// Widen schema22 recovery provenance without restoring outbound authority.
-/// The surrounding explicit migration retains the old backup and transaction.
-pub(super) fn migrate_twenty_two(connection: &Connection) -> io::Result<()> {
-    let before = record_in(connection)?;
-    create_table(connection, "recovery_state_v23", CURRENT_SOURCE_VERSIONS)?;
-    connection.execute_batch("INSERT INTO recovery_state_v23 SELECT * FROM recovery_state; DROP TABLE recovery_state; ALTER TABLE recovery_state_v23 RENAME TO recovery_state;")
-        .map_err(|error| sqlite_error("cannot upgrade schema twenty two recovery provenance", error))?;
-    if record_in(connection)? != before {
-        return Err(corrupt());
-    }
-    Ok(())
-}
-
-/// Add the retained-identity quarantine vocabulary in the caller's backed-up
-/// migration transaction. No native/Ready/new-identity record changes meaning.
-pub(super) fn migrate_twenty_three(connection: &Connection) -> io::Result<()> {
-    let before = record_in(connection)?;
-    create_table(connection, "recovery_state_v24", CURRENT_SOURCE_VERSIONS)?;
-    connection.execute_batch("INSERT INTO recovery_state_v24 SELECT * FROM recovery_state; DROP TABLE recovery_state; ALTER TABLE recovery_state_v24 RENAME TO recovery_state;")
-        .map_err(|error| sqlite_error("cannot upgrade schema twenty three recovery fence", error))?;
-    if record_in(connection)? != before {
-        return Err(corrupt());
-    }
-    Ok(())
-}
-
-/// Widen schema24 provenance without changing existing quarantine or identity.
-/// Called only inside the explicit migration's backed-up write transaction.
-pub(super) fn migrate_twenty_four(connection: &Connection) -> io::Result<()> {
-    let before = record_in(connection)?;
-    create_table(connection, "recovery_state_v25", CURRENT_SOURCE_VERSIONS)?;
-    connection.execute_batch("INSERT INTO recovery_state_v25 SELECT * FROM recovery_state; DROP TABLE recovery_state; ALTER TABLE recovery_state_v25 RENAME TO recovery_state;")
-        .map_err(|e| sqlite_error("cannot upgrade schema twenty four recovery fence", e))?;
-    if record_in(connection)? != before {
-        return Err(corrupt());
-    }
-    Ok(())
-}
-
-/// Preserve schema25 identity and quarantine while adding source provenance.
-/// The caller owns the original backup and the migration transaction.
-pub(super) fn migrate_twenty_five(connection: &Connection) -> io::Result<()> {
-    let before = record_in(connection)?;
-    create_table(connection, "recovery_state_v26", CURRENT_SOURCE_VERSIONS)?;
-    connection.execute_batch("INSERT INTO recovery_state_v26 SELECT * FROM recovery_state; DROP TABLE recovery_state; ALTER TABLE recovery_state_v26 RENAME TO recovery_state;")
-        .map_err(|e|sqlite_error("cannot upgrade schema twenty five recovery fence",e))?;
-    if record_in(connection)? != before {
-        return Err(corrupt());
-    }
-    Ok(())
-}
-
-/// Widen schema26 provenance while preserving identity, quarantine and pins.
-/// The caller owns the consistent old backup and the migration transaction.
-pub(super) fn migrate_twenty_six(connection: &Connection) -> io::Result<()> {
-    let before = record_in(connection)?;
-    create_table(connection, "recovery_state_v27", CURRENT_SOURCE_VERSIONS)?;
-    connection.execute_batch("INSERT INTO recovery_state_v27 SELECT * FROM recovery_state; DROP TABLE recovery_state; ALTER TABLE recovery_state_v27 RENAME TO recovery_state;")
-        .map_err(|e| sqlite_error("cannot upgrade schema twenty six recovery fence", e))?;
-    if record_in(connection)? != before {
-        return Err(corrupt());
-    }
-    Ok(())
-}
-
-/// Widen schema27 provenance without changing quarantine or identity pins.
-pub(super) fn migrate_twenty_seven(connection: &Connection) -> io::Result<()> {
-    let before = record_in(connection)?;
-    create_table(connection, "recovery_state_v28", CURRENT_SOURCE_VERSIONS)?;
-    connection.execute_batch("INSERT INTO recovery_state_v28 SELECT * FROM recovery_state; DROP TABLE recovery_state; ALTER TABLE recovery_state_v28 RENAME TO recovery_state;")
-        .map_err(|e| sqlite_error("cannot upgrade schema twenty seven recovery fence", e))?;
-    if record_in(connection)? != before {
-        return Err(corrupt());
-    }
-    Ok(())
-}
-
-/// Preserve recovery identity and quarantine while accepting schema29 sources.
-pub(super) fn migrate_twenty_eight(connection: &Connection) -> io::Result<()> {
-    let before = record_in(connection)?;
-    create_table(connection, "recovery_state_v29", CURRENT_SOURCE_VERSIONS)?;
-    connection.execute_batch("INSERT INTO recovery_state_v29 SELECT * FROM recovery_state; DROP TABLE recovery_state; ALTER TABLE recovery_state_v29 RENAME TO recovery_state;")
-        .map_err(|error| sqlite_error("cannot upgrade schema twenty eight recovery fence", error))?;
-    if record_in(connection)? != before {
-        return Err(corrupt());
-    }
-    Ok(())
-}
-
-// Both identifier and allowed-version fragments are fixed internal constants,
-// never SQL supplied by a backup, browser or command payload.
-fn create_table(connection: &Connection, name: &str, versions: &str) -> io::Result<()> {
-    // The fixed current vocabulary includes v24; genuine pre-v24 test schemas
-    // retain their original CHECKs instead of acquiring future recovery phases.
-    let (kinds, phases, retained) = if versions.split(',').any(|version| version == "24") {
-        (
-            "'native','restored','snapshot'",
-            "'pending_review','ready','pending_takeover'",
-            "OR(kind='snapshot' AND phase='pending_takeover' AND recovery_id IS NOT NULL AND source_node_id IS NOT NULL AND source_schema_version IS NOT NULL AND source_database_sha256 IS NOT NULL AND node_key_sha256 IS NOT NULL AND imported_users=0 AND imported_prefixes=0 AND imported_addresses=0 AND imported_pools=0)",
-        )
-    } else {
-        ("'native','restored'", "'pending_review','ready'", "")
-    };
-    connection.execute_batch(&format!(
-        "CREATE TABLE {name}(
-          singleton INTEGER PRIMARY KEY CHECK(singleton=1),
-          kind TEXT NOT NULL CHECK(kind IN({kinds})),
-          phase TEXT NOT NULL CHECK(phase IN({phases})),
-          recovery_id TEXT CHECK(length(recovery_id)=22),
-          source_node_id TEXT CHECK(length(source_node_id)=22),
-          source_schema_version INTEGER CHECK(source_schema_version IN({versions})),
-          source_database_sha256 TEXT CHECK(length(source_database_sha256)=64 AND source_database_sha256 NOT GLOB '*[^0-9a-f]*'),
-          node_key_sha256 BLOB CHECK(length(node_key_sha256)=32),
-          imported_users INTEGER CHECK(imported_users BETWEEN 0 AND 1024),
-          imported_prefixes INTEGER CHECK(imported_prefixes BETWEEN 0 AND 256),
-          imported_addresses INTEGER CHECK(imported_addresses BETWEEN 0 AND 1024),
-          imported_pools INTEGER CHECK(imported_pools BETWEEN 0 AND 128),
-          CHECK((kind='native' AND phase='ready' AND recovery_id IS NULL AND source_node_id IS NULL
-              AND source_schema_version IS NULL AND source_database_sha256 IS NULL AND node_key_sha256 IS NULL
-              AND imported_users IS NULL AND imported_prefixes IS NULL AND imported_addresses IS NULL AND imported_pools IS NULL)
-            OR (kind='restored' AND phase IN('pending_review','ready') AND recovery_id IS NOT NULL AND source_node_id IS NOT NULL
-              AND source_schema_version IS NOT NULL AND source_database_sha256 IS NOT NULL AND node_key_sha256 IS NOT NULL
-              AND imported_users IS NOT NULL AND imported_prefixes IS NOT NULL AND imported_addresses IS NOT NULL AND imported_pools IS NOT NULL)
-            {retained})
-         ) STRICT;"
-    )).map_err(|error| sqlite_error("cannot create management recovery fence", error))
-}
-
-/// Called from read_overview without calling it back. A v14 row is required;
-/// legacy state must not smuggle a recovery row under an older user_version.
-pub(super) fn validate_schema(connection: &Connection, version: u32) -> io::Result<()> {
-    if version >= 14 {
-        record_in(connection).map(|_| ())
-    } else {
-        let exists: bool = connection
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='recovery_state')",
-                [],
-                |row| row.get(0),
+impl Record {
+    /// A native node has no recovery data. A restore writes one complete record
+    /// with its drafts, then changes its phase in the review transaction.
+    fn save(&self, transaction: &rusqlite::Transaction<'_>) -> io::Result<()> {
+        let json = serde_json::to_string(self).map_err(|_| corrupt())?;
+        let changed = transaction
+            .execute(
+                "UPDATE node_identity SET recovery=?1 WHERE singleton=1",
+                [json],
             )
-            .map_err(|error| sqlite_error("cannot inspect legacy recovery namespace", error))?;
-        if exists {
-            return Err(invalid_data(
-                "management recovery fence disagrees with the schema version",
-            ));
+            .map_err(|error| sqlite_error("cannot write recovery provenance", error))?;
+        if changed != 1 {
+            return Err(corrupt());
+        }
+        Ok(())
+    }
+
+    pub(super) fn validate(&self, node: &NodeId) -> io::Result<()> {
+        // A recovery receipt cannot reuse either node's encoded identity.
+        if self.id.as_str() == node.as_str()
+            || self.id.as_str() == self.source_node_id.as_str()
+            || node == &self.source_node_id
+            || self.source_schema_version != SCHEMA_VERSION
+            || !crate::manage::witness::digest(&self.source_database_sha256)
+            || self.imported_users as usize > MAX_USERS
+            || self.imported_prefixes as usize > MAX_PREFIXES
+            || self.imported_addresses as usize > MAX_ADDRESSES
+            || self.imported_pools as usize > MAX_POOLS
+        {
+            return Err(corrupt());
         }
         Ok(())
     }
 }
 
-fn record_in(connection: &Connection) -> io::Result<Option<Record>> {
-    let count: i64 = connection
-        .query_row("SELECT count(*) FROM recovery_state", [], |row| row.get(0))
-        .map_err(|error| sqlite_error("cannot count management recovery state", error))?;
-    if count != 1 {
-        return Err(corrupt());
-    }
-    let (kind, phase, id, source, version, hash, key, users, prefixes, addresses, pools) = connection.query_row(
-        "SELECT kind,phase,recovery_id,source_node_id,source_schema_version,source_database_sha256,node_key_sha256,imported_users,imported_prefixes,imported_addresses,imported_pools FROM recovery_state WHERE singleton=1", [],
-        |row| Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?,row.get::<_,Option<String>>(2)?,row.get::<_,Option<String>>(3)?,row.get::<_,Option<i64>>(4)?,row.get::<_,Option<String>>(5)?,row.get::<_,Option<Vec<u8>>>(6)?,row.get::<_,Option<i64>>(7)?,row.get::<_,Option<i64>>(8)?,row.get::<_,Option<i64>>(9)?,row.get::<_,Option<i64>>(10)?))
-    ).map_err(|error| sqlite_error("cannot decode management recovery state", error))?;
-    if kind == "native"
-        && phase == "ready"
-        && id.is_none()
-        && source.is_none()
-        && version.is_none()
-        && hash.is_none()
-        && key.is_none()
-        && users.is_none()
-        && prefixes.is_none()
-        && addresses.is_none()
-        && pools.is_none()
-    {
-        return Ok(None);
-    }
-    let phase = match (kind.as_str(), phase.as_str()) {
-        ("restored", "pending_review") => Phase::PendingReview,
-        ("restored", "ready") => Phase::Ready,
-        ("snapshot", "pending_takeover") => Phase::PendingTakeover,
-        _ => return Err(corrupt()),
-    };
-    let id = id.filter(|id| super::valid_id(id)).ok_or_else(corrupt)?;
-    let source_node_id = source
-        .filter(|id| super::valid_id(id))
-        .ok_or_else(corrupt)?;
-    let node: String = connection
-        .query_row(
-            "SELECT node_id FROM node_identity WHERE singleton=1",
-            [],
-            |row| row.get(0),
-        )
-        .map_err(|error| sqlite_error("cannot inspect recovery node identity", error))?;
-    if (node == source_node_id) != (phase == Phase::PendingTakeover)
-        || id == node
-        || id == source_node_id
-    {
-        return Err(corrupt());
-    }
-    let schema: u32 = connection
-        .pragma_query_value(None, "user_version", |row| row.get(0))
-        .map_err(|error| sqlite_error("cannot inspect recovery provenance vocabulary", error))?;
-    let source_schema_version = version
-        .and_then(|n| u32::try_from(n).ok())
-        .filter(|n| (13..=super::SCHEMA_VERSION).contains(n) && *n <= schema)
-        .ok_or_else(corrupt)?;
-    let source_database_sha256 = hash
-        .filter(|hash| {
-            hash.len() == 64
-                && hash
-                    .bytes()
-                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        })
-        .ok_or_else(corrupt)?;
-    let node_key_sha256: [u8; 32] = key.ok_or_else(corrupt)?.try_into().map_err(|_| corrupt())?;
-    fn amount(value: Option<i64>, maximum: u32) -> io::Result<u32> {
-        value
-            .and_then(|n| u32::try_from(n).ok())
-            .filter(|n| *n <= maximum)
-            .ok_or_else(corrupt)
-    }
-    let record = Record {
-        id,
-        source_node_id,
-        source_schema_version,
-        source_database_sha256,
-        phase,
-        node_key_sha256,
-        imported_users: amount(users, 1024)?,
-        imported_prefixes: amount(prefixes, 256)?,
-        imported_addresses: amount(addresses, 1024)?,
-        imported_pools: amount(pools, 128)?,
-    };
-    if phase == Phase::PendingTakeover
-        && (schema < 24
-            || source_schema_version != schema
-            || record.imported_users != 0
-            || record.imported_prefixes != 0
-            || record.imported_addresses != 0
-            || record.imported_pools != 0)
-    {
-        return Err(corrupt());
-    }
-    Ok(Some(record))
-}
-
-/// Read-only offline status, including pending review; never repair a bad fence.
-pub(in crate::manage) fn status(directory: &Path) -> io::Result<Status> {
-    let mut connection = super::peers::open_existing(directory, false)?;
-    let transaction = connection
-        .transaction()
-        .map_err(|error| sqlite_error("cannot inspect recovery snapshot", error))?;
-    status_in(&transaction)
-}
-
-fn status_in(connection: &Connection) -> io::Result<Status> {
-    let overview = read_overview(connection)?;
-    let recovery = if overview.schema_version >= 14 {
-        record_in(connection)?
-    } else {
-        None
-    };
-    Ok(Status {
-        node_id: overview.node_id,
-        schema_version: overview.schema_version,
-        recovery,
-    })
-}
-
 /// Check once under the serve-lifetime author before egress preparation/binds.
-/// Legacy/native nodes need no pin; recovered Ready nodes must keep their new
+/// Native nodes need no pin; recovered Ready nodes must keep their new
 /// key pin. Pending state returns PermissionDenied and does not mutate anything.
-pub(in crate::manage) fn startup(directory: &Path) -> io::Result<Option<[u8; 32]>> {
-    super::reject_snapshot_directory(directory)?;
-    super::source::reject_marker(directory)?;
-    let connection = super::peers::open_existing(directory, false)?;
-    super::source::require_unprotected(&connection)?;
-    drop(connection);
-    diagnostic_startup(directory)
+pub(in crate::manage) fn startup(directory: &Path) -> io::Result<(Overview, Option<[u8; 32]>)> {
+    super::reject_archive_directory(directory)?;
+    let overview = super::inspect(directory)?;
+    let key = ready_key(overview.recovery.as_ref())?;
+    Ok((overview, key))
 }
 
-/// Read readiness/key pin for offline witness diagnostics only. This does not
-/// approve ordinary startup or writes on a source-required directory.
-pub(in crate::manage) fn diagnostic_startup(directory: &Path) -> io::Result<Option<[u8; 32]>> {
-    super::reject_snapshot_directory(directory)?;
-    ready_key(status(directory)?.recovery)
-}
-
-fn ready_key(recovery: Option<Record>) -> io::Result<Option<[u8; 32]>> {
+pub(super) fn ready_key(recovery: Option<&Record>) -> io::Result<Option<[u8; 32]>> {
     match recovery {
         Some(record) if record.phase != Phase::Ready => Err(pending()),
         Some(record) => Ok(Some(record.node_key_sha256)),
@@ -653,39 +109,25 @@ fn ready_key(recovery: Option<Record>) -> io::Result<Option<[u8; 32]>> {
 
 /// Common write admission; recovery/finalize use explicit private connections.
 pub(super) fn require_writable(connection: &Connection) -> io::Result<()> {
-    let overview = read_overview(connection)?;
-    if overview.schema_version >= 14
-        && record_in(connection)?.is_some_and(|r| r.phase != Phase::Ready)
-    {
-        return Err(pending());
-    }
-    Ok(())
+    ready_key(read_node(connection)?.recovery.as_ref()).map(drop)
 }
 
 /// Import only validated configuration drafts into a new private directory.
 /// Supported source packages are immutable and rechecked after typed reads.
-/// No existing destination, key, database or directory is overwritten. Fresh
-/// node/admin/meter IDs are checked against the bounded source identity set;
-/// resource/recovery IDs additionally exclude all previously allocated IDs.
-/// Users have no protocols, grants, presets or credentials and are disabled;
-/// retained address/pool drafts drain. Prefixes are inventory only. Deleted and
-/// retired history, PHCs, certificates, ownership, receipts, jobs, audit and byte
-/// counters are not copied. One transaction publishes all drafts plus Pending.
-/// The caller supplies validated names and a new Argon2 PHC, never plaintext.
-/// Failure retains private output; there is no automatic retry, restore-over or
-/// service start. Existing SQLite/OS I/O budgets are not a hard global deadline.
-/// Failure before the database claim can leave an empty private directory, but
-/// no key, CSR or recovery identity. After claim the database is always retained
-/// and ordinary init cannot reuse it, even if the schema transaction rolled back.
+/// A new node, administrator and meter are created exactly as in ordinary setup.
+/// Only the live user and IPAM drafts receive new IDs. Remap prefix references
+/// and pool members within this import. No credentials or grants are transferred.
+/// Users start disabled and addresses and pools start draining. The new database
+/// is gated for review until finalization. Failure leaves the private destination
+/// in place without publishing partial drafts or starting a service.
 pub(in crate::manage) fn restore(
     input: &Path,
     directory: &Path,
-    name: &str,
+    name: &Name,
     administrator: &str,
     phc: &str,
     identity: Identity,
-) -> io::Result<Status> {
-    super::super::validate_names(name, administrator)?;
+) -> io::Result<Overview> {
     if identity.key_pem.is_empty()
         || identity.key_pem.len() > 64 * 1024
         || identity.request_pem.is_empty()
@@ -697,83 +139,50 @@ pub(in crate::manage) fn restore(
         ));
     }
     let output = backup::output_path(input, directory)?;
-    let (manifest, source, mut ids) = backup::read_verified(input, |connection, manifest| {
-        Ok((
-            manifest.clone(),
-            super::users::read_policy(connection)?,
-            source_ids(connection, manifest.schema_version)?,
-        ))
-    })?;
-    let drafts = drafts(source, &mut ids)?;
-    let recovery_id = fresh_id(&mut ids)?;
-    backup::create_directory(&output)?;
-    super::initialize_with(
-        &output,
-        name,
-        administrator,
-        phc,
-        |connection, node, admin| {
-            for id in [node, admin] {
-                reserve_base_id(&mut ids, id.to_owned())?;
-            }
-            let meter: String = connection
-                .query_row(
-                    "SELECT meter_epoch FROM traffic_state WHERE singleton=1",
-                    [],
-                    |row| row.get(0),
-                )
-                .map_err(|error| {
-                    sqlite_error("cannot inspect new recovery meter identity", error)
-                })?;
-            reserve_base_id(&mut ids, meter)?;
-            write_drafts(connection, &drafts)?;
-            connection
-                .execute(
-                    "UPDATE traffic_state SET loss_possible=1,history_gap=1 WHERE singleton=1",
-                    [],
-                )
-                .map_err(|error| {
-                    sqlite_error("cannot mark recovery history discontinuity", error)
-                })?;
-            let record = Record {
-                id: recovery_id.clone(),
-                source_node_id: manifest.node_id.clone(),
-                source_schema_version: manifest.schema_version,
-                source_database_sha256: manifest.database_sha256.clone(),
-                phase: Phase::PendingReview,
-                node_key_sha256: identity.public_key_sha256,
-                imported_users: count(drafts.users.len())?,
-                imported_prefixes: count(drafts.routing.prefixes.len())?,
-                imported_addresses: count(drafts.routing.addresses.len())?,
-                imported_pools: count(drafts.routing.pools.len())?,
-            };
-            let changed = connection.execute("UPDATE recovery_state SET kind='restored',phase='pending_review',recovery_id=?1,source_node_id=?2,source_schema_version=?3,source_database_sha256=?4,node_key_sha256=?5,imported_users=?6,imported_prefixes=?7,imported_addresses=?8,imported_pools=?9 WHERE singleton=1 AND kind='native'",
-            params![record.id,record.source_node_id,record.source_schema_version,record.source_database_sha256,&record.node_key_sha256[..],record.imported_users,record.imported_prefixes,record.imported_addresses,record.imported_pools])
-            .map_err(|error|sqlite_error("cannot save pending recovery provenance",error))?;
-            if changed != 1 {
-                return Err(corrupt());
-            }
-            for (file, contents) in [
-                ("node.key", identity.key_pem.as_bytes()),
-                ("node.csr", identity.request_pem.as_bytes()),
-            ] {
-                let mut handle = backup::new_file(&output.join(file))?;
-                handle.write_all(contents)?;
-                handle.sync_all()?;
-            }
-            backup::sync_directory(&output)?;
-            if super::super::tls::node_key_sha256(&output.join("node.key"))?
-                != record.node_key_sha256
-            {
-                return Err(invalid_data(
-                    "recovery node key does not match its public key pin",
-                ));
-            }
-            baseline(connection, &record)?;
-            Ok(())
-        },
-    )?;
-    status(&output)
+    let (manifest, source) = backup::restore_input(input)?;
+    let drafts = Drafts::prepare(source)?;
+    let record = Record {
+        id: RecoveryId::random()?,
+        source_node_id: manifest.node_id,
+        source_schema_version: manifest.schema_version,
+        source_database_sha256: manifest.database_sha256,
+        phase: Phase::PendingReview,
+        node_key_sha256: identity.public_key_sha256,
+        imported_users: count(drafts.users.len())?,
+        imported_prefixes: count(drafts.prefixes.len())?,
+        imported_addresses: count(drafts.addresses.len())?,
+        imported_pools: count(drafts.pools.len())?,
+    };
+    files::create_directory(&output)?;
+    super::initialize_with(&output, name, administrator, phc, |connection| {
+        drafts.write(connection)?;
+        connection
+            .execute(
+                "UPDATE traffic_state SET loss_possible=1,history_gap=1 WHERE singleton=1",
+                [],
+            )
+            .map_err(|error| sqlite_error("cannot mark recovery history discontinuity", error))?;
+        record.save(connection)?;
+        files::write(&output, "node.key", identity.key_pem.as_bytes())?;
+        files::write(&output, "node.csr", identity.request_pem.as_bytes())?;
+        check_key(&output, &record)?;
+        let overview = read_node(connection)?;
+        if overview.recovery.as_ref() != Some(&record) {
+            return Err(invalid_data(
+                "recovery provenance does not match its safe baseline",
+            ));
+        }
+        baseline(connection, overview.administrator_count, &record)
+    })
+}
+
+fn check_key(directory: &Path, record: &Record) -> io::Result<()> {
+    if super::super::tls::node_key_sha256(&directory.join("node.key"))? != record.node_key_sha256 {
+        return Err(invalid_data(
+            "recovery node key does not match its public key pin",
+        ));
+    }
+    Ok(())
 }
 
 /// Offline acknowledgement of this exact pending recovery, never activation of
@@ -781,14 +190,8 @@ pub(in crate::manage) fn restore(
 /// typed safe-baseline checks run before changing phase. Actual private key SPKI
 /// must match its persistent pin. Failures/unknown commit outcomes are not
 /// retried; inspect status. Ready retains provenance and the pin on every start.
-pub(in crate::manage) fn finalize(directory: &Path, id: &str) -> io::Result<Status> {
-    super::reject_snapshot_directory(directory)?;
-    if !super::valid_id(id) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "recovery ID is malformed",
-        ));
-    }
+pub(in crate::manage) fn finalize(directory: &Path, id: &RecoveryId) -> io::Result<Overview> {
+    super::reject_archive_directory(directory)?;
     validate_directory(directory)?;
     let _author = super::lock(directory)?;
     let _update = super::update_lock(directory)?;
@@ -804,20 +207,14 @@ pub(in crate::manage) fn finalize(directory: &Path, id: &str) -> io::Result<Stat
     let transaction = connection
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|error| sqlite_error("cannot begin recovery finalization", error))?;
-    let before = status_in(&transaction)?;
-    let record = before.recovery.ok_or_else(|| {
+    let mut overview = read_overview(&transaction)?;
+    let record = overview.recovery.as_mut().ok_or_else(|| {
         io::Error::new(io::ErrorKind::InvalidInput, "node has no pending recovery")
     })?;
-    if record.id != id {
+    if &record.id != id {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
             "recovery ID changed; inspect status",
-        ));
-    }
-    if record.phase == Phase::PendingTakeover {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "retained-identity snapshots require witnessed takeover; offline finalize cannot activate them",
         ));
     }
     if record.phase != Phase::PendingReview {
@@ -826,324 +223,111 @@ pub(in crate::manage) fn finalize(directory: &Path, id: &str) -> io::Result<Stat
             "recovery was already finalized; inspect status",
         ));
     }
-    if super::super::tls::node_key_sha256(&directory.join("node.key"))? != record.node_key_sha256 {
-        return Err(invalid_data(
-            "recovery node key does not match its public key pin",
-        ));
-    }
-    baseline(&transaction, &record)?;
-    let changed=transaction.execute("UPDATE recovery_state SET phase='ready' WHERE singleton=1 AND recovery_id=?1 AND phase='pending_review'",[id])
-        .map_err(|error|sqlite_error("cannot acknowledge pending recovery",error))?;
-    if changed != 1 {
-        return Err(corrupt());
-    }
-    let result = status_in(&transaction)?;
+    check_key(directory, record)?;
+    baseline(&transaction, overview.administrator_count, record)?;
+    record.phase = Phase::Ready;
+    record.save(&transaction)?;
     transaction
         .commit()
         .map_err(|error| sqlite_error("cannot commit recovery finalization", error))?;
-    Ok(result)
+    Ok(overview)
 }
 
-fn source_ids(connection: &Connection, version: u32) -> io::Result<HashSet<String>> {
-    let mut ids = HashSet::new();
-    for sql in [
-        "SELECT node_id FROM node_identity",
-        "SELECT id FROM administrators",
-        "SELECT id FROM proxy_users",
-        "SELECT id FROM proxy_credentials",
-        "SELECT node_id FROM peers",
-        "SELECT id FROM routing_prefixes",
-        "SELECT id FROM routing_addresses",
-        "SELECT id FROM routing_pools",
-        "SELECT job_id FROM control_outbox",
-        "SELECT meter_epoch FROM traffic_state",
-        "SELECT run_id FROM traffic_state WHERE run_id IS NOT NULL",
-        "SELECT meter_epoch FROM remote_traffic_sources WHERE meter_epoch IS NOT NULL",
-        "SELECT source_administrator_id FROM proxy_policy_audit WHERE source_administrator_id IS NOT NULL",
-        "SELECT source_administrator_id FROM control_audit WHERE source_administrator_id IS NOT NULL",
-        "SELECT source_administrator_id FROM routing_audit WHERE source_administrator_id IS NOT NULL",
-        "SELECT source_administrator_id FROM preset_audit WHERE source_administrator_id IS NOT NULL",
-    ] {
-        collect_ids(connection, sql, &mut ids)?;
-    }
-    if version >= 14 {
-        for sql in [
-            "SELECT recovery_id FROM recovery_state WHERE recovery_id IS NOT NULL",
-            "SELECT source_node_id FROM recovery_state WHERE source_node_id IS NOT NULL",
-        ] {
-            collect_ids(connection, sql, &mut ids)?;
-        }
-    }
-    if version >= 15 {
-        for sql in [
-            "SELECT listener_id FROM endpoint_overrides",
-            "SELECT DISTINCT listener_id FROM endpoint_audit",
-            "SELECT source_administrator_id FROM endpoint_audit WHERE source_administrator_id IS NOT NULL",
-        ] {
-            collect_ids(connection, sql, &mut ids)?;
-        }
-    }
-    if version >= 16 {
-        for sql in [
-            "SELECT id FROM user_operations",
-            "SELECT administrator_id FROM user_operations WHERE administrator_id IS NOT NULL",
-        ] {
-            collect_ids(connection, sql, &mut ids)?;
-        }
-    }
-    if version >= 17 {
-        collect_ids(connection, "SELECT id FROM automation_principals", &mut ids)?;
-    }
-    if version >= 18 {
-        for sql in [
-            "SELECT automation_principal_id FROM user_operations WHERE automation_principal_id IS NOT NULL",
-            "SELECT automation_principal_id FROM proxy_policy_audit WHERE automation_principal_id IS NOT NULL",
-        ] {
-            collect_ids(connection, sql, &mut ids)?;
-        }
-    }
-    if version >= 19 {
-        collect_ids(
-            connection,
-            "SELECT source_administrator_id FROM proxy_admission_audit WHERE source_administrator_id IS NOT NULL",
-            &mut ids,
-        )?;
-    }
-    if version >= 20 {
-        super::targets::history::collect_source_ids(connection, &mut ids)?;
-        if ids.len() > MAX_SOURCE_IDS + MAX_HISTORY_SOURCE_IDS {
-            return Err(invalid_data(
-                "source recovery history identities exceed their capacity",
-            ));
-        }
-    }
-    if version >= 21 {
-        super::alerts::history::collect_source_ids(connection, &mut ids)?;
-        if ids.len() > MAX_SOURCE_IDS + MAX_HISTORY_SOURCE_IDS + MAX_ALERT_SOURCE_IDS {
-            return Err(invalid_data(
-                "source recovery event identities exceed their capacity",
-            ));
-        }
-    }
-    if version >= 23 {
-        super::notifications::collect_source_ids(connection, &mut ids)?;
-        if ids.len()
-            > MAX_SOURCE_IDS
-                + MAX_HISTORY_SOURCE_IDS
-                + MAX_ALERT_SOURCE_IDS
-                + 6
-                + 2 * crate::manage::notifications::MAX_EVENTS
-        {
-            return Err(invalid_data(
-                "source recovery notification identities exceed their capacity",
-            ));
-        }
-    }
-    if version >= 25 {
-        let witness = read_overview(connection)?.node_id;
-        super::witness::collect_source_ids(connection, &witness, &mut ids)?;
-    }
-    if let Some(source) = super::source::load(connection, version)? {
-        ids.insert(source.enrollment.binding_id);
-        ids.insert(source.enrollment.writer_id);
-        ids.insert(source.enrollment.witness_node_id);
-        if let Some(id) = source.floor.intent_id {
-            ids.insert(id);
-        }
-    }
-    Ok(ids)
+/// Only these four collections cross the restore boundary. Credentials, old
+/// grants, maintenance settings and presets are dropped with the source policy.
+struct Drafts {
+    users: Vec<UserRecord>,
+    prefixes: Vec<PrefixRecord>,
+    addresses: Vec<AddressRecord>,
+    pools: Vec<PoolRecord>,
 }
 
-fn collect_ids(connection: &Connection, sql: &str, ids: &mut HashSet<String>) -> io::Result<()> {
-    let mut statement = connection
-        .prepare(&format!("{sql} LIMIT {}", MAX_SOURCE_IDS + 1))
-        .map_err(|error| sqlite_error("cannot inspect source recovery identities", error))?;
-    let mut rows = statement
-        .query([])
-        .map_err(|error| sqlite_error("cannot read source recovery identities", error))?;
-    let mut count = 0;
-    while let Some(row) = rows
-        .next()
-        .map_err(|error| sqlite_error("cannot read source recovery identity", error))?
-    {
-        count += 1;
-        let value = row
-            .get_ref(0)
-            .map_err(|error| sqlite_error("cannot decode source recovery identity", error))?;
-        let id = match value {
-            rusqlite::types::ValueRef::Text(bytes) if bytes.len() == 22 => {
-                std::str::from_utf8(bytes)
-                    .map_err(|_| invalid_data("source recovery identity is not UTF-8"))?
-                    .to_owned()
+impl Drafts {
+    fn prepare(source: PolicyData) -> io::Result<Self> {
+        let mut users = source.users;
+        users.retain(|user| !user.deleted);
+        for user in &mut users {
+            user.id = Id::random()?;
+        }
+
+        let mut prefixes = source.routing.prefixes;
+        let mut prefix_ids = HashMap::new();
+        prefixes.retain(|entry| !entry.retired);
+        for entry in &mut prefixes {
+            let old = std::mem::replace(&mut entry.id, Id::random()?);
+            prefix_ids.insert(old, entry.id.clone());
+            entry.revision = Revision::INITIAL;
+        }
+
+        let mut addresses = source.routing.addresses;
+        let mut address_ids = HashMap::new();
+        addresses.retain_mut(|entry| {
+            if entry.state == ResourceState::Retired {
+                return false;
             }
-            _ => {
-                return Err(invalid_data(
-                    "source recovery identity has an invalid type or length",
-                ));
+            if let Some(id) = &mut entry.prefix_id {
+                let Some(new) = prefix_ids.get(id) else {
+                    return false;
+                };
+                id.clone_from(new);
             }
-        };
-        if !super::valid_id(&id) || count > MAX_SOURCE_IDS {
-            return Err(invalid_data(
-                "source recovery identity catalog is malformed or too large",
-            ));
+            true
+        });
+        for entry in &mut addresses {
+            let old = std::mem::replace(&mut entry.id, Id::random()?);
+            address_ids.insert(old, entry.id.clone());
+            entry.state = ResourceState::Draining;
+            entry.revision = Revision::INITIAL;
         }
-        ids.insert(id);
-        if ids.len() > MAX_SOURCE_IDS {
-            return Err(invalid_data(
-                "source recovery identity catalog exceeds its capacity",
-            ));
+
+        let mut pools = source.routing.pools;
+        pools.retain(|entry| entry.state != ResourceState::Retired);
+        for entry in &mut pools {
+            entry.id = Id::random()?;
+            entry.members.retain_mut(|id| {
+                let Some(new) = address_ids.get(id) else {
+                    return false;
+                };
+                id.clone_from(new);
+                true
+            });
+            entry.state = ResourceState::Draining;
+            entry.revision = Revision::INITIAL;
         }
-    }
-    Ok(())
-}
-
-fn fresh_id(ids: &mut HashSet<String>) -> io::Result<String> {
-    for _ in 0..ID_ATTEMPTS {
-        let id = random_id()?;
-        if ids.insert(id.clone()) {
-            return Ok(id);
-        }
-    }
-    Err(io::Error::other(
-        "cannot allocate a distinct recovery identity",
-    ))
-}
-
-/// Initializer-owned IDs cannot be redrawn after schema creation. A collision
-/// aborts the still-uncommitted restore instead of accepting identity reuse.
-fn reserve_base_id(ids: &mut HashSet<String>, id: String) -> io::Result<()> {
-    if !ids.insert(id) {
-        return Err(invalid_data(
-            "new recovery identity collided with a source or allocated identity",
-        ));
-    }
-    Ok(())
-}
-
-fn drafts(mut source: PolicyData, ids: &mut HashSet<String>) -> io::Result<PolicyData> {
-    // A recovered node has new identities and its own operator review fence.
-    // Do not import the source's operational maintenance setting or history.
-    source.accepting = true;
-    source.credentials.clear();
-    source.revision = 1;
-    source.users.retain(|user| !user.deleted);
-    for user in &mut source.users {
-        user.id = fresh_id(ids)?;
-        user.active = false;
-        user.protocols.clear();
-        user.revision = 1;
-    }
-    let mut prefixes = HashMap::new();
-    source.routing.prefixes.retain(|entry| !entry.retired);
-    for entry in &mut source.routing.prefixes {
-        let old = entry.id.clone();
-        entry.id = fresh_id(ids)?;
-        entry.revision = 1;
-        prefixes.insert(old, entry.id.clone());
-    }
-    source.routing.addresses.retain(|entry| {
-        entry.state != ResourceState::Retired
-            && entry
-                .prefix_id
-                .as_ref()
-                .is_none_or(|id| prefixes.contains_key(id))
-    });
-    let mut addresses = HashMap::new();
-    for entry in &mut source.routing.addresses {
-        let old = entry.id.clone();
-        entry.id = fresh_id(ids)?;
-        entry.prefix_id = entry
-            .prefix_id
-            .as_ref()
-            .and_then(|id| prefixes.get(id).cloned());
-        entry.state = ResourceState::Draining;
-        entry.revision = 1;
-        addresses.insert(old, entry.id.clone());
-    }
-    source
-        .routing
-        .pools
-        .retain(|entry| entry.state != ResourceState::Retired);
-    for entry in &mut source.routing.pools {
-        entry.id = fresh_id(ids)?;
-        entry.members = entry
-            .members
-            .iter()
-            .filter_map(|id| addresses.get(id).cloned())
-            .collect();
-        entry.state = ResourceState::Draining;
-        entry.revision = 1;
-    }
-    source.routing.permissions = source
-        .users
-        .iter()
-        .map(|user| RoutePermission {
-            user_id: user.id.clone(),
-            legacy_allowed: false,
-            exits: Vec::new(),
-            pools: Vec::new(),
+        Ok(Self {
+            users,
+            prefixes,
+            addresses,
+            pools,
         })
-        .collect();
-    source.presets.users = source
-        .users
-        .iter()
-        .map(|user| UserPreset::native(user.id.clone()))
-        .collect();
-    source.presets.pools = source
-        .routing
-        .pools
-        .iter()
-        .map(|pool| PoolPreset::native(pool.id.clone()))
-        .collect();
-    access::validate_policy(&source)?;
-    Ok(source)
+    }
+
+    /// The initialized database already has a fresh policy. Add disabled users
+    /// with empty grants and native presets, then load and validate it once.
+    fn write(self, connection: &Connection) -> io::Result<()> {
+        for user in self.users {
+            super::users::insert_user(
+                connection,
+                &user.id,
+                &user.name,
+                user.concurrent_limit,
+                None,
+            )?;
+        }
+        for prefix in self.prefixes {
+            prefix.save(connection)?;
+        }
+        for address in self.addresses {
+            address.save(connection)?;
+        }
+        for pool in self.pools {
+            pool.insert(connection)?;
+        }
+        Ok(())
+    }
 }
 
-fn write_drafts(connection: &Connection, policy: &PolicyData) -> io::Result<()> {
-    for user in &policy.users {
-        connection
-            .execute(
-                "INSERT INTO proxy_users VALUES(?1,?2,0,0,0,?3,1)",
-                params![user.id, user.name, user.concurrent_limit],
-            )
-            .map_err(|error| sqlite_error("cannot import disabled user draft", error))?;
-    }
-    for entry in &policy.routing.prefixes {
-        super::routing::write_entity(
-            connection,
-            &access::routing::RoutingEntity::Prefix(entry.clone()),
-        )?;
-    }
-    for entry in &policy.routing.addresses {
-        super::routing::write_entity(
-            connection,
-            &access::routing::RoutingEntity::Address(entry.clone()),
-        )?;
-    }
-    for entry in &policy.routing.pools {
-        super::routing::write_entity(
-            connection,
-            &access::routing::RoutingEntity::Pool(entry.clone()),
-        )?;
-    }
-    for entry in &policy.routing.permissions {
-        super::routing::write_permission(connection, entry)?;
-    }
-    for entry in &policy.presets.users {
-        super::presets::write_user(connection, entry)?;
-    }
-    for entry in &policy.presets.pools {
-        super::presets::write_pool(connection, entry)?;
-    }
-    Ok(())
-}
-
-fn baseline(connection: &Connection, record: &Record) -> io::Result<()> {
-    if record_in(connection)?.as_ref() != Some(record) {
-        return Err(invalid_data(
-            "recovery provenance does not match its safe baseline",
-        ));
-    }
+fn baseline(connection: &Connection, administrator_count: u32, record: &Record) -> io::Result<()> {
     backup::sqlite_checks(connection)?;
     let extra: bool = connection
         .query_row(
@@ -1157,88 +341,13 @@ fn baseline(connection: &Connection, record: &Record) -> io::Result<()> {
             "recovery schema contains unexpected executable objects",
         ));
     }
-    let overview = read_overview(connection)?;
-    if overview.administrator_count != 1 {
+    if administrator_count != 1 || super::notifications::validate_schema(connection)? != 0 {
         return Err(corrupt());
     }
-    if overview.schema_version >= 15 {
-        let endpoints = super::endpoints::read_in(connection)?;
-        if endpoints.revision != 1
-            || !endpoints.digest.is_empty()
-            || !endpoints.overrides.is_empty()
-        {
-            return Err(invalid_data(
-                "recovery must not import endpoint declarations or configuration",
-            ));
-        }
-    }
-    if overview.schema_version >= 16 {
-        super::operations::validate_snapshot(connection)?;
-        let empty: bool = connection
-            .query_row(
-                "SELECT (SELECT last_sequence=0 FROM operations_state WHERE singleton=1)
-                  AND NOT EXISTS(SELECT 1 FROM user_operations)",
-                [],
-                |row| row.get(0),
-            )
-            .map_err(|error| sqlite_error("cannot inspect recovery operation baseline", error))?;
-        if !empty {
-            return Err(invalid_data(
-                "recovery must not import operation identities or receipts",
-            ));
-        }
-    }
-    if overview.schema_version >= 17 {
-        super::automation::validate_snapshot(connection, overview.schema_version)?;
-        let empty: bool = connection
-            .query_row(
-                "SELECT (SELECT last_sequence=0 FROM automation_state WHERE singleton=1)
-               AND NOT EXISTS(SELECT 1 FROM automation_principals)
-               AND NOT EXISTS(SELECT 1 FROM automation_audit)",
-                [],
-                |row| row.get(0),
-            )
-            .map_err(|error| sqlite_error("cannot inspect recovery automation baseline", error))?;
-        if !empty {
-            return Err(invalid_data(
-                "recovery must not import automation identities or authority",
-            ));
-        }
-    }
-    if overview.schema_version >= 19 {
-        super::admission::validate_snapshot(connection)?;
-        let empty: bool = connection.query_row("SELECT (SELECT accepting=1 FROM proxy_admission_state WHERE singleton=1) AND NOT EXISTS(SELECT 1 FROM proxy_admission_audit)",[],|row|row.get(0))
-            .map_err(|error|sqlite_error("cannot inspect recovery admission baseline",error))?;
-        if !empty {
-            return Err(invalid_data(
-                "recovery must not import proxy admission settings or actors",
-            ));
-        }
-    }
-    if overview.schema_version >= 20 {
-        super::targets::history::validate_snapshot(connection)?;
-        let empty: bool = connection
-            .query_row(
-                "SELECT (SELECT last_sequence=0 FROM controller_history_state WHERE singleton=1)
-                  AND NOT EXISTS(SELECT 1 FROM controller_history)",
-                [],
-                |row| row.get(0),
-            )
-            .map_err(|error| {
-                sqlite_error("cannot inspect recovery controller history baseline", error)
-            })?;
-        if !empty {
-            return Err(invalid_data(
-                "recovery must not import controller jobs or their history",
-            ));
-        }
-    }
-    if overview.schema_version >= 21 {
-        super::alerts::history::validate_snapshot(connection)?;
-        super::alerts::history::require_empty(connection)?;
-    }
+    super::alerts::history::require_empty(connection)?;
     let policy = super::users::read_policy(connection)?;
-    if policy.revision != 1
+    if policy.revision != Revision::INITIAL
+        || !policy.accepting
         || !policy.credentials.is_empty()
         || count(policy.users.len())? != record.imported_users
         || count(policy.routing.prefixes.len())? != record.imported_prefixes
@@ -1247,22 +356,18 @@ fn baseline(connection: &Connection, record: &Record) -> io::Result<()> {
         || policy
             .users
             .iter()
-            .any(|u| u.active || u.deleted || !u.protocols.is_empty() || u.revision != 1)
-        || policy
-            .routing
-            .prefixes
-            .iter()
-            .any(|p| p.retired || p.revision != 1)
+            .any(|u| u.active || u.deleted || !u.protocols.is_empty())
+        || policy.routing.prefixes.iter().any(|p| p.retired)
         || policy
             .routing
             .addresses
             .iter()
-            .any(|a| a.state != ResourceState::Draining || a.revision != 1)
+            .any(|a| a.state != ResourceState::Draining)
         || policy
             .routing
             .pools
             .iter()
-            .any(|p| p.state != ResourceState::Draining || p.revision != 1)
+            .any(|p| p.state != ResourceState::Draining)
         || policy
             .routing
             .permissions
@@ -1283,41 +388,37 @@ fn baseline(connection: &Connection, record: &Record) -> io::Result<()> {
             "recovery drafts no longer satisfy the disabled baseline",
         ));
     }
-    for table in [
-        "peers",
-        "peer_certificates",
-        "peer_audit",
-        "proxy_credentials",
-        "proxy_policy_audit",
-        "control_receipts",
-        "control_audit",
-        "managed_targets",
-        "control_outbox",
-        "controller_audit",
-        "routing_audit",
-        "routing_exit_grants",
-        "routing_pool_grants",
-        "preset_audit",
-        "administrator_audit",
-        "traffic_series",
-        "traffic_windows",
-        "remote_traffic_sources",
-    ] {
-        let present: bool = connection
-            .query_row(
-                &format!("SELECT EXISTS(SELECT 1 FROM {table})"),
-                [],
-                |row| row.get(0),
-            )
-            .map_err(|error| sqlite_error("cannot inspect recovery security baseline", error))?;
-        if present {
-            return Err(invalid_data(
-                "recovery contains unexpected authorization or history",
-            ));
-        }
-    }
-    let valid:bool=connection.query_row("SELECT (SELECT last_sequence=0 FROM administrator_audit_state WHERE singleton=1) AND (SELECT controller_node_id IS NULL AND epoch=1 AND last_terminal_command=0 FROM control_ownership WHERE singleton=1) AND (SELECT revision=1 AND applied_revision IS NULL FROM proxy_policy_state WHERE singleton=1) AND (SELECT cursor=0 AND run_id IS NULL AND clean=1 AND loss_possible=1 AND history_gap=1 AND series_count=0 AND window_count=0 FROM traffic_state WHERE singleton=1)",[],|row|row.get(0))
-        .map_err(|error|sqlite_error("cannot inspect recovery namespaces",error))?;
+    // The restore transaction starts with no authority or history. Recheck
+    // that invariant before acknowledging a previously persisted draft.
+    let valid: bool = connection
+        .query_row(
+            "SELECT (SELECT count(*)=1 AND max(epoch)=1 AND controller_node_id IS NULL
+                        AND administrator_id IS NULL FROM control_ownership)
+            AND (SELECT applied_revision IS NULL FROM proxy_policy_state WHERE singleton=1)
+            AND (SELECT revision=1 AND digest='' FROM endpoint_state WHERE singleton=1)
+            AND (SELECT cursor=0 AND run_id IS NULL AND clean=1 AND loss_possible=1
+                        AND history_gap=1 AND window_count=0
+                 FROM traffic_state WHERE singleton=1)
+            AND NOT EXISTS(SELECT 1 FROM peers)
+            AND NOT EXISTS(SELECT 1 FROM peer_certificates)
+            AND NOT EXISTS(SELECT 1 FROM peer_audit)
+            AND NOT EXISTS(SELECT 1 FROM proxy_policy_audit)
+            AND NOT EXISTS(SELECT 1 FROM proxy_service_operations)
+            AND NOT EXISTS(SELECT 1 FROM managed_targets)
+            AND NOT EXISTS(SELECT 1 FROM controller_audit)
+            AND NOT EXISTS(SELECT 1 FROM administrator_audit)
+            AND NOT EXISTS(SELECT 1 FROM user_operations)
+            AND NOT EXISTS(SELECT 1 FROM automation_principals)
+            AND NOT EXISTS(SELECT 1 FROM automation_audit)
+            AND NOT EXISTS(SELECT 1 FROM endpoint_overrides)
+            AND NOT EXISTS(SELECT 1 FROM endpoint_audit)
+            AND NOT EXISTS(SELECT 1 FROM traffic_series)
+            AND NOT EXISTS(SELECT 1 FROM traffic_windows)
+            AND NOT EXISTS(SELECT 1 FROM remote_traffic_sources)",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|error| sqlite_error("cannot inspect recovery namespaces", error))?;
     if !valid {
         return Err(corrupt());
     }
@@ -1337,73 +438,16 @@ fn pending() -> io::Error {
     )
 }
 
-/// Remove v19 admission vocabulary from the older fixture. The original v18
-/// recovery CHECK must also exclude source19.
-#[cfg(test)]
-pub(in crate::manage) fn restore_schema_eighteen_for_test(
-    connection: &Connection,
-) -> io::Result<()> {
-    if !connection.is_autocommit() {
-        return restore_schema_eighteen_in(connection);
-    }
-    let transaction = connection
-        .unchecked_transaction()
-        .map_err(|error| sqlite_error("cannot begin schema eighteen fixture", error))?;
-    restore_schema_eighteen_in(&transaction)?;
-    transaction
-        .commit()
-        .map_err(|error| sqlite_error("cannot commit schema eighteen fixture", error))
-}
-
-#[cfg(test)]
-fn restore_schema_eighteen_in(connection: &Connection) -> io::Result<()> {
-    let version: u32 = connection
-        .pragma_query_value(None, "user_version", |row| row.get(0))
-        .map_err(|error| sqlite_error("cannot inspect admission fixture version", error))?;
-    if version < 19 {
-        return Ok(());
-    }
-    super::notifications::remove_schema_for_test(connection)?;
-    super::admission::remove_schema_for_test(connection)?;
-    super::alerts::history::remove_schema_for_test(connection)?;
-    super::targets::history::remove_schema_for_test(connection)?;
-    create_table(connection, "recovery_state_fixture18", "13,14,15,16,17,18")?;
-    connection.execute_batch("INSERT INTO recovery_state_fixture18 SELECT * FROM recovery_state; DROP TABLE recovery_state; ALTER TABLE recovery_state_fixture18 RENAME TO recovery_state; PRAGMA user_version=18;")
-        .map_err(|error|sqlite_error("cannot reconstruct schema eighteen fixture",error))
-}
-
-/// Schema28 fixtures keep the original three traffic slots and 32-KiB cache.
-#[cfg(test)]
-pub(in crate::manage) fn restore_schema_twenty_eight_for_test(
-    connection: &Connection,
-) -> io::Result<()> {
-    let tx = connection
-        .unchecked_transaction()
-        .map_err(|error| sqlite_error("cannot begin schema twenty eight fixture", error))?;
-    if record_in(&tx)?.is_some_and(|record| record.source_schema_version > 28) {
-        return Err(corrupt());
-    }
-    super::traffic::legacy_protocols_for_test(&tx)?;
-    create_table(
-        &tx,
-        "recovery_state_fixture28",
-        "13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28",
-    )?;
-    tx.execute_batch("INSERT INTO recovery_state_fixture28 SELECT * FROM recovery_state; DROP TABLE recovery_state; ALTER TABLE recovery_state_fixture28 RENAME TO recovery_state; PRAGMA user_version=28;")
-        .map_err(|error| sqlite_error("cannot reconstruct schema twenty eight fixture", error))?;
-    tx.commit()
-        .map_err(|error| sqlite_error("cannot commit schema twenty eight fixture", error))
-}
-
 #[cfg(test)]
 mod tests {
+    use super::super::open_existing;
     use super::*;
     use crate::access::{
-        Protocol,
-        routing::{AddressFamily, RoutingEntity},
+        presets::UserPreset,
+        routing::{AddressFamily, RoutePermission},
     };
-    use crate::manage::store::{self, PolicyChange};
-    use sha2::{Digest as _, Sha256};
+    use crate::manage::store::{self, RoutingMutation, apply_policy};
+    use crate::manage::views::Entity;
     use std::{fs, path::PathBuf};
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -1417,124 +461,109 @@ mod tests {
         output: PathBuf,
     }
     impl Fixture {
-        fn new() -> io::Result<Self> {
-            let root = std::env::temp_dir().join(format!("vproxy-safe-recovery-{}", random_id()?));
-            backup::create_directory(&root)?;
-            let source = root.join("source");
-            store::initialize(&source, "source node", "old-admin", PHC)?;
-            Ok(Self {
-                source,
+        fn populated() -> Result<Self, Box<dyn std::error::Error>> {
+            let root = std::env::temp_dir()
+                .join(format!("vproxy-safe-recovery-{}", RecoveryId::random()?));
+            files::create_directory(&root)?;
+            let fixture = Self {
+                source: root.join("source"),
                 package: root.join("package"),
                 output: root.join("restored"),
                 root,
-            })
-        }
-        fn populated() -> TestResultFixture {
-            let fixture = Self::new()?;
-            let connection = super::super::peers::open_existing(&fixture.source, true)?;
-            let administrator: String =
-                connection.query_row("SELECT id FROM administrators", [], |row| row.get(0))?;
-            drop(connection);
-            let mut revision = 1;
-            let mut change = |change| {
-                let result = store::apply_policy(
-                    &fixture.source,
-                    &administrator,
-                    revision,
-                    change,
-                    &store::update_lock(&fixture.source)?,
-                )?;
-                revision = result.policy.revision;
-                Ok::<_, io::Error>(result)
             };
-            let user = change(PolicyChange::CreateUser {
-                name: "draft user".into(),
-                protocols: vec![Protocol::Http, Protocol::Socks5],
-                concurrent_limit: 8,
-            })?
-            .user
-            .unwrap()
-            .id;
-            change(PolicyChange::CreateCredential {
-                user_id: user.clone(),
-            })?;
-            let prefix = match change(PolicyChange::CreatePrefix {
-                name: "inventory".into(),
-                cidr: "127.0.0.0/8".parse()?,
-            })?
-            .routing
-            .unwrap()
-            {
-                RoutingEntity::Prefix(value) => value.id,
-                _ => panic!("prefix fixture"),
+            let node =
+                store::initialize(&fixture.source, &"source node".parse()?, "old-admin", PHC)?
+                    .node_id;
+            let writer = store::Writer {
+                peer: None,
+                administrator: store::fixture_administrator(&fixture.source)?,
+                target: store::admission::Assertion {
+                    node_id: node.clone(),
+                    epoch: Revision::INITIAL,
+                },
             };
-            let address = match change(PolicyChange::CreateAddress {
-                name: "loopback".into(),
-                ip: "127.0.0.1".parse()?,
-                prefix_id: Some(prefix),
-            })?
-            .routing
-            .unwrap()
-            {
-                RoutingEntity::Address(value) => value.id,
-                _ => panic!("address fixture"),
+            let gate = store::update_lock(&fixture.source)?;
+            let user = store::users::fixture_identity(&gate, &writer)?.user.id;
+            let route = |revision, mutation: RoutingMutation| {
+                apply_policy(&gate, &writer, Revision::new(revision)?, mutation)
+                    .map(|edit| edit.value)
             };
-            let pool = match change(PolicyChange::CreatePool {
-                name: "pool".into(),
-                family: AddressFamily::V4,
-            })?
-            .routing
-            .unwrap()
-            {
-                RoutingEntity::Pool(value) => value.id,
-                _ => panic!("pool fixture"),
+            let Entity::Prefix(prefix) = route(
+                3,
+                RoutingMutation::CreatePrefix {
+                    name: "inventory".parse()?,
+                    cidr: "127.0.0.0/8".parse()?,
+                },
+            )?
+            else {
+                panic!("prefix fixture")
             };
-            change(PolicyChange::AddPoolMember {
-                pool_id: pool.clone(),
-                address_id: address.clone(),
-            })?;
-            change(PolicyChange::SetRoutePermission(RoutePermission {
-                user_id: user.clone(),
-                legacy_allowed: true,
-                exits: vec![address],
-                pools: vec![pool],
-            }))?;
-            change(PolicyChange::SetUserPresets {
-                presets: UserPreset {
+            let Entity::Address(address) = route(
+                4,
+                RoutingMutation::CreateAddress {
+                    name: "loopback".parse()?,
+                    ip: "127.0.0.1".parse()?,
+                    prefix_id: Some(prefix.id),
+                },
+            )?
+            else {
+                panic!("address fixture")
+            };
+            let Entity::Pool(pool) = route(
+                5,
+                RoutingMutation::CreatePool {
+                    name: "pool".parse()?,
+                    family: AddressFamily::V4,
+                },
+            )?
+            else {
+                panic!("pool fixture")
+            };
+            route(
+                6,
+                RoutingMutation::AddPoolMember {
+                    pool_id: pool.id.clone(),
+                    address_id: address.id.clone(),
+                },
+            )?;
+            route(
+                7,
+                RoutingMutation::SetRoutePermission {
+                    permission: RoutePermission {
+                        user_id: user.clone(),
+                        legacy_allowed: true,
+                        exits: vec![address.id],
+                        pools: vec![pool.id],
+                    },
+                },
+            )?;
+            apply_policy(
+                &gate,
+                &writer,
+                Revision::new(8)?,
+                UserPreset {
                     user_id: user,
                     default_preset: Some(crate::ebpf::Profile::Windows),
                     allowed_presets: vec![crate::ebpf::Profile::Windows],
                 },
-            })?;
-            // Endpoint metadata belongs to the old node, rather than its new drafts.
-            let node = store::inspect(&fixture.source)?.node_id;
-            let listeners = [18080]
-                .into_iter()
-                .map(|port| {
-                    let bind = std::net::SocketAddr::from(([127, 0, 0, 1], port));
-                    Ok(store::endpoints::ListenerKey {
-                        id: crate::manage::proxy::endpoint_id(
-                            &node,
-                            crate::manage::proxy::Protocol::Http,
-                            bind,
-                        ),
-                        protocol: crate::manage::proxy::Protocol::Http,
-                        bind,
-                        configured_public_address: Some(format!("old.example:{port}")),
-                    })
-                })
-                .collect::<io::Result<Vec<_>>>()?;
-            let inventory = store::endpoints::Inventory::new(&node, listeners)?;
-            let gate = store::update_lock(&fixture.source)?;
-            let state = store::endpoints::configure(&fixture.source, &gate, &inventory)?;
-            store::endpoints::change_local(
-                &fixture.source,
+            )?;
+            let bind = std::net::SocketAddr::from(([127, 0, 0, 1], 18080));
+            let protocol = crate::manage::proxy::Protocol::Http;
+            let listener = store::endpoints::ListenerKey {
+                id: crate::manage::proxy::endpoint_id(&node, protocol, bind),
+                protocol,
+                bind,
+                configured_public_address: Some("old.example:18080".into()),
+            };
+            let inventory = store::endpoints::Inventory::new(&node, vec![listener])?;
+            let revision = store::endpoints::configure(&gate, &inventory)?;
+            store::endpoints::change(
                 &gate,
-                &administrator,
-                state.revision,
-                &state.digest,
+                &writer,
+                revision,
                 &inventory,
                 &store::endpoints::Change {
+                    generation: inventory.digest.clone(),
                     listener_id: inventory.listeners[0].id.clone(),
                     selection: store::endpoints::AddressSelection::Custom {
                         public_address: "old-public.example:443".into(),
@@ -1545,56 +574,31 @@ mod tests {
             store::create_backup(&fixture.source, &fixture.package)?;
             Ok(fixture)
         }
-        fn recover(&self) -> Result<Status, Box<dyn std::error::Error>> {
-            Ok(restore(
-                &self.package,
-                &self.output,
-                "new node",
-                "new-admin",
-                "new fixture PHC",
-                identity()?,
-            )?)
-        }
     }
-    type TestResultFixture = Result<Fixture, Box<dyn std::error::Error>>;
     impl Drop for Fixture {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.root);
         }
     }
 
-    fn identity() -> Result<Identity, Box<dyn std::error::Error>> {
-        use rcgen::PublicKeyData as _;
-        let key = rcgen::KeyPair::generate()?;
-        let request = rcgen::CertificateParams::new(vec!["new.invalid".into()])?
-            .serialize_request(&key)?
-            .pem()?;
-        Ok(Identity {
-            key_pem: Zeroizing::new(key.serialize_pem()),
-            request_pem: request,
-            public_key_sha256: Sha256::digest(key.subject_public_key_info()).into(),
-        })
-    }
-
-    fn raw(directory: &Path) -> io::Result<Connection> {
-        let connection = open(
-            &directory.join(DATABASE_NAME),
-            OpenFlags::SQLITE_OPEN_READ_WRITE,
-        )?;
-        configure(&connection)?;
-        Ok(connection)
-    }
-
     #[test]
     fn restore_creates_new_disabled_drafts_and_persistent_gate_then_finalizes() -> TestResult {
         let fixture = Fixture::populated()?;
-        let source_database = fs::read(fixture.package.join(DATABASE_NAME))?;
-        let source_manifest = fs::read(fixture.package.join("manifest.json"))?;
-        let source = raw(&fixture.source)?;
-        let excluded = source_ids(&source, store::SCHEMA_VERSION)?;
-        let old = store::inspect(&fixture.source)?;
-        let restored = fixture.recover()?;
-        assert_ne!(restored.node_id, old.node_id);
+        assert!(store::lock(&fixture.package).is_err());
+        store::verify_backup(&fixture.package)?;
+        let source_database = fs::read(fixture.package.join(backup::ARCHIVE_FILE))?;
+        let source_manifest = fs::read(fixture.package.join(backup::MANIFEST_NAME))?;
+        let source = store::load_policy(&fixture.source)?;
+        let parameters = crate::manage::setup::node_request_parameters("new.invalid")?;
+        let restored = restore(
+            &fixture.package,
+            &fixture.output,
+            &"new node".parse()?,
+            "new-admin",
+            "new fixture PHC",
+            crate::manage::recovery::new_identity(parameters)?,
+        )?;
+        assert_ne!(restored.node_id, store::inspect(&fixture.source)?.node_id);
         let endpoint_state = store::endpoints::read(&fixture.output)?;
         assert!(endpoint_state.digest.is_empty());
         assert!(endpoint_state.overrides.is_empty());
@@ -1610,13 +614,11 @@ mod tests {
             (1, 1, 1, 1)
         );
         assert_eq!(
-            startup(&fixture.output).unwrap_err().kind(),
+            startup(&fixture.output).err().unwrap().kind(),
             io::ErrorKind::PermissionDenied
         );
         assert_eq!(
-            super::super::peers::open_existing(&fixture.output, true)
-                .unwrap_err()
-                .kind(),
+            open_existing(&fixture.output, true).unwrap_err().kind(),
             io::ErrorKind::PermissionDenied
         );
         let policy = store::load_policy(&fixture.output)?;
@@ -1627,34 +629,76 @@ mod tests {
                 .all(|user| !user.active && user.protocols.is_empty())
         );
         assert!(policy.credentials.is_empty());
-        let destination = raw(&fixture.output)?;
-        baseline(&destination, &record)?;
-        for id in source_ids(&destination, store::SCHEMA_VERSION)? {
-            if id != record.source_node_id {
-                assert!(!excluded.contains(&id), "recovery reused a source identity");
-            }
+        // The public catalog must reflect the re-keyed pool membership, but
+        // none of the previous user's routing authority.
+        let catalog = store::Catalog::local(&fixture.output);
+        fn page<C>(after: Option<C>) -> store::PageRequest<C> {
+            store::PageRequest { after, limit: 1 }
         }
+        let pools = catalog.pools(page(None))?;
+        let pool = &pools.items[0];
+        assert_eq!(pool.member_count, 1);
+        let members = catalog.pool_members(&pool.pool.id, page(None))?;
+        assert_eq!(members.items, policy.routing.pools[0].members);
+        let end = catalog.pool_members(&pool.pool.id, page(members.items.into_iter().next()))?;
+        assert!(end.items.is_empty() && end.next_cursor.is_none());
+        let (_, grants) = catalog.route_permission(&policy.users[0].id)?;
+        assert!(!grants.legacy_allowed && grants.exits.is_empty() && grants.pools.is_empty());
+        let destination = open(
+            &fixture.output.join(DATABASE_NAME),
+            OpenFlags::SQLITE_OPEN_READ_WRITE,
+        )?;
+        assert_ne!(policy.users[0].id, source.users[0].id);
+        assert_ne!(
+            policy.routing.addresses[0].id,
+            source.routing.addresses[0].id
+        );
+        assert_ne!(pool.pool.id, source.routing.pools[0].id);
+        assert_eq!(
+            policy.routing.addresses[0].prefix_id.as_ref(),
+            Some(&policy.routing.prefixes[0].id)
+        );
         let phc: String =
             destination.query_row("SELECT password_hash FROM administrators", [], |row| {
                 row.get(0)
             })?;
         assert_eq!(phc, "new fixture PHC");
-        let key = fs::read(fixture.output.join("node.key"))?;
-        assert!(!key.is_empty());
         assert!(fs::metadata(fixture.output.join("node.csr"))?.len() > 0);
+        // A changed draft cannot be acknowledged just by knowing its ID.
+        destination.execute("UPDATE proxy_users SET active=1", [])?;
+        assert!(finalize(&fixture.output, &record.id).is_err());
+        destination.execute("UPDATE proxy_users SET active=0", [])?;
         drop(destination);
-        assert!(finalize(&fixture.output, &random_id()?).is_err());
+        assert!(finalize(&fixture.output, &RecoveryId::random()?).is_err());
         let ready = finalize(&fixture.output, &record.id)?;
         assert_eq!(ready.recovery.as_ref().unwrap().phase, Phase::Ready);
-        assert_eq!(startup(&fixture.output)?, Some(record.node_key_sha256));
-        assert!(super::super::peers::open_existing(&fixture.output, true).is_ok());
+        assert_eq!(startup(&fixture.output)?.1, Some(record.node_key_sha256));
+        assert!(open_existing(&fixture.output, true).is_ok());
         assert!(finalize(&fixture.output, &record.id).is_err());
+
+        // A snapshot preserves reviewed provenance, even though its SQLite
+        // namespace prevents the file from becoming a live management store.
+        let archive = fixture.root.join("identity");
+        store::create_identity_snapshot(
+            &store::lock(&fixture.output)?,
+            &store::update_lock(&fixture.output)?,
+            &archive,
+            record.node_key_sha256,
+        )?;
+        store::verify_backup(&archive)?;
+        let snapshot = archive.join(backup::ARCHIVE_FILE);
+        let db = open(&snapshot, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let retained = store::read_overview_as(&db, backup::SNAPSHOT_ID)?;
+        assert_eq!(retained.recovery, ready.recovery);
+        assert!(read_node(&db).is_err());
+        drop(db);
+        assert!(startup(&archive).is_err());
         assert_eq!(
-            fs::read(fixture.package.join(DATABASE_NAME))?,
+            fs::read(fixture.package.join(backup::ARCHIVE_FILE))?,
             source_database
         );
         assert_eq!(
-            fs::read(fixture.package.join("manifest.json"))?,
+            fs::read(fixture.package.join(backup::MANIFEST_NAME))?,
             source_manifest
         );
         Ok(())

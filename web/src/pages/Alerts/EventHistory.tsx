@@ -24,14 +24,14 @@ import type {
   AlertEventPage,
   AlertEpisode,
 } from "../../api/alertEvents";
-import { alertCodes, type AlertCode } from "../../api/alerts";
 import { apiError, ApiError, type ManagementClient } from "../../api/client";
+import { schemas } from "../../api/contract";
 import { canonicalRevision } from "../../api/proxy";
 import { errorMessage } from "../../api/messages";
 import { useManagement } from "../../auth/context";
 import { scopeHref } from "../../routing/scope";
 import type { AckReview } from "../../auth/alert-acknowledgements";
-import { useMessages, type MessageKey } from "../../hooks/useMessages";
+import { useMessages } from "../../hooks/useMessages";
 import EpisodeReview, { recordedTime } from "./EpisodeReview";
 
 export default function EventHistory({
@@ -300,12 +300,7 @@ export default function EventHistory({
       ? t("alertEvents.unknownTime")
       : (recordedTime(value, intl.locale) ??
         t("alertEvents.outsideDate", { value }));
-  const reason = (event: AlertEvent) =>
-    t(
-      alertCodes.includes(event.code as AlertCode)
-        ? (`alerts.code.${event.code}` as MessageKey)
-        : "alerts.code.unknown",
-    );
+  const reason = (event: AlertEvent) => t(`alerts.code.${event.code}`);
   const columns: ColumnsType<AlertEvent> = [
     { title: t("alertEvents.sequence"), dataIndex: "sequence" },
     {
@@ -369,36 +364,36 @@ export default function EventHistory({
       {current?.page?.trimmed !== undefined && current.page.trimmed !== "0" && (
         <Alert showIcon type="warning" title={t("alertEvents.trimmed")} />
       )}
-      <Button
-        aria-label={t("alertEvents.refresh")}
-        aria-busy={!!current?.loading}
-        loading={!!current?.loading}
-        disabled={readBlocked}
-        onClick={() => void page([undefined])}
-      >
-        {t("alertEvents.refresh")}
-      </Button>
-      <label htmlFor="alert-event-id">{t("alertEvents.eventId")}</label>
-      <Typography.Text type="secondary">
-        {t("alertEvents.exactHint")}
-      </Typography.Text>
-      <Space.Compact className="full-width">
-        <Input
-          id="alert-event-id"
-          value={idInput}
-          maxLength={19}
-          status={invalid ? "error" : undefined}
+      <div className="management-filter-bar">
+        <Button
+          aria-label={t("alertEvents.refresh")}
+          aria-busy={!!current?.loading}
+          loading={!!current?.loading}
           disabled={readBlocked}
-          onChange={(event) => {
-            setIdInput(event.target.value);
-            setInvalid(false);
-          }}
-          onPressEnter={() => void exact(idInput)}
-        />
-        <Button disabled={readBlocked} onClick={() => void exact(idInput)}>
-          {t("alertEvents.lookup")}
+          onClick={() => void page([undefined])}
+        >
+          {t("alertEvents.refresh")}
         </Button>
-      </Space.Compact>
+        <Space.Compact className="management-id-lookup">
+          <Input
+            aria-label={t("alertEvents.eventId")}
+            placeholder={t("alertEvents.eventId")}
+            inputMode="numeric"
+            value={idInput}
+            maxLength={schemas.Revision.maxLength}
+            status={invalid ? "error" : undefined}
+            disabled={readBlocked}
+            onChange={(event) => {
+              setIdInput(event.target.value);
+              setInvalid(false);
+            }}
+            onPressEnter={() => void exact(idInput)}
+          />
+          <Button disabled={readBlocked} onClick={() => void exact(idInput)}>
+            {t("alertEvents.lookup")}
+          </Button>
+        </Space.Compact>
+      </div>
       {invalid && (
         <Typography.Text type="danger">
           {t("alertEvents.invalidId")}

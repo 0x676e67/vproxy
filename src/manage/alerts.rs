@@ -1,7 +1,7 @@
 //! In-process operations incidents derived from existing, bounded observations.
 //!
-//! This monitor never probes, contacts a node or repairs policy. On schema21,
-//! accepted incident transitions are journaled before publishing their RAM view.
+//! This monitor never probes, contacts a node or repairs policy. Accepted
+//! incident transitions are journaled before publishing their RAM view.
 //! A healthy observation closes only its own incident episode; losing evidence
 //! does not turn a failure into recovery. Process restart deliberately starts a
 //! new boot; durable history cannot restore current freshness or prove recovery.
@@ -11,10 +11,12 @@ mod journal;
 mod maintenance;
 mod remote;
 
+use crate::manage::{AlertBootId, AlertResourceId, NodeId};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     io,
     net::SocketAddr,
+    num::NonZeroU64,
     sync::{
         Arc, Mutex, MutexGuard,
         atomic::{AtomicBool, Ordering},
@@ -22,32 +24,38 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use crate::access::{
+    Revision,
+    revision::{Counter, PositiveCounter},
+    valid_id,
+};
 use serde::{Deserialize, Serialize};
 use tokio::time::{Instant, MissedTickBehavior};
 use tokio_util::sync::CancellationToken;
 
-use super::store::alerts::history::{EndReason, Observation, Transition, TransitionKind};
-use super::{acme, certificates, health, policy::Coordinator, traffic};
+use super::store::alerts::history::{Observation, Transition, TransitionKind};
+use super::{acme, api::pagination, certificates, contract, health, policy::Coordinator, traffic};
 
-const MAX_ACTIVE: usize = 6_144;
+// Local health checks, mirrored alerts and observer failures have independent
+// budgets. Every active incident belongs to a source in one of these groups.
+const MAX_LOCAL: usize = 6_144;
 const MAX_REMOTE: usize = 4_096;
-const MAX_REMOTE_SOURCES: usize = 128;
-const MAX_TOTAL: usize = 12_288;
-// The actual source bound is 1024 addresses × five checks, 128 targets ×
-// traffic/job, plus catalog, policy, checkpoint, three continuity facts and
-// at most eighteen loaded TLS identities with metadata/validity slots, plus
-// the two local ACME attempt/worker slots.
-// Both active incidents and remembered healthy evidence stay below this cap;
-// authoritative retirement removes remembered keys instead of leaking history.
+pub(super) const MAX_REMOTE_SOURCES: usize = 128;
+pub(super) const SOURCE_LIMITS: [usize; 3] = [MAX_LOCAL, MAX_REMOTE, MAX_REMOTE_SOURCES];
+pub(super) const MAX_TOTAL: usize = MAX_LOCAL + MAX_REMOTE + MAX_REMOTE_SOURCES;
 const MAX_RECENT: usize = 256;
 const MAX_PAGE: u32 = 16;
+const DEFAULT_PAGE: u32 = 10;
 const INTERVAL: Duration = Duration::from_secs(5);
 // A fully escaped maximum cursor still fits before individual query decoding.
-const MAX_QUERY_BYTES: usize = 768;
+pub(super) const MAX_QUERY_BYTES: usize = 768;
+pub(super) const MAX_CURSOR_BYTES: usize = 160;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
+#[derive(
+    Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize, utoipa::ToSchema,
+)]
 #[serde(rename_all = "snake_case")]
+#[schema(as = AlertKind)]
 pub(super) enum Kind {
     EgressCheck,
     HealthCatalog,
@@ -58,22 +66,194 @@ pub(super) enum Kind {
     TrafficCheckpoint,
     TrafficContinuity,
     RemoteTraffic,
-    RemoteJob,
     /// This observer cannot obtain current evidence from a selected peer. It
     /// does not assert that the peer's proxy or any of its own sources failed.
     RemoteObservation,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+impl Kind {
+    pub(super) fn local(self) -> bool {
+        !matches!(self, Self::RemoteTraffic | Self::RemoteObservation)
+    }
+
+    pub(super) fn egress(self) -> bool {
+        matches!(self, Self::EgressCheck | Self::HealthCatalog)
+    }
+
+    pub(super) fn requires_resource(self) -> bool {
+        matches!(self, Self::EgressCheck | Self::ProxyTls)
+    }
+
+    pub(super) fn mirrored(self, origin: &NodeId, node: &NodeId) -> bool {
+        origin != node && self.local()
+    }
+
+    pub(super) fn budget(self, origin: &NodeId, node: &NodeId) -> usize {
+        if self == Self::RemoteObservation {
+            2
+        } else if self.mirrored(origin, node) {
+            1
+        } else {
+            0
+        }
+    }
+
+    /// Shared observation vocabulary and field rules. Return the canonical
+    /// code and local slot; a remote-import slot keeps its separate lineage.
+    pub(super) fn observation(
+        self,
+        code: &str,
+        resource: Option<&AlertResourceId>,
+        check: Option<health::CheckKind>,
+        target: Option<SocketAddr>,
+    ) -> Option<(&'static str, &'static str)> {
+        if resource.is_some() != self.requires_resource() {
+            return None;
+        }
+        if self == Self::EgressCheck {
+            let valid = match check {
+                Some(health::CheckKind::Bind) => target.is_none(),
+                Some(health::CheckKind::Tcp) => target.is_some_and(health::valid_target),
+                None => false,
+            };
+            if !valid {
+                return None;
+            }
+        } else if check.is_some() || target.is_some() {
+            return None;
+        }
+        self.codes().find(|(known, _)| *known == code)
+    }
+
+    /// Validation and the offline API export share the same reason codes and slots.
+    pub(super) fn codes(self) -> impl Iterator<Item = (&'static str, &'static str)> {
+        let groups: &'static [(&'static str, &'static [&'static str])] = match self {
+            Self::EgressCheck => &[(
+                "bind",
+                &[
+                    "egress_address_unavailable",
+                    "egress_connection_refused",
+                    "egress_timed_out",
+                    "egress_permission_denied",
+                    "egress_network_unreachable",
+                    "egress_failed",
+                    "egress_family_mismatch",
+                ],
+            )],
+            Self::HealthCatalog => &[(
+                "catalog",
+                &["health_catalog_unavailable", "health_catalog_stale"],
+            )],
+            Self::ManagementHttps => &[
+                (
+                    "certificate",
+                    &[
+                        "https_identity_unavailable",
+                        "https_identity_expiring",
+                        "https_identity_expired",
+                        "https_identity_not_yet_valid",
+                    ],
+                ),
+                ("metadata", &["https_identity_metadata_unavailable"]),
+                (
+                    "attempt",
+                    &["acme_attempt_unavailable", "acme_review_required"],
+                ),
+                ("worker", &["acme_worker_stopped"]),
+            ],
+            Self::NodeTls => &[
+                (
+                    "certificate",
+                    &[
+                        "node_tls_identity_unavailable",
+                        "node_tls_identity_expiring",
+                        "node_tls_identity_expired",
+                        "node_tls_identity_not_yet_valid",
+                    ],
+                ),
+                ("metadata", &["node_tls_identity_metadata_unavailable"]),
+            ],
+            Self::ProxyTls => &[
+                (
+                    "certificate",
+                    &[
+                        "proxy_tls_identity_unavailable",
+                        "proxy_tls_identity_expiring",
+                        "proxy_tls_identity_expired",
+                        "proxy_tls_identity_not_yet_valid",
+                    ],
+                ),
+                ("metadata", &["proxy_tls_identity_metadata_unavailable"]),
+            ],
+            Self::Policy => &[
+                (
+                    "policy",
+                    &[
+                        "proxy_not_running",
+                        "policy_publication_unavailable",
+                        "policy_not_applied",
+                    ],
+                ),
+                (
+                    "runtime",
+                    &["proxy_drain_failed", "proxy_drain_interrupted"],
+                ),
+            ],
+            Self::TrafficCheckpoint => &[(
+                "checkpoint",
+                &["traffic_checkpoint_failed", "traffic_checkpoint_stale"],
+            )],
+            Self::TrafficContinuity => &[
+                ("loss", &["traffic_loss_possible"]),
+                ("history", &["traffic_history_gap"]),
+                ("time", &["traffic_time_uncertain"]),
+            ],
+            Self::RemoteTraffic => &[(
+                "traffic",
+                &[
+                    "remote_traffic_continuity_error",
+                    "remote_traffic_not_authorized",
+                    "remote_collector_unavailable",
+                    "remote_traffic_unsupported",
+                    "remote_traffic_unavailable",
+                    "remote_traffic_stale",
+                ],
+            )],
+            Self::RemoteObservation => &[(
+                "operations",
+                &[
+                    "remote_observation_unavailable",
+                    "remote_observation_unsupported",
+                    "remote_observation_not_authorized",
+                    "remote_observation_stale",
+                    "remote_observation_incomplete",
+                    "remote_observation_capacity",
+                    "remote_observation_pending",
+                    "remote_observation_changed",
+                ],
+            )],
+        };
+        groups
+            .iter()
+            .flat_map(|&(slot, codes)| codes.iter().map(move |&code| (code, slot)))
+    }
+}
+
+/// Recovery requires a newer successful observation. An unmonitored source has no such proof.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "snake_case")]
+#[schema(as = AlertStatus)]
 pub(super) enum Status {
     Active,
     Recovered,
     Unmonitored,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "snake_case")]
+#[schema(default = Filter::default)]
 pub(super) enum Filter {
+    #[default]
     Active,
     Recent,
 }
@@ -91,6 +271,22 @@ pub(super) struct Query {
     pub(super) limit: u32,
 }
 
+fn cursor() -> utoipa::openapi::Ref {
+    utoipa::openapi::Ref::from_schema_name("AlertCursor")
+}
+
+#[derive(Deserialize, utoipa::IntoParams)]
+#[serde(deny_unknown_fields)]
+#[into_params(parameter_in = Query)]
+pub(super) struct Parameters {
+    #[param(inline)]
+    state: Option<Filter>,
+    #[param(schema_with = cursor)]
+    after: Option<String>,
+    #[param(schema_with = pagination::limit_schema::<DEFAULT_PAGE, MAX_PAGE>)]
+    limit: Option<String>,
+}
+
 impl Query {
     /// Parse only observation state, a bounded opaque cursor and page size.
     /// This does not read a monitor or accept a remote destination.
@@ -99,70 +295,28 @@ impl Query {
         if raw.len() > MAX_QUERY_BYTES {
             return Err(PageError::InvalidQuery);
         }
-        #[derive(Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct Parameters {
-            state: Option<String>,
-            after: Option<String>,
-            limit: Option<String>,
-        }
         let input: Parameters =
             serde_urlencoded::from_str(raw).map_err(|_| PageError::InvalidQuery)?;
-        let filter = match input.state.as_deref().unwrap_or("active") {
-            "active" => Filter::Active,
-            "recent" => Filter::Recent,
-            _ => return Err(PageError::InvalidQuery),
-        };
-        if input
-            .after
-            .as_ref()
-            .is_some_and(|value| value.is_empty() || value.len() > 160 || !value.is_ascii())
-        {
+        if input.after.as_ref().is_some_and(|value| {
+            value.is_empty() || value.len() > MAX_CURSOR_BYTES || !value.is_ascii()
+        }) {
             return Err(PageError::InvalidQuery);
         }
-        let limit = input
-            .limit
-            .map(|text| {
-                text.parse::<u32>()
-                    .ok()
-                    .filter(|value| (1..=MAX_PAGE).contains(value) && value.to_string() == text)
-                    .ok_or(PageError::InvalidQuery)
-            })
-            .transpose()?
-            .unwrap_or(10);
+        let limit = pagination::limit(input.limit.as_deref(), DEFAULT_PAGE, MAX_PAGE)
+            .ok_or(PageError::InvalidQuery)?;
         Ok(Self {
-            filter,
+            filter: input.state.unwrap_or_default(),
             after: input.after,
             limit,
         })
     }
-
-    /// Validate a cursor against the source's boot and egress-only revision.
-    /// Local all-source cursors belong to another namespace and are rejected.
-    pub(super) fn egress_offset(&self, boot: &str, revision: u64) -> Result<usize, PageError> {
-        scoped_cursor(
-            self.after.as_deref(),
-            boot,
-            revision,
-            self.filter.egress_code(),
-            ["egress-active", "egress-recent"],
-        )
-    }
-
-    /// A node-self page is distinct from both the local administrator's full
-    /// inventory and the older independently counted egress projection.
-    pub(super) fn node_offset(&self, boot: &str, revision: u64) -> Result<usize, PageError> {
-        scoped_cursor(
-            self.after.as_deref(),
-            boot,
-            revision,
-            self.filter.node_code(),
-            ["node-active", "node-recent"],
-        )
-    }
 }
 
-#[derive(Clone, Copy, Serialize)]
+/// A configured source may still lack fresh evidence. Coverage makes no claim
+/// about proxy reachability, applied policy or certificate trust.
+#[derive(Clone, Copy, Serialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
+#[schema(as = AlertCoverage)]
 pub(super) struct Coverage {
     pub(super) local_egress: bool,
     pub(super) local_traffic: bool,
@@ -172,71 +326,90 @@ pub(super) struct Coverage {
     pub(super) local_management_https: bool,
     pub(super) local_node_tls: bool,
     pub(super) local_proxy_tls: bool,
-    /// Local registered-target/cache/job facts remain covered even without an
+    /// Local target registrations and traffic caches remain covered even without an
     /// outbound collector. That configuration becomes its own precise issue;
     /// it never becomes a claim that the remote node or proxy is offline.
     pub(super) remote_cached: bool,
-    pub(super) remote_egress: bool,
+    /// Opt-in collection of a registered target's own observations only.
     pub(super) remote_observation: bool,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+pub(super) fn alert_code() -> utoipa::openapi::Ref {
+    utoipa::openapi::Ref::from_schema_name("AlertCode")
+}
+
+fn nullable_cursor() -> utoipa::openapi::schema::AnyOfBuilder {
+    contract::nullable(cursor())
+}
+
+/// An incident ID belongs to one monitor boot. Wall-clock timestamps are
+/// optional display metadata. Age measures observation freshness, not uptime.
+#[derive(Clone, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
+#[schema(as = AlertIncident)]
 pub(super) struct Alert {
-    pub(super) id: String,
+    pub(super) id: PositiveCounter,
     pub(super) kind: Kind,
-    pub(super) origin_node_id: String,
-    pub(super) resource_id: Option<String>,
+    pub(super) origin_node_id: NodeId,
+    #[schema(required)]
+    pub(super) resource_id: Option<AlertResourceId>,
+    #[schema(required)]
     pub(super) check: Option<health::CheckKind>,
+    #[schema(value_type = Option<String>, max_length = 64, required)]
     pub(super) target: Option<SocketAddr>,
     pub(super) status: Status,
+    #[schema(schema_with = alert_code)]
     pub(super) code: String,
-    pub(super) first_observed_at_unix_ms: Option<String>,
-    pub(super) last_observed_at_unix_ms: Option<String>,
-    pub(super) ended_at_unix_ms: Option<String>,
-    pub(super) age_millis: String,
-    pub(super) evidence_sequence: Option<String>,
+    #[schema(required)]
+    pub(super) first_observed_at_unix_ms: Option<Counter>,
+    #[schema(required)]
+    pub(super) last_observed_at_unix_ms: Option<Counter>,
+    #[schema(required)]
+    pub(super) ended_at_unix_ms: Option<Counter>,
+    pub(super) age_millis: Counter,
+    #[schema(required)]
+    pub(super) evidence_sequence: Option<Counter>,
     pub(super) evidence_fresh: bool,
 }
 
-#[derive(Serialize)]
+/// Process-local view. A change of boot, membership or evidence invalidates
+/// the cursor. Only the history API retains transitions across restarts.
+#[derive(Serialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
+#[schema(as = AlertPage)]
 pub(super) struct Page {
-    pub(super) boot_id: String,
-    pub(super) revision: String,
-    pub(super) observed_at_unix_ms: Option<String>,
-    pub(super) age_millis: Option<String>,
+    pub(super) boot_id: AlertBootId,
+    pub(super) revision: PositiveCounter,
+    #[schema(required)]
+    pub(super) observed_at_unix_ms: Option<Counter>,
+    #[schema(required)]
+    pub(super) age_millis: Option<Counter>,
     pub(super) collection_error: bool,
     pub(super) coverage: Coverage,
+    #[schema(schema_with = contract::count::<MAX_TOTAL>)]
     pub(super) active_count: u32,
+    #[schema(schema_with = contract::count::<MAX_RECENT>)]
     pub(super) recent_count: u32,
-    pub(super) dropped: String,
+    pub(super) dropped: Counter,
+    #[schema(schema_with = contract::items::<Alert, { MAX_PAGE as usize }>)]
     pub(super) items: Vec<Alert>,
+    #[schema(schema_with = nullable_cursor, required)]
     pub(super) next_cursor: Option<String>,
 }
 
-/// Only this node's egress observations. Counts and errors describe this
-/// projection, not the node's remote directory or other management services.
-#[derive(Serialize, Deserialize)]
+/// An egress-only page exposes no other configured sources.
+#[derive(Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-pub(super) struct EgressPage {
-    pub(super) node_id: String,
-    pub(super) boot_id: String,
-    pub(super) revision: String,
-    pub(super) observed_at_unix_ms: Option<String>,
-    pub(super) age_millis: Option<String>,
-    pub(super) collection_error: bool,
-    pub(super) monitored: bool,
-    pub(super) active_count: u32,
-    pub(super) recent_count: u32,
-    pub(super) dropped: String,
-    pub(super) items: Vec<Alert>,
-    pub(super) next_cursor: Option<String>,
+#[schema(as = EgressAlertCoverage)]
+pub(super) struct EgressCoverage {
+    pub(super) local_egress: bool,
 }
 
 /// Configured sources on the selected node, without its downstream directory
 /// or cache coverage. A true flag is not evidence that a service is healthy.
-#[derive(Clone, Copy, Serialize, Deserialize)]
+#[derive(Clone, Copy, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
+#[schema(as = NodeAlertCoverage)]
 pub(super) struct LocalCoverage {
     pub(super) local_egress: bool,
     pub(super) local_traffic: bool,
@@ -246,24 +419,84 @@ pub(super) struct LocalCoverage {
     pub(super) local_proxy_tls: bool,
 }
 
+impl From<Coverage> for LocalCoverage {
+    fn from(coverage: Coverage) -> Self {
+        Self {
+            local_egress: coverage.local_egress,
+            local_traffic: coverage.local_traffic,
+            local_proxy_expected: coverage.local_proxy_expected,
+            local_management_https: coverage.local_management_https,
+            local_node_tls: coverage.local_node_tls,
+            local_proxy_tls: coverage.local_proxy_tls,
+        }
+    }
+}
+
 /// A bounded view of this node's own incidents, not a recursively forwarded
 /// fleet view or durable history. IDs and revisions share the local monitor;
 /// gaps and conservative cursor invalidation can reflect excluded activity.
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-pub(super) struct NodePage {
-    pub(super) node_id: String,
-    pub(super) boot_id: String,
-    pub(super) revision: String,
-    pub(super) observed_at_unix_ms: Option<String>,
-    pub(super) age_millis: Option<String>,
+pub(super) struct RemotePage<C> {
+    pub(super) node_id: NodeId,
+    pub(super) boot_id: AlertBootId,
+    pub(super) revision: PositiveCounter,
+    #[schema(required)]
+    pub(super) observed_at_unix_ms: Option<Counter>,
+    #[schema(required)]
+    pub(super) age_millis: Option<Counter>,
     pub(super) collection_error: bool,
-    pub(super) coverage: LocalCoverage,
+    pub(super) coverage: C,
+    #[schema(schema_with = contract::count::<MAX_LOCAL>)]
     pub(super) active_count: u32,
+    #[schema(schema_with = contract::count::<MAX_RECENT>)]
     pub(super) recent_count: u32,
-    pub(super) dropped: String,
+    pub(super) dropped: Counter,
+    #[schema(schema_with = contract::items::<Alert, { MAX_PAGE as usize }>)]
     pub(super) items: Vec<Alert>,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    #[schema(schema_with = nullable_cursor, required)]
     pub(super) next_cursor: Option<String>,
+}
+
+pub(super) type NodePage = RemotePage<LocalCoverage>;
+pub(super) type EgressPage = RemotePage<EgressCoverage>;
+
+impl<C> RemotePage<C> {
+    /// A peer must return the requested slice and the next cursor for its own
+    /// projection. A fleet or operations cursor cannot continue an egress page.
+    pub(super) fn check_pagination(
+        &self,
+        query: &Query,
+        scope: PageScope,
+    ) -> Result<(), PageError> {
+        let revision = self.revision.get();
+        if self.active_count as usize > MAX_LOCAL || self.recent_count as usize > MAX_RECENT {
+            return Err(PageError::InvalidQuery);
+        }
+        let offset = scoped_cursor(
+            query.after.as_deref(),
+            &self.boot_id,
+            revision,
+            query.filter,
+            scope,
+        )?;
+        let total = match query.filter {
+            Filter::Active => self.active_count,
+            Filter::Recent => self.recent_count,
+        } as usize;
+        let remaining = total.checked_sub(offset).ok_or(PageError::InvalidQuery)?;
+        if self.items.len() != remaining.min(query.limit as usize) {
+            return Err(PageError::InvalidQuery);
+        }
+        let next = offset
+            .checked_add(self.items.len())
+            .ok_or(PageError::InvalidQuery)?;
+        if self.next_cursor != scope.cursor(&self.boot_id, revision, query.filter, next, total) {
+            return Err(PageError::InvalidQuery);
+        }
+        Ok(())
+    }
 }
 
 /// One atomic node-self inventory. Capacity is rejected, never truncated into
@@ -271,16 +504,16 @@ pub(super) struct NodePage {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct NodeSnapshot {
-    pub(super) node_id: String,
-    pub(super) boot_id: String,
-    pub(super) revision: String,
-    pub(super) observed_at_unix_ms: Option<String>,
-    pub(super) age_millis: Option<String>,
+    pub(super) node_id: NodeId,
+    pub(super) boot_id: AlertBootId,
+    pub(super) revision: PositiveCounter,
+    pub(super) observed_at_unix_ms: Option<Counter>,
+    pub(super) age_millis: Option<Counter>,
     pub(super) collection_error: bool,
     pub(super) coverage: LocalCoverage,
     pub(super) active_count: u32,
     pub(super) recent_count: u32,
-    pub(super) dropped: String,
+    pub(super) dropped: Counter,
     pub(super) active: Vec<Alert>,
     pub(super) recent: Vec<Alert>,
 }
@@ -296,7 +529,7 @@ pub(super) struct Handle(Arc<Shared>);
 
 pub(super) struct Runner {
     policy: Arc<Coordinator>,
-    node_id: String,
+    node_id: NodeId,
     health: Option<health::Handle>,
     traffic: Option<traffic::Handle>,
     acme: Option<acme::Handle>,
@@ -304,23 +537,19 @@ pub(super) struct Runner {
     proxy_expected: bool,
     remote_collector_available: bool,
     shared: Arc<Shared>,
-    remote_clocks: BTreeMap<String, collect::RemoteClock>,
+    remote_clocks: BTreeMap<NodeId, collect::RemoteClock>,
     certificate_clocks: BTreeMap<Key, collect::CertificateClock>,
     pending_policy: Option<(String, Instant)>,
     started: Instant,
     // Fixed local classifications only, never retained io::Error messages.
     collection_failures: Vec<collect::Failure>,
-    history_enabled: bool,
-    history_started: bool,
-    history_sequence: u64,
-    history_pending: Option<Arc<journal::Prepared>>,
+    journal: journal::Journal,
     history_failure: Option<io::ErrorKind>,
-    history_blocked: bool,
     observations: Option<super::observations::Handle>,
 }
 
 struct Shared {
-    boot_id: String,
+    boot_id: AlertBootId,
     coverage: Coverage,
     state: Mutex<Arc<State>>,
     available: AtomicBool,
@@ -331,12 +560,12 @@ struct Shared {
 /// clone a small page; neither path holds this mutex across I/O or an await.
 #[derive(Clone)]
 struct State {
-    node_id: String,
-    // Internal accepted-frame identity. Error overlays advance page revisions,
-    // but never this generation or source clocks, IDs and evidence sequences.
-    generation: u64,
-    revision: u64,
-    next_id: u64,
+    node_id: NodeId,
+    // Last nonempty journal batch accepted with this projection. Availability
+    // overlays and frames with no transitions do not advance it.
+    batch_sequence: u64,
+    revision: NonZeroU64,
+    next_id: Option<NonZeroU64>,
     evidence: u64,
     completed: Option<Instant>,
     observed_at: Option<u64>,
@@ -359,9 +588,9 @@ struct State {
 /// or retained copy of the egress inventory is needed.
 #[derive(Clone)]
 struct EgressMetadata {
-    revision: u64,
+    revision: NonZeroU64,
     // Gaps must describe only exported episodes/metadata, not other services.
-    next_id: u64,
+    next_id: Option<NonZeroU64>,
     evidence: u64,
     completed: Option<Instant>,
     observed_at: Option<u64>,
@@ -375,31 +604,21 @@ struct EgressMetadata {
 /// an older resource or process recovered.
 struct Key {
     kind: Kind,
-    origin: String,
-    resource: Option<String>,
+    origin: NodeId,
+    resource: Option<AlertResourceId>,
     slot: String,
 }
 
 impl Key {
-    fn mirrored(&self, node_id: &str) -> bool {
-        self.origin != node_id
-            && !matches!(
-                self.kind,
-                Kind::RemoteTraffic | Kind::RemoteJob | Kind::RemoteObservation
-            )
+    fn mirrored(&self, node_id: &NodeId) -> bool {
+        self.kind.mirrored(&self.origin, node_id)
     }
 
-    fn budget(&self, node_id: &str) -> usize {
-        if self.kind == Kind::RemoteObservation {
-            2
-        } else if self.mirrored(node_id) {
-            1
-        } else {
-            0
-        }
+    fn budget(&self, node_id: &NodeId) -> usize {
+        self.kind.budget(&self.origin, node_id)
     }
 
-    fn covered(&self, node_id: &str, local: &BTreeSet<Kind>, remote: &BTreeSet<String>) -> bool {
+    fn covered(&self, node_id: &NodeId, local: &BTreeSet<Kind>, remote: &BTreeSet<NodeId>) -> bool {
         if self.mirrored(node_id) {
             remote.contains(&self.origin)
         } else {
@@ -407,23 +626,12 @@ impl Key {
         }
     }
 
-    fn local_egress(&self, node_id: &str) -> bool {
-        self.origin == node_id && matches!(self.kind, Kind::EgressCheck | Kind::HealthCatalog)
+    fn local_egress(&self, node_id: &NodeId) -> bool {
+        &self.origin == node_id && self.kind.egress()
     }
 
-    fn local_operation(&self, node_id: &str) -> bool {
-        self.origin == node_id
-            && match self.kind {
-                Kind::EgressCheck
-                | Kind::HealthCatalog
-                | Kind::ManagementHttps
-                | Kind::NodeTls
-                | Kind::ProxyTls
-                | Kind::Policy
-                | Kind::TrafficCheckpoint
-                | Kind::TrafficContinuity => true,
-                Kind::RemoteTraffic | Kind::RemoteJob | Kind::RemoteObservation => false,
-            }
+    fn local_operation(&self, node_id: &NodeId) -> bool {
+        &self.origin == node_id && self.kind.local()
     }
 }
 
@@ -443,9 +651,9 @@ struct Evidence {
 /// newer same-lineage success; Unmonitored deliberately makes no health claim.
 #[derive(Clone)]
 struct Incident {
-    id: u64,
+    id: NonZeroU64,
     // The all-source ID remains stable for the local management page.
-    egress_id: Option<u64>,
+    egress_id: Option<NonZeroU64>,
     key: Key,
     check: Option<health::CheckKind>,
     target: Option<SocketAddr>,
@@ -488,7 +696,7 @@ struct Frame {
     // A failed or stale read is deliberately absent from this set.
     complete: BTreeSet<Kind>,
     // A complete local source never retires an unread peer's same-kind issue.
-    remote_complete: BTreeSet<String>,
+    remote_complete: BTreeSet<NodeId>,
     remote_proofs: Vec<Arc<super::observations::Proof>>,
     remote_bindings: Vec<super::store::alerts::history::Binding>,
     error: bool,
@@ -508,7 +716,7 @@ struct EgressCollection {
 #[allow(clippy::too_many_arguments)]
 pub(super) fn new(
     policy: Arc<Coordinator>,
-    node_id: String,
+    node_id: NodeId,
     health: Option<health::Handle>,
     traffic: Option<traffic::Handle>,
     proxy_expected: bool,
@@ -516,14 +724,9 @@ pub(super) fn new(
     acme: Option<acme::Handle>,
     certificates: Option<certificates::Handle>,
 ) -> io::Result<(Handle, Runner)> {
-    if !super::store::valid_id(&node_id) {
-        return Err(unavailable());
-    }
-    let mut random = [0; 16];
-    getrandom::fill(&mut random).map_err(|_| unavailable())?;
     let tls_coverage = certificates.as_ref().map(certificates::Handle::coverage);
     let shared = Arc::new(Shared {
-        boot_id: URL_SAFE_NO_PAD.encode(random),
+        boot_id: AlertBootId::random().map_err(|_| unavailable())?,
         coverage: Coverage {
             local_egress: health.is_some(),
             local_traffic: proxy_expected && traffic.is_some(),
@@ -533,7 +736,6 @@ pub(super) fn new(
             local_node_tls: tls_coverage.is_some_and(|coverage| coverage.node),
             local_proxy_tls: tls_coverage.is_some_and(|coverage| coverage.proxy),
             remote_cached: true,
-            remote_egress: false,
             remote_observation: false,
         },
         state: Mutex::new(Arc::new(State::new(node_id.clone()))),
@@ -557,12 +759,8 @@ pub(super) fn new(
             pending_policy: None,
             started: Instant::now(),
             collection_failures: Vec::new(),
-            history_enabled: false,
-            history_started: false,
-            history_sequence: 0,
-            history_pending: None,
+            journal: journal::Journal::Starting,
             history_failure: None,
-            history_blocked: false,
             observations: None,
         },
     ))
@@ -581,17 +779,11 @@ impl Shared {
         Ok(Arc::clone(&state))
     }
 
-    /// The only expensive copy and state calculation happen outside this lock.
-    /// Replaced maps are dropped outside it as well, keeping readers bounded.
-    fn publish(&self, expected: &Arc<State>, next: State) -> io::Result<()> {
+    /// The single runner awaits its owned write before preparing another
+    /// frame. Readers share the new projection and never drop maps under lock.
+    fn publish(&self, next: Arc<State>) -> io::Result<()> {
         let mut state = self.state()?;
-        if !Arc::ptr_eq(&state, expected) {
-            return Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
-                "observation changed",
-            ));
-        }
-        let previous = std::mem::replace(&mut *state, Arc::new(next));
+        let previous = std::mem::replace(&mut *state, next);
         drop(state);
         drop(previous);
         Ok(())
@@ -599,11 +791,6 @@ impl Shared {
 }
 
 impl Runner {
-    /// Enable only after startup has established schema21. Legacy schemas keep
-    /// the existing RAM monitor and never attempt journal startup or writes.
-    pub(super) fn enable_history(&mut self) {
-        self.history_enabled = true;
-    }
     /// One round at a time; missed ticks are skipped rather than queued. A read
     /// already admitted to spawn_blocking keeps its original permit/author on
     /// cancellation. No detached async tasks or independent I/O budgets exist.
@@ -625,7 +812,7 @@ impl Runner {
                 frame = self.collect() => frame,
             };
             if !shutdown.is_cancelled() {
-                self.accept_frame(frame).await?;
+                self.accept_frame(frame).await;
             }
         }
     }
@@ -638,10 +825,10 @@ impl Handle {
         coverage.remote_observation = self.0.remote_observation.load(Ordering::Acquire);
         coverage
     }
-    /// Snapshot this node's eight source kinds under one existing RAM lock.
+    /// Snapshot this node's eight source kinds from one published observation.
     /// Neither downstream mirrors nor collector diagnostics can recurse.
     pub(super) fn node_snapshot(&self) -> Result<NodeSnapshot, SnapshotError> {
-        let state = self.0.state().map_err(|_| SnapshotError::Unavailable)?;
+        let state = self.0.snapshot().map_err(|_| SnapshotError::Unavailable)?;
         let local = |incident: &&Incident| incident.key.local_operation(&state.node_id);
         let active_count = state.active.values().filter(local).count();
         let recent_count = state.recent.iter().filter(local).count();
@@ -649,27 +836,19 @@ impl Handle {
             return Err(SnapshotError::Capacity);
         }
         let now = Instant::now();
-        let coverage = self.coverage(&state);
         Ok(NodeSnapshot {
             node_id: state.node_id.clone(),
             boot_id: self.0.boot_id.clone(),
-            revision: state.revision.to_string(),
-            observed_at_unix_ms: state.observed_at.map(|value| value.to_string()),
+            revision: PositiveCounter(state.revision),
+            observed_at_unix_ms: state.observed_at.map(Counter),
             age_millis: state
                 .completed
                 .map(|time| millis(now.saturating_duration_since(time))),
             collection_error: state.collection_error,
-            coverage: LocalCoverage {
-                local_egress: coverage.local_egress,
-                local_traffic: coverage.local_traffic,
-                local_proxy_expected: coverage.local_proxy_expected,
-                local_management_https: coverage.local_management_https,
-                local_node_tls: coverage.local_node_tls,
-                local_proxy_tls: coverage.local_proxy_tls,
-            },
+            coverage: self.coverage(&state).into(),
             active_count: u32::try_from(active_count).map_err(|_| SnapshotError::Unavailable)?,
             recent_count: u32::try_from(recent_count).map_err(|_| SnapshotError::Unavailable)?,
-            dropped: state.local_dropped.to_string(),
+            dropped: Counter(state.local_dropped),
             active: state
                 .active
                 .values()
@@ -686,298 +865,220 @@ impl Handle {
         })
     }
 
-    /// Read at most sixteen incidents under the observation mutex. Cursor
-    /// binds boot, filter and membership/evidence revision; changed snapshots
-    /// return `Changed`, never silently skip incidents between pages. Ages are
-    /// computed from monotonic time and do not themselves advance revision.
+    /// Count, page and project one immutable observation. Filtering must precede
+    /// the offset so another node's incidents never move a local page boundary.
+    fn select(
+        &self,
+        scope: PageScope,
+        filter: Filter,
+        after: Option<&str>,
+        limit: u32,
+    ) -> Result<Selection, PageError> {
+        if !(1..=MAX_PAGE).contains(&limit) {
+            return Err(PageError::InvalidQuery);
+        }
+        let state = self.0.snapshot().map_err(|_| PageError::Unavailable)?;
+        let revision = match scope {
+            PageScope::Egress => state.egress.revision,
+            PageScope::All | PageScope::Node => state.revision,
+        }
+        .get();
+        let boot = &self.0.boot_id;
+        let offset = scoped_cursor(after, boot, revision, filter, scope)?;
+        let included = |incident: &&Incident| match scope {
+            PageScope::All => true,
+            PageScope::Node => incident.key.local_operation(&state.node_id),
+            PageScope::Egress => incident.key.local_egress(&state.node_id),
+        };
+        let active = state.active.values().filter(included);
+        let recent = state.recent.iter().rev().filter(included);
+        let (active_count, recent_count) = match scope {
+            PageScope::All => (state.active.len(), state.recent.len()),
+            _ => (active.clone().count(), recent.clone().count()),
+        };
+        let count = match filter {
+            Filter::Active => active_count,
+            Filter::Recent => recent_count,
+        };
+        if offset > count {
+            return Err(PageError::InvalidQuery);
+        }
+        let now = Instant::now();
+        let project = |incident: &Incident| match scope {
+            PageScope::Egress => incident.egress_view(now),
+            PageScope::All | PageScope::Node => Ok(incident.view(now)),
+        };
+        let limit = usize::try_from(limit).map_err(|_| PageError::InvalidQuery)?;
+        let items = match filter {
+            Filter::Active => active
+                .skip(offset)
+                .take(limit)
+                .map(project)
+                .collect::<Result<Vec<_>, _>>(),
+            Filter::Recent => recent
+                .skip(offset)
+                .take(limit)
+                .map(project)
+                .collect::<Result<Vec<_>, _>>(),
+        }?;
+        let next = offset
+            .checked_add(items.len())
+            .ok_or(PageError::Unavailable)?;
+        Ok(Selection {
+            state,
+            now,
+            active_count: u32::try_from(active_count).map_err(|_| PageError::Unavailable)?,
+            recent_count: u32::try_from(recent_count).map_err(|_| PageError::Unavailable)?,
+            items,
+            next_cursor: scope.cursor(boot, revision, filter, next, count),
+        })
+    }
+
+    /// Cursors bind boot, filter and membership/evidence revision. Ages alone
+    /// never invalidate a cursor.
     pub(super) fn page(
         &self,
         filter: Filter,
         after: Option<&str>,
         limit: u32,
     ) -> Result<Page, PageError> {
-        if !(1..=MAX_PAGE).contains(&limit) {
-            return Err(PageError::InvalidQuery);
-        }
-        let state = self.0.state().map_err(|_| PageError::Unavailable)?;
-        let offset = cursor(after, &self.0.boot_id, state.revision, filter)?;
-        let count = match filter {
-            Filter::Active => state.active.len(),
-            Filter::Recent => state.recent.len(),
-        };
-        if offset > count {
-            return Err(PageError::InvalidQuery);
-        }
-        let now = Instant::now();
-        let limit = usize::try_from(limit).map_err(|_| PageError::InvalidQuery)?;
-        let items = match filter {
-            Filter::Active => state
-                .active
-                .values()
-                .skip(offset)
-                .take(limit)
-                .map(|incident| incident.view(now))
-                .collect::<Vec<_>>(),
-            Filter::Recent => state
-                .recent
-                .iter()
-                .rev()
-                .skip(offset)
-                .take(limit)
-                .map(|incident| incident.view(now))
-                .collect::<Vec<_>>(),
-        };
-        let next = offset
-            .checked_add(items.len())
-            .ok_or(PageError::Unavailable)?;
+        let page = self.select(PageScope::All, filter, after, limit)?;
+        let state = &page.state;
         Ok(Page {
             boot_id: self.0.boot_id.clone(),
-            revision: state.revision.to_string(),
-            observed_at_unix_ms: state.observed_at.map(|value| value.to_string()),
+            revision: PositiveCounter(state.revision),
+            observed_at_unix_ms: state.observed_at.map(Counter),
             age_millis: state
                 .completed
-                .map(|time| millis(now.saturating_duration_since(time))),
+                .map(|time| millis(page.now.saturating_duration_since(time))),
             collection_error: state.collection_error,
-            coverage: self.coverage(&state),
-            active_count: u32::try_from(state.active.len()).map_err(|_| PageError::Unavailable)?,
-            recent_count: u32::try_from(state.recent.len()).map_err(|_| PageError::Unavailable)?,
-            dropped: state.dropped.to_string(),
-            items,
-            next_cursor: (next < count).then(|| {
-                format!(
-                    "{}:{}:{}:{}",
-                    self.0.boot_id,
-                    state.revision,
-                    filter.code(),
-                    next
-                )
-            }),
+            coverage: self.coverage(state),
+            active_count: page.active_count,
+            recent_count: page.recent_count,
+            dropped: Counter(state.dropped),
+            items: page.items,
+            next_cursor: page.next_cursor,
         })
     }
 
-    /// Read at most sixteen local egress incidents from the same state lock.
-    /// Filtering precedes counts and offsets. Sampling time/error belongs only
-    /// to health reads; absent, failed or stale evidence never proves recovery.
+    /// Sampling time and errors here describe only local egress health reads.
     pub(super) fn egress_page(
         &self,
         filter: Filter,
         after: Option<&str>,
         limit: u32,
     ) -> Result<EgressPage, PageError> {
-        if !(1..=MAX_PAGE).contains(&limit) {
-            return Err(PageError::InvalidQuery);
-        }
-        let state = self.0.state().map_err(|_| PageError::Unavailable)?;
-        let offset = scoped_cursor(
-            after,
-            &self.0.boot_id,
-            state.egress.revision,
-            filter.egress_code(),
-            ["egress-active", "egress-recent"],
-        )?;
-        let local = |incident: &&Incident| incident.key.local_egress(&state.node_id);
-        let active_count = state.active.values().filter(local).count();
-        let recent_count = state.recent.iter().filter(local).count();
-        let count = match filter {
-            Filter::Active => active_count,
-            Filter::Recent => recent_count,
-        };
-        if offset > count {
-            return Err(PageError::InvalidQuery);
-        }
-        let now = Instant::now();
-        let limit = usize::try_from(limit).map_err(|_| PageError::InvalidQuery)?;
-        let items = match filter {
-            Filter::Active => state
-                .active
-                .values()
-                .filter(local)
-                .skip(offset)
-                .take(limit)
-                .map(|incident| incident.egress_view(now))
-                .collect::<Result<Vec<_>, _>>()?,
-            Filter::Recent => state
-                .recent
-                .iter()
-                .rev()
-                .filter(local)
-                .skip(offset)
-                .take(limit)
-                .map(|incident| incident.egress_view(now))
-                .collect::<Result<Vec<_>, _>>()?,
-        };
-        let next = offset
-            .checked_add(items.len())
-            .ok_or(PageError::Unavailable)?;
+        let page = self.select(PageScope::Egress, filter, after, limit)?;
+        let egress = &page.state.egress;
         Ok(EgressPage {
-            node_id: state.node_id.clone(),
+            node_id: page.state.node_id.clone(),
             boot_id: self.0.boot_id.clone(),
-            revision: state.egress.revision.to_string(),
-            observed_at_unix_ms: state.egress.observed_at.map(|value| value.to_string()),
-            age_millis: state
-                .egress
+            revision: PositiveCounter(egress.revision),
+            observed_at_unix_ms: egress.observed_at.map(Counter),
+            age_millis: egress
                 .completed
-                .map(|time| millis(now.saturating_duration_since(time))),
-            collection_error: state.egress.collection_error,
-            monitored: self.0.coverage.local_egress,
-            active_count: u32::try_from(active_count).map_err(|_| PageError::Unavailable)?,
-            recent_count: u32::try_from(recent_count).map_err(|_| PageError::Unavailable)?,
-            dropped: state.egress.dropped.to_string(),
-            items,
-            next_cursor: (next < count).then(|| {
-                format!(
-                    "{}:{}:{}:{}",
-                    self.0.boot_id,
-                    state.egress.revision,
-                    filter.egress_code(),
-                    next
-                )
-            }),
+                .map(|time| millis(page.now.saturating_duration_since(time))),
+            collection_error: egress.collection_error,
+            coverage: EgressCoverage {
+                local_egress: self.0.coverage.local_egress,
+            },
+            active_count: page.active_count,
+            recent_count: page.recent_count,
+            dropped: Counter(egress.dropped),
+            items: page.items,
+            next_cursor: page.next_cursor,
         })
     }
 
-    /// Filter before counting and paging under the existing short snapshot
-    /// lock. No collection, network or SQLite work starts here. Overall
-    /// collector errors/age are conservative: an empty page without applicable
-    /// current evidence cannot establish health or recovery.
+    /// An empty page without current evidence cannot establish recovery.
     pub(super) fn node_page(
         &self,
         filter: Filter,
         after: Option<&str>,
         limit: u32,
     ) -> Result<NodePage, PageError> {
-        if !(1..=MAX_PAGE).contains(&limit) {
-            return Err(PageError::InvalidQuery);
-        }
-        let state = self.0.state().map_err(|_| PageError::Unavailable)?;
-        let offset = scoped_cursor(
-            after,
-            &self.0.boot_id,
-            state.revision,
-            filter.node_code(),
-            ["node-active", "node-recent"],
-        )?;
-        let local = |incident: &&Incident| incident.key.local_operation(&state.node_id);
-        let active_count = state.active.values().filter(local).count();
-        let recent_count = state.recent.iter().filter(local).count();
-        let count = match filter {
-            Filter::Active => active_count,
-            Filter::Recent => recent_count,
-        };
-        if offset > count {
-            return Err(PageError::InvalidQuery);
-        }
-        let now = Instant::now();
-        let limit = usize::try_from(limit).map_err(|_| PageError::InvalidQuery)?;
-        let items = match filter {
-            Filter::Active => state
-                .active
-                .values()
-                .filter(local)
-                .skip(offset)
-                .take(limit)
-                .map(|incident| incident.view(now))
-                .collect::<Vec<_>>(),
-            Filter::Recent => state
-                .recent
-                .iter()
-                .rev()
-                .filter(local)
-                .skip(offset)
-                .take(limit)
-                .map(|incident| incident.view(now))
-                .collect::<Vec<_>>(),
-        };
-        let next = offset
-            .checked_add(items.len())
-            .ok_or(PageError::Unavailable)?;
-        let coverage = self.coverage(&state);
+        let page = self.select(PageScope::Node, filter, after, limit)?;
+        let state = &page.state;
         Ok(NodePage {
             node_id: state.node_id.clone(),
             boot_id: self.0.boot_id.clone(),
-            revision: state.revision.to_string(),
-            observed_at_unix_ms: state.observed_at.map(|value| value.to_string()),
+            revision: PositiveCounter(state.revision),
+            observed_at_unix_ms: state.observed_at.map(Counter),
             age_millis: state
                 .completed
-                .map(|time| millis(now.saturating_duration_since(time))),
+                .map(|time| millis(page.now.saturating_duration_since(time))),
             collection_error: state.collection_error,
-            coverage: LocalCoverage {
-                local_egress: coverage.local_egress,
-                local_traffic: coverage.local_traffic,
-                local_proxy_expected: coverage.local_proxy_expected,
-                local_management_https: coverage.local_management_https,
-                local_node_tls: coverage.local_node_tls,
-                local_proxy_tls: coverage.local_proxy_tls,
-            },
-            active_count: u32::try_from(active_count).map_err(|_| PageError::Unavailable)?,
-            recent_count: u32::try_from(recent_count).map_err(|_| PageError::Unavailable)?,
-            dropped: state.local_dropped.to_string(),
-            items,
-            next_cursor: (next < count).then(|| {
-                format!(
-                    "{}:{}:{}:{next}",
-                    self.0.boot_id,
-                    state.revision,
-                    filter.node_code()
-                )
-            }),
+            coverage: self.coverage(state).into(),
+            active_count: page.active_count,
+            recent_count: page.recent_count,
+            dropped: Counter(state.local_dropped),
+            items: page.items,
+            next_cursor: page.next_cursor,
         })
     }
 }
 
-impl Filter {
-    fn code(self) -> &'static str {
-        match self {
-            Self::Active => "active",
-            Self::Recent => "recent",
-        }
-    }
-
-    pub(super) fn egress_code(self) -> &'static str {
-        match self {
-            Self::Active => "egress-active",
-            Self::Recent => "egress-recent",
-        }
-    }
-
-    pub(super) fn node_code(self) -> &'static str {
-        match self {
-            Self::Active => "node-active",
-            Self::Recent => "node-recent",
-        }
-    }
+struct Selection {
+    state: Arc<State>,
+    now: Instant,
+    active_count: u32,
+    recent_count: u32,
+    items: Vec<Alert>,
+    next_cursor: Option<String>,
 }
 
-fn cursor(
-    after: Option<&str>,
-    boot: &str,
-    revision: u64,
-    filter: Filter,
-) -> Result<usize, PageError> {
-    scoped_cursor(after, boot, revision, filter.code(), ["active", "recent"])
+#[derive(Clone, Copy)]
+pub(super) enum PageScope {
+    All,
+    Node,
+    Egress,
+}
+
+impl PageScope {
+    fn code(self, filter: Filter) -> &'static str {
+        match (self, filter) {
+            (Self::All, Filter::Active) => "active",
+            (Self::All, Filter::Recent) => "recent",
+            (Self::Node, Filter::Active) => "node-active",
+            (Self::Node, Filter::Recent) => "node-recent",
+            (Self::Egress, Filter::Active) => "egress-active",
+            (Self::Egress, Filter::Recent) => "egress-recent",
+        }
+    }
+
+    fn cursor(
+        self,
+        boot: &AlertBootId,
+        revision: u64,
+        filter: Filter,
+        next: usize,
+        count: usize,
+    ) -> Option<String> {
+        (next < count).then(|| format!("{boot}:{revision}:{}:{next}", self.code(filter)))
+    }
 }
 
 fn scoped_cursor(
     after: Option<&str>,
-    boot: &str,
+    boot: &AlertBootId,
     revision: u64,
-    filter: &str,
-    allowed_filters: [&str; 2],
+    filter: Filter,
+    scope: PageScope,
 ) -> Result<usize, PageError> {
     let Some(after) = after else {
         return Ok(0);
     };
-    if after.len() > 160 {
+    if after.len() > MAX_CURSOR_BYTES {
         return Err(PageError::InvalidQuery);
     }
     let parts = after.split(':').collect::<Vec<_>>();
-    if parts.len() != 4 || !super::store::valid_id(parts[0]) || !allowed_filters.contains(&parts[2])
-    {
+    let allowed = [scope.code(Filter::Active), scope.code(Filter::Recent)];
+    if parts.len() != 4 || !valid_id(parts[0]) || !allowed.contains(&parts[2]) {
         return Err(PageError::InvalidQuery);
     }
     let parsed_revision = decimal(parts[1])?;
     let offset = usize::try_from(decimal(parts[3])?).map_err(|_| PageError::InvalidQuery)?;
-    if parts[0] != boot || parsed_revision != revision || parts[2] != filter {
+    if parts[0] != boot.as_str() || parsed_revision != revision || parts[2] != scope.code(filter) {
         return Err(PageError::Changed);
     }
     Ok(offset)
@@ -988,12 +1089,12 @@ fn decimal(value: &str) -> Result<u64, PageError> {
 }
 
 impl State {
-    fn new(node_id: String) -> Self {
+    fn new(node_id: NodeId) -> Self {
         Self {
             node_id,
-            generation: 0,
-            revision: 1,
-            next_id: 0,
+            batch_sequence: 0,
+            revision: NonZeroU64::MIN,
+            next_id: Some(NonZeroU64::MIN),
             evidence: 0,
             completed: None,
             observed_at: None,
@@ -1005,8 +1106,8 @@ impl State {
             dropped: 0,
             local_dropped: 0,
             egress: EgressMetadata {
-                revision: 1,
-                next_id: 0,
+                revision: NonZeroU64::MIN,
+                next_id: Some(NonZeroU64::MIN),
                 evidence: 0,
                 completed: None,
                 observed_at: None,
@@ -1035,11 +1136,10 @@ impl State {
         // Count once per frame. Remote inventories cannot consume the existing
         // local-source budget, nor turn admission into an O(N²) map scan.
         let mut counts = [0_usize; 3];
-        let limits = [MAX_ACTIVE, MAX_REMOTE, MAX_REMOTE_SOURCES];
         for key in self.known.keys() {
             let group = key.budget(&self.node_id);
             counts[group] = counts[group].checked_add(1).ok_or_else(unavailable)?;
-            if counts[group] > limits[group] {
+            if counts[group] > SOURCE_LIMITS[group] {
                 return Err(unavailable());
             }
         }
@@ -1071,7 +1171,6 @@ impl State {
             frame.facts.retain(|fact| !fact.key.mirrored(&self.node_id));
             frame.fail(collect::Failure::RemoteCapacity);
         }
-        self.generation = self.generation.checked_add(1).ok_or_else(unavailable)?;
         let mut changed = self.collection_error != frame.error;
         if frame.complete.contains(&Kind::ProxyTls) {
             let proxy_tls = frame
@@ -1187,8 +1286,8 @@ impl State {
                 continue;
             }
             let group = fact.key.budget(&self.node_id);
-            let new_key = !self.known.contains_key(&fact.key);
-            if new_key && (counts[group] == limits[group] || self.known.len() == MAX_TOTAL) {
+            let new_key = previous.is_none();
+            if new_key && counts[group] == SOURCE_LIMITS[group] {
                 self.dropped = self.dropped.checked_add(1).ok_or_else(unavailable)?;
                 if fact.key.local_operation(&self.node_id) {
                     self.local_dropped =
@@ -1265,18 +1364,16 @@ impl State {
                                 active.transition(TransitionKind::ReasonChanged, wall),
                             )?;
                         }
-                    } else if self.active.len() < MAX_TOTAL {
-                        self.next_id = self.next_id.checked_add(1).ok_or_else(unavailable)?;
+                    } else {
+                        let id = allocate(&mut self.next_id)?;
                         let egress_id = if local_egress {
-                            self.egress.next_id =
-                                self.egress.next_id.checked_add(1).ok_or_else(unavailable)?;
-                            Some(self.egress.next_id)
+                            Some(allocate(&mut self.egress.next_id)?)
                         } else {
                             None
                         };
                         let key = fact.key.clone();
                         let incident = Incident {
-                            id: self.next_id,
+                            id,
                             egress_id,
                             key: fact.key,
                             check: fact.check,
@@ -1295,16 +1392,6 @@ impl State {
                             incident.transition(TransitionKind::Opened, wall),
                         )?;
                         self.active.insert(key, incident);
-                    } else {
-                        self.dropped = self.dropped.checked_add(1).ok_or_else(unavailable)?;
-                        if fact.key.local_operation(&self.node_id) {
-                            self.local_dropped =
-                                self.local_dropped.checked_add(1).ok_or_else(unavailable)?;
-                        }
-                        if local_egress {
-                            self.egress.dropped =
-                                self.egress.dropped.checked_add(1).ok_or_else(unavailable)?;
-                        }
                     }
                     changed = true;
                     egress_changed |= local_egress;
@@ -1393,8 +1480,6 @@ impl Incident {
                 evidence_sequence: Some(self.sequence),
             },
             observed_at_unix_ms,
-            ended_reason: (kind == TransitionKind::Unmonitored)
-                .then_some(EndReason::SourceUnmonitored),
         }
     }
 
@@ -1407,9 +1492,9 @@ impl Incident {
         Ok(self.view_with_id(now, id))
     }
 
-    fn view_with_id(&self, now: Instant, id: u64) -> Alert {
+    fn view_with_id(&self, now: Instant, id: NonZeroU64) -> Alert {
         Alert {
-            id: id.to_string(),
+            id: PositiveCounter(id),
             kind: self.key.kind,
             origin_node_id: self.key.origin.clone(),
             resource_id: self.key.resource.clone(),
@@ -1417,20 +1502,24 @@ impl Incident {
             target: self.target,
             status: self.status,
             code: self.code.to_owned(),
-            first_observed_at_unix_ms: self.first.map(|value| value.to_string()),
-            last_observed_at_unix_ms: self.last.map(|value| value.to_string()),
-            ended_at_unix_ms: self.ended.map(|value| value.to_string()),
+            first_observed_at_unix_ms: self.first.map(Counter),
+            last_observed_at_unix_ms: self.last.map(Counter),
+            ended_at_unix_ms: self.ended.map(Counter),
             age_millis: millis(now.saturating_duration_since(self.changed)),
-            evidence_sequence: Some(self.sequence.to_string()),
+            evidence_sequence: Some(Counter(self.sequence)),
             evidence_fresh: self.fresh,
         }
     }
 }
 
-fn millis(duration: Duration) -> String {
-    u64::try_from(duration.as_millis())
-        .unwrap_or(u64::MAX)
-        .to_string()
+fn allocate(next: &mut Option<NonZeroU64>) -> io::Result<NonZeroU64> {
+    let id = next.ok_or_else(unavailable)?;
+    *next = id.checked_add(1);
+    Ok(id)
+}
+
+fn millis(duration: Duration) -> Counter {
+    Counter(u64::try_from(duration.as_millis()).unwrap_or(u64::MAX))
 }
 
 fn wall_time() -> Option<u64> {
@@ -1449,14 +1538,12 @@ mod tests {
     use super::*;
     use crate::manage::store;
 
-    const NODE: &str = "AAAAAAAAAAAAAAAAAAAAAA";
-
-    fn fact(sequence: u64, outcome: Outcome) -> Fact {
+    pub(super) fn fact(sequence: u64, outcome: Outcome) -> Fact {
         Fact {
             key: Key {
                 kind: Kind::EgressCheck,
-                origin: NODE.to_owned(),
-                resource: Some(NODE.to_owned()),
+                origin: NodeId::from_bytes([0; 16]),
+                resource: Some(AlertResourceId::from_bytes([0; 16])),
                 slot: "bind".into(),
             },
             lineage: "boot:1:127.0.0.1".into(),
@@ -1468,7 +1555,7 @@ mod tests {
         }
     }
 
-    fn frame(facts: Vec<Fact>) -> Frame {
+    pub(super) fn frame(facts: Vec<Fact>) -> Frame {
         Frame {
             facts,
             complete: BTreeSet::from([Kind::EgressCheck]),
@@ -1488,8 +1575,97 @@ mod tests {
     }
 
     #[test]
+    fn a_remote_recovery_does_not_shift_local_egress_pages() -> io::Result<()> {
+        let fixture = Fixture::new()?;
+        let (handle, _) = fixture.runner(false, false)?;
+        let local = |resource: &AlertResourceId| {
+            let mut event = fact(1, Outcome::Failure("egress_failed"));
+            event.key.origin = fixture.node.id.clone();
+            event.key.resource = Some(resource.clone());
+            event
+        };
+        let publish = |remote| {
+            let mut state = (*handle.0.snapshot()?).clone();
+            let round = frame(vec![
+                remote,
+                local(&AlertResourceId::from_bytes([0; 16])),
+                local(&AlertResourceId::from_bytes([1; 16])),
+            ]);
+            state.apply(round, Instant::now(), wall_time())?;
+            handle.0.publish(Arc::new(state))
+        };
+        publish(fact(1, Outcome::Failure("egress_failed")))?;
+        let node = handle
+            .node_page(Filter::Active, None, 2)
+            .expect("local incidents");
+        let first = handle
+            .egress_page(Filter::Active, None, 1)
+            .expect("first page");
+        let after = first.next_cursor.as_deref().expect("second local incident");
+        assert_eq!((node.active_count, first.active_count), (2, 2));
+        assert!(matches!(
+            handle.node_page(Filter::Active, Some(after), 1),
+            Err(PageError::InvalidQuery)
+        ));
+
+        publish(fact(2, Outcome::Success))?;
+        let recent = handle.page(Filter::Recent, None, 1).expect("fleet history");
+        assert_eq!(recent.items[0].status, Status::Recovered);
+        let second = handle
+            .egress_page(Filter::Active, Some(after), 1)
+            .expect("same egress revision");
+        assert_eq!(second.items[0].resource_id, node.items[1].resource_id);
+        assert_ne!(second.items[0].id, node.items[1].id);
+        assert!(second.next_cursor.is_none());
+
+        // A fresh snapshot with gaps can still contribute active incidents.
+        // Expiry must agree whether the delay is before or after receipt.
+        use crate::manage::observations::{self, Failure, STALE};
+        let cache = observations::Handle::default();
+        cache.reconcile(&[store::targets::Target {
+            peer_id: fixture.node.id.clone(),
+            name: "operations".parse()?,
+            origin: "https://source.example".into(),
+            state: store::targets::State::Active,
+            server_ip: None,
+            revision: Revision::INITIAL,
+            observed: None,
+            rollback_detected: false,
+        }])?;
+        let now = Instant::now().into_std();
+        for age in [Duration::ZERO, STALE] {
+            let mut snapshot = handle.node_snapshot().expect("local snapshot");
+            snapshot.age_millis = Some(millis(age));
+            snapshot.dropped = Counter(1);
+            let proof = observations::Proof {
+                target_revision: Revision::INITIAL,
+                authorization: store::RemoteAuthorization {
+                    node_id: fixture.node.id.clone(),
+                    authorization_revision: Revision::INITIAL,
+                    leaf: Arc::from([]),
+                },
+            };
+            cache.accept(proof, snapshot, now)?;
+            let source = &cache.snapshot()?.sources[0];
+            if age.is_zero() {
+                assert!(source.sample(now).is_ok());
+            }
+            assert!(matches!(
+                source.sample(now + (STALE - age)),
+                Err(Failure::Stale)
+            ));
+        }
+        cache.failed(&fixture.node.id, Revision::INITIAL, Failure::Unavailable)?;
+        assert!(matches!(
+            cache.snapshot()?.sources[0].sample(now),
+            Err(Failure::Unavailable)
+        ));
+        Ok(())
+    }
+
+    #[test]
     fn only_newer_same_lineage_success_recovers_and_repeats_do_not_refresh() -> io::Result<()> {
-        let mut state = State::new(NODE.into());
+        let mut state = State::new(NodeId::from_bytes([0; 16]));
         let now = Instant::now();
         state.apply(
             frame(vec![fact(4, Outcome::Failure("egress_failed"))]),
@@ -1532,34 +1708,23 @@ mod tests {
     }
 
     pub(super) struct Fixture {
-        directory: std::path::PathBuf,
-        policy: Option<Arc<Coordinator>>,
-        node: String,
+        policy: Arc<Coordinator>,
+        node: store::TestNode,
     }
 
     impl Fixture {
         pub(super) fn new() -> io::Result<Self> {
-            let mut random = [0; 16];
-            getrandom::fill(&mut random).map_err(|_| unavailable())?;
-            let directory = std::env::temp_dir()
-                .join(format!("vproxy-alerts-{}", URL_SAFE_NO_PAD.encode(random)));
-            let overview = store::initialize(&directory, "operations", "admin", "fixture PHC")?;
-            let policy = Coordinator::new(
-                directory.clone(),
-                store::load_policy(&directory)?,
-                Arc::new(store::lock(&directory)?),
-            )?;
+            let node = store::TestNode::new()?;
             Ok(Self {
-                directory,
-                policy: Some(policy),
-                node: overview.node_id,
+                policy: node.coordinator()?,
+                node,
             })
         }
 
         pub(super) fn runner(&self, proxy: bool, collector: bool) -> io::Result<(Handle, Runner)> {
             new(
-                self.policy.as_ref().expect("fixture policy").clone(),
-                self.node.clone(),
+                self.policy.clone(),
+                self.node.id.clone(),
                 None,
                 None,
                 proxy,
@@ -1570,14 +1735,7 @@ mod tests {
         }
 
         pub(super) fn directory(&self) -> &std::path::Path {
-            &self.directory
-        }
-    }
-
-    impl Drop for Fixture {
-        fn drop(&mut self) {
-            self.policy.take();
-            let _ = std::fs::remove_dir_all(&self.directory);
+            &self.node.directory
         }
     }
 }

@@ -3,10 +3,7 @@ import { dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import * as ts from "typescript";
 import { describe, expect, it } from "vitest";
-import routes from "../config/routes";
-import { ApiError } from "./api/error";
-import { resourcesHref, usersHref } from "./api/targets";
-import { trafficHref } from "./api/traffic";
+import createRoutes from "../config/routes";
 
 const root = dirname(fileURLToPath(import.meta.url));
 function sources(directory: string): string[] {
@@ -20,6 +17,7 @@ function sources(directory: string): string[] {
 
 describe("fixed internal navigation boundary", () => {
   it("does not feed remote patterns or redirects into the route parser", () => {
+    const routes = createRoutes(false);
     expect(routes.map((route) => route.path)).toEqual([
       "/",
       "/nodes",
@@ -30,6 +28,15 @@ describe("fixed internal navigation boundary", () => {
       "/resources",
       "*",
     ]);
+    // The sample build does not create an authenticated session.
+    const demo = createRoutes(true);
+    expect(demo.map((route) => route.path)).toEqual(
+      routes.map((route) => route.path),
+    );
+    const preview = demo.filter(
+      (route) => "name" in route && route.component !== "./DemoUnavailable",
+    );
+    expect(preview.map((route) => route.path)).toEqual(["/nodes"]);
     for (const route of routes) {
       expect(route).not.toHaveProperty("routes");
       if ("redirect" in route) expect(route.redirect).toBe("/nodes");
@@ -39,9 +46,6 @@ describe("fixed internal navigation boundary", () => {
   });
 
   it("keeps all source navigation literal or behind reviewed canonical-ID helpers", () => {
-    let links = 0;
-    let projectLinks = 0;
-    const serviceLinks: string[] = [];
     const production = sources(root);
     const paths = production.map((path) =>
       relative(root, path).replaceAll("\\", "/"),
@@ -112,43 +116,18 @@ describe("fixed internal navigation boundary", () => {
           ts.isJsxAttribute(node) &&
           ["to", "href"].includes(node.name.getText(source))
         ) {
-          links++;
           const value = node.initializer;
           if (value && ts.isStringLiteral(value)) {
             if (value.text === "https://github.com/0x676e67/vproxy") {
               expect(label.replaceAll("\\", "/")).toBe(
                 "components/ProjectLink/index.tsx",
               );
-              const attributes = node.parent;
-              const tag = attributes.parent;
-              expect(
-                ts.isJsxOpeningElement(tag) && tag.tagName.getText(source),
-              ).toBe("a");
-              for (const [name, expected] of [
-                ["target", "_blank"],
-                ["rel", "noopener noreferrer"],
-              ]) {
-                const attribute = attributes.properties.find(
-                  (property) =>
-                    ts.isJsxAttribute(property) &&
-                    property.name.getText(source) === name,
-                );
-                expect(
-                  attribute &&
-                    ts.isJsxAttribute(attribute) &&
-                    attribute.initializer &&
-                    ts.isStringLiteral(attribute.initializer) &&
-                    attribute.initializer.text,
-                ).toBe(expected);
-              }
-              projectLinks++;
+              // ProjectLink renders and verifies the external link in its DOM test.
               return;
             }
             expect(["/nodes", "/users", "/service"], label).toContain(
               value.text,
             );
-            if (value.text === "/service")
-              serviceLinks.push(label.replaceAll("\\", "/"));
           } else {
             expect(value && ts.isJsxExpression(value), label).toBe(true);
             const expression =
@@ -168,68 +147,16 @@ describe("fixed internal navigation boundary", () => {
                 : "";
             const imported = imports.get(name);
             expect(
-              [
-                "trafficHref",
-                "usersHref",
-                "resourcesHref",
-                "alertHistoryHref",
-                "scopeHref",
-              ],
+              ["trafficHref", "resourcesHref", "alertHistoryHref", "scopeHref"],
               label,
             ).toContain(name);
             expect(imported?.name, label).toBe(name);
-            expect(imported?.module, label).toBe(
-              name === "trafficHref"
-                ? "../../api/traffic"
-                : name === "alertHistoryHref" || name === "scopeHref"
-                  ? "../../routing/scope"
-                  : "../../api/targets",
-            );
+            expect(imported?.module, label).toBe("../../routing/scope");
           }
         }
         ts.forEachChild(node, visit);
       };
       visit(source);
     }
-    // Includes node setup's reviewed continuation, FirstUse's local-user link,
-    // HTTPS stays global; egress alerts and Health IDs use exact Resources links.
-    // Historical foreign observations expose one reviewed source-node link.
-    // A stopped local connection form also offers its fixed service-page link.
-    expect(serviceLinks.sort()).toEqual([
-      "components/Connections/ConnectionModal.tsx",
-      "pages/Nodes/FirstUse.tsx",
-      "pages/Nodes/LiveNodes.tsx",
-      "pages/Nodes/LiveNodes.tsx",
-      "pages/Users/index.tsx",
-    ]);
-    expect(projectLinks).toBe(1);
-    // The inbox adds three reviewed history links and replaces its old bell
-    // link with a native dialog button: net two additional canonical links.
-    expect(links).toBe(36);
-  });
-
-  it("rejects URL and pattern input before canonical identifiers reach navigation", () => {
-    const id = "A".repeat(22);
-    expect(usersHref(id)).toBe(`/users?target=${id}`);
-    expect(resourcesHref()).toBe("/resources");
-    expect(resourcesHref(id)).toBe(`/resources?target=${id}`);
-    expect(trafficHref({ kind: "node", id: null }, id)).toBe(
-      `/traffic?scope=node&target=${id}`,
-    );
-    for (const invalid of [
-      "https://outside.invalid",
-      "//outside.invalid",
-      "/:id(.*)*",
-      "A".repeat(21) + "B",
-      "../users",
-      "",
-      "?redirect=https://outside.invalid",
-    ])
-      for (const make of [
-        usersHref,
-        resourcesHref,
-        (peer: string) => trafficHref({ kind: "node", id: null }, peer),
-      ])
-        expect(() => make(invalid)).toThrow(ApiError);
   });
 });

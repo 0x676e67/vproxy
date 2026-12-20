@@ -4,41 +4,49 @@ import {
   ProFormDigit,
   ProFormText,
 } from "@ant-design/pro-components";
-import type { ProxyUser, UserInput } from "../../api/proxy";
-import { validUserName } from "../../api/proxy";
+import { enums, schemas } from "../../api/contract";
+import {
+  validName,
+  type ProxyUser,
+  type UserChange,
+  type UserInput,
+} from "../../api/proxy";
+import { fieldRule } from "../../components/fieldRule";
 import { useMessages } from "../../hooks/useMessages";
-import type { ReactNode } from "react";
-import { Tooltip } from "antd";
+import { Alert, Tooltip } from "antd";
+
+const concurrentLimit = schemas.User.properties.concurrent_limit;
 
 export default function UserForm({
   user,
   busy,
   close,
   submit,
-  notice,
+  changed,
 }: {
   user: ProxyUser | null;
   busy: boolean;
   close: () => void;
-  submit: (input: UserInput) => Promise<boolean>;
-  notice: ReactNode;
+  submit: (change: Extract<UserChange, { name: string }>) => Promise<boolean>;
+  changed: boolean;
 }) {
   const { t } = useMessages();
   return (
     <ModalForm<UserInput>
       open
+      disabled={busy}
       title={t(user ? "users.edit" : "users.create")}
       initialValues={
         user ?? {
           name: "",
-          protocols: ["http", "socks5", "masque"],
+          protocols: [...enums.Protocol],
           concurrent_limit: 32,
         }
       }
       modalProps={{
         destroyOnHidden: true,
         onCancel: close,
-        maskClosable: false,
+        mask: { closable: false },
         closable: !busy,
       }}
       submitter={{
@@ -46,49 +54,55 @@ export default function UserForm({
           submitText: t("users.save"),
           resetText: t("users.cancel"),
         },
-        submitButtonProps: { loading: busy },
-        resetButtonProps: { disabled: busy, onClick: close },
+        submitButtonProps: { loading: busy, disabled: changed },
+        resetButtonProps: { disabled: busy },
       }}
-      onFinish={submit}
+      onFinish={async (input) => {
+        if (changed) return false;
+        return submit(
+          user
+            ? { action: "update_user", id: user.id, ...input }
+            : { action: "create_user", ...input },
+        );
+      }}
     >
-      {notice}
+      {changed && (
+        <Alert
+          type="warning"
+          showIcon
+          title={t("users.reviewChanged")}
+          description={t("users.reviewChangedHint")}
+        />
+      )}
       <ProFormText
         name="name"
         label={t("users.name")}
-        fieldProps={{ maxLength: 128, disabled: busy, autoComplete: "off" }}
+        fieldProps={{ maxLength: schemas.Name.maxLength, autoComplete: "off" }}
         rules={[
-          { required: true, message: t("users.nameRule") },
-          {
-            validator: async (_, value: string) => {
-              if (value && !validUserName(value))
-                throw new Error(t("users.nameRule"));
-            },
-          },
+          { required: true, ...fieldRule(validName, t("users.nameRule")) },
         ]}
       />
       <ProFormCheckbox.Group
         name="protocols"
         label={t("users.protocols")}
-        disabled={busy}
-        options={[
-          {
-            label: (
+        options={enums.Protocol.map((value) => ({
+          value,
+          label:
+            value === "http" ? (
               <Tooltip title={t("users.httpShared")}>
                 <span>HTTP + HTTPS</span>
               </Tooltip>
+            ) : (
+              value.toUpperCase()
             ),
-            value: "http",
-          },
-          { label: "SOCKS5", value: "socks5" },
-          { label: "MASQUE", value: "masque" },
-        ]}
+        }))}
       />
       <ProFormDigit
         name="concurrent_limit"
         label={t("users.limit")}
-        min={1}
-        max={1_000_000}
-        fieldProps={{ precision: 0, disabled: busy }}
+        min={concurrentLimit.minimum}
+        max={concurrentLimit.maximum}
+        fieldProps={{ precision: 0 }}
         rules={[{ required: true, message: t("users.limitRule") }]}
       />
     </ModalForm>

@@ -10,12 +10,11 @@ import {
 } from "antd";
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import type { AlertEpisode } from "../../api/alertEvents";
-import { alertCodes, type AlertCode } from "../../api/alerts";
 import { apiError, type ApiError } from "../../api/client";
 import { errorMessage } from "../../api/messages";
 import { useManagement } from "../../auth/context";
 import type { AckIntent } from "../../auth/alert-acknowledgements";
-import { useMessages, type MessageKey } from "../../hooks/useMessages";
+import { useMessages } from "../../hooks/useMessages";
 
 export function recordedTime(
   value: string | null,
@@ -202,13 +201,8 @@ export default function EpisodeReview({
       }
     }
   };
-  const reason = t(
-    alertCodes.includes(value.code as AlertCode)
-      ? (`alerts.code.${value.code}` as MessageKey)
-      : "alerts.code.unknown",
-  );
-  const issue = reviews.issue(),
-    capacity = reviews.snapshot().length >= 32;
+  const reason = t(`alerts.code.${value.code}`);
+  const issue = reviews.issue();
   return (
     <Card size="small" title={`${t("alertEvents.episodeTitle")} ${value.id}`}>
       <Space orientation="vertical" size={12} className="full-width">
@@ -298,7 +292,7 @@ export default function EpisodeReview({
         {issue && (
           <Alert showIcon type="warning" title={t("alertEvents.storage")} />
         )}
-        {!issue && capacity && !review && (
+        {!issue && reviews.full && !review && (
           <Alert showIcon type="warning" title={t("alertEvents.capacity")} />
         )}
         {review && (
@@ -333,7 +327,7 @@ export default function EpisodeReview({
           </Button>
           {!review && !value.is_acknowledged && (
             <Button
-              disabled={disabled || !!issue || capacity}
+              disabled={disabled || !!issue || reviews.full}
               onClick={() => setConfirm(value)}
             >
               {t("alertEvents.ack")}

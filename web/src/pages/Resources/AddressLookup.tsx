@@ -8,14 +8,12 @@ import {
   Tag,
   Typography,
 } from "antd";
-import { useCallback, useEffect, useId, useRef, useState } from "react";
-import { apiError, type ApiError, type SessionView } from "../../api/client";
+import { useCallback, useEffect, useId, useState } from "react";
 import { errorMessage } from "../../api/messages";
 import { canonicalId } from "../../api/proxy";
-import type { AddressView } from "../../api/routing";
 import type { Target } from "../../api/targets";
-import { useManagement } from "../../auth/context";
 import { useMessages } from "../../hooks/useMessages";
+import { useSessionRead } from "../../hooks/useSessionRead";
 
 export function AddressFinder({
   address,
@@ -80,16 +78,6 @@ export function AddressFinder({
   );
 }
 
-interface View {
-  result: AddressView | null;
-  error: ApiError | null;
-  stage: "target" | "address";
-  loading: boolean;
-  cancelled: boolean;
-  session: SessionView | null;
-  epoch: number;
-}
-
 /** One exact directory read. Its result never enters the mutation context. */
 export default function AddressLookup({
   peer,
@@ -105,110 +93,35 @@ export default function AddressLookup({
   browse: () => void;
 }) {
   const { t } = useMessages();
-  const { controller, state } = useManagement();
-  const session = state.session;
-  const epoch = controller.generation();
-  const pending = useRef<AbortController | null>(null);
-  const serial = useRef(0);
-  const [view, setView] = useState<View>({
-    result: null,
-    error: null,
-    stage: peer === null ? "address" : "target",
-    loading: true,
-    cancelled: false,
-    session,
-    epoch,
-  });
-  const load = useCallback(() => {
-    if (
-      !session ||
-      state.busy ||
-      state.phase !== "authenticated" ||
-      pending.current
-    )
-      return;
-    const request = new AbortController();
-    pending.current = request;
-    const sequence = ++serial.current;
-    let stage: View["stage"] = peer === null ? "address" : "target";
-    const current = () =>
-      !request.signal.aborted &&
-      sequence === serial.current &&
-      controller.generation() === epoch &&
-      controller.snapshot().session === session;
-    setView({
-      result: null,
-      error: null,
-      stage,
-      loading: true,
-      cancelled: false,
-      session,
-      epoch,
-    });
-    void controller
-      .resource(
-        session,
-        async (client, _csrf, signal) => {
-          if (peer === null) return client.routingAddress(id, signal);
+  const [stage, setStage] = useState<"target" | "address">("address");
+  const {
+    value: result,
+    error,
+    loading,
+    cancelled,
+    blocked,
+    cancel,
+    refresh,
+  } = useSessionRead(
+    useCallback(
+      async (client, signal) => {
+        if (peer !== null) {
+          setStage("target");
           const target = await client.target(peer, signal);
-          if (!current()) throw new DOMException("Aborted", "AbortError");
+          signal.throwIfAborted();
           onTarget(target);
-          stage = "address";
-          return client.targetRoutingAddress(peer, id, signal);
-        },
-        request.signal,
-      )
-      .then((result) => {
-        if (current()) {
-          pending.current = null;
-          setView({
-            result,
-            error: null,
-            stage: "address",
-            loading: false,
-            cancelled: false,
-            session,
-            epoch,
-          });
+          setStage("address");
         }
-      })
-      .catch((error) => {
-        if (current()) {
-          pending.current = null;
-          setView({
-            result: null,
-            error: apiError(error),
-            stage,
-            loading: false,
-            cancelled: false,
-            session,
-            epoch,
-          });
-        }
-      })
-      .finally(() => {
-        if (pending.current === request) pending.current = null;
-      });
-  }, [controller, session, state.busy, state.phase, epoch, peer, id, onTarget]);
-  useEffect(() => {
-    load();
-    return () => {
-      serial.current++;
-      pending.current?.abort();
-      pending.current = null;
-    };
-  }, [load]);
-  const belongs =
-    view.session === session && view.epoch === epoch && !state.busy;
-  const result = belongs ? view.result : null;
-  const error = belongs ? view.error : null;
-  const loading = belongs && view.loading;
+        return client.routingAddress(peer, id, signal);
+      },
+      [peer, id, onTarget],
+    ),
+  );
   useEffect(() => {
     onLoading(loading);
     return () => onLoading(false);
   }, [onLoading, loading]);
-  const blocked = state.busy || state.phase !== "authenticated";
-  const item = result?.address;
+  const item = result?.item;
   return (
     <ProCard title={t("resources.addresses")} variant="outlined">
       <Space orientation="vertical" size={16} className="full-width">
@@ -226,7 +139,7 @@ export default function AddressLookup({
             {t("resources.lookupReading")}
           </Typography.Text>
         )}
-        {belongs && view.cancelled && (
+        {cancelled && (
           <Alert type="info" showIcon title={t("resources.lookupCancelled")} />
         )}
         {error && (
@@ -234,16 +147,16 @@ export default function AddressLookup({
             type="warning"
             showIcon
             title={t(
-              view.stage === "target"
+              stage === "target"
                 ? "resources.lookupTargetFailed"
-                : error.code === "address_lookup_unsupported"
-                  ? "resources.lookupUnsupported"
+                : error.code === "node_protocol_unsupported"
+                  ? "resources.upgradeTarget"
                   : error.status === 404 && error.code === "resource_not_found"
                     ? "resources.lookupNotFound"
                     : "resources.lookupFailed",
             )}
             description={
-              view.stage === "target" ? t(errorMessage(error)) : undefined
+              stage === "target" ? t(errorMessage(error)) : undefined
             }
           />
         )}
@@ -292,28 +205,14 @@ export default function AddressLookup({
         )}
         <Space wrap>
           <Button
-            onClick={load}
+            onClick={refresh}
             loading={loading}
             disabled={blocked || loading}
           >
             {t("users.refresh")}
           </Button>
           {loading && (
-            <Button
-              disabled={blocked}
-              onClick={() => {
-                serial.current++;
-                pending.current?.abort();
-                pending.current = null;
-                setView((current) => ({
-                  ...current,
-                  result: null,
-                  error: null,
-                  loading: false,
-                  cancelled: true,
-                }));
-              }}
-            >
+            <Button disabled={blocked} onClick={cancel}>
               {t("users.cancel")}
             </Button>
           )}

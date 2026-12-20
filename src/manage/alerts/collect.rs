@@ -2,13 +2,9 @@
 //! freshness and identity rules; no projection starts probes or remote work.
 
 use super::*;
-use crate::manage::{
-    policy::{ReadAdmission, ReadStage},
-    store,
-};
+use crate::manage::{AlertResourceId, NodeId, policy::ReadStage, store};
 
 const CHECKPOINT_STALE: u64 = 30_000;
-const REMOTE_STALE: u64 = 90_000;
 const POLICY_GRACE: Duration = Duration::from_secs(15);
 // Local warning policy, not an ACME/RFC lifetime requirement or retry timer.
 const HTTPS_EXPIRY_WARNING: u64 = 7 * 24 * 60 * 60;
@@ -134,13 +130,13 @@ impl CertificateClock {
     }
 }
 
-fn certificate_key(node: &str, entry: &certificates::Entry, slot: &str) -> Key {
+fn certificate_key(node: &NodeId, entry: &certificates::Entry, slot: &str) -> Key {
     let kind = match entry.role {
         certificates::Role::Management => Kind::ManagementHttps,
         certificates::Role::Node => Kind::NodeTls,
         certificates::Role::Proxy => Kind::ProxyTls,
     };
-    key(kind, node, entry.id.as_deref(), slot)
+    key(kind, node, entry.id.as_ref().map(Into::into), slot)
 }
 
 /// Translate only local reason labels; no descriptor bytes, names, paths or
@@ -204,9 +200,7 @@ impl Runner {
                     node += 1;
                     entry.id.is_none() && entry.protocol.is_none()
                 }
-                certificates::Role::Proxy => {
-                    entry.id.as_deref().is_some_and(store::valid_id) && entry.protocol.is_some()
-                }
+                certificates::Role::Proxy => entry.id.is_some() && entry.protocol.is_some(),
             };
             let key = certificate_key(&self.node_id, entry, "certificate");
             if !valid || !all.insert(key.clone()) {
@@ -249,7 +243,7 @@ impl Runner {
                 for slot in ["certificate", "metadata"] {
                     frame.facts.push(Fact {
                         key: certificate_key(&self.node_id, &entry, slot),
-                        lineage: self.shared.boot_id.clone(),
+                        lineage: self.shared.boot_id.to_string(),
                         stamp: String::new(),
                         sequence: None,
                         check: None,
@@ -268,7 +262,7 @@ impl Runner {
             }
             frame.facts.push(Fact {
                 key,
-                lineage: self.shared.boot_id.clone(),
+                lineage: self.shared.boot_id.to_string(),
                 stamp: observed.stamp,
                 sequence: observed.sequence,
                 check: None,
@@ -282,7 +276,7 @@ impl Runner {
             });
             frame.facts.push(Fact {
                 key: certificate_key(&self.node_id, &entry, "metadata"),
-                lineage: self.shared.boot_id.clone(),
+                lineage: self.shared.boot_id.to_string(),
                 stamp: observed.metadata_sequence.to_string(),
                 sequence: Some(observed.metadata_sequence),
                 check: None,
@@ -306,14 +300,7 @@ impl Runner {
         let publication = self.policy.reader().admission_state().ok();
         let runtime = self.policy.runtime_observation();
         let service = self.policy.service().map(|control| control.snapshot());
-        // Periodic readers can wake together. This single-flight collector
-        // waits within the shared internal budget, without admitting another
-        // worker or treating a missed deadline as a complete observation.
-        match self
-            .policy
-            .read_with_admission_staged(ReadAdmission::Internal, store::alerts::read)
-            .await
-        {
+        match self.policy.read_admitted_staged(store::alerts::read).await {
             Ok(snapshot) => {
                 let now = Instant::now();
                 let service_after = self.policy.service().map(|control| control.snapshot());
@@ -448,7 +435,7 @@ impl Runner {
             };
             frame.facts.push(Fact {
                 key: key(Kind::ManagementHttps, &self.node_id, None, "certificate"),
-                lineage: self.shared.boot_id.clone(),
+                lineage: self.shared.boot_id.to_string(),
                 stamp,
                 sequence,
                 check: None,
@@ -457,7 +444,7 @@ impl Runner {
             });
         }
         frame.complete.insert(Kind::ManagementHttps);
-        let lineage = &self.shared.boot_id;
+        let lineage = self.shared.boot_id.to_string();
         frame.facts.push(Fact {
             key: key(Kind::ManagementHttps, &self.node_id, None, "attempt"),
             lineage: lineage.clone(),
@@ -496,7 +483,7 @@ impl Runner {
         let Some(handle) = &self.health else {
             return;
         };
-        let snapshot = match handle.snapshot() {
+        let snapshot = match handle.snapshot(None) {
             Ok(snapshot) => snapshot,
             Err(error) => {
                 frame.fail(Failure::Health(error.kind()));
@@ -542,12 +529,12 @@ impl Runner {
             lineage: format!(
                 "{}:{}",
                 snapshot.boot_id,
-                snapshot.catalog_revision.unwrap_or(0)
+                snapshot.catalog_revision.map_or(0, Revision::get)
             ),
             stamp: format!(
                 "{}:{}:{}",
-                snapshot.catalog_revision.unwrap_or(0),
-                snapshot.catalog_error.unwrap_or(""),
+                snapshot.catalog_revision.map_or(0, Revision::get),
+                snapshot.catalog_error.as_deref().unwrap_or(""),
                 fresh
             ),
             sequence: None,
@@ -603,14 +590,14 @@ impl Runner {
                     key: key(
                         Kind::EgressCheck,
                         &self.node_id,
-                        Some(&entry.address_id),
+                        Some((&entry.address_id).into()),
                         &slot,
                     ),
                     lineage: lineage.clone(),
                     stamp: check
                         .sequence
                         .map_or_else(String::new, |sequence| sequence.to_string()),
-                    sequence: check.sequence,
+                    sequence: check.sequence.map(PositiveCounter::get),
                     check: Some(check.kind),
                     target: check.target,
                     outcome,
@@ -707,8 +694,8 @@ impl Runner {
     pub(super) fn policy_fact(
         &mut self,
         frame: &mut Frame,
-        saved: u64,
-        applied: Option<u64>,
+        saved: Revision,
+        applied: Option<Revision>,
         running: bool,
         now: Instant,
     ) {
@@ -717,7 +704,7 @@ impl Runner {
             self.pending_policy = None;
             return;
         }
-        let stamp = format!("{}:{}:{}", saved, applied.unwrap_or(0), running);
+        let stamp = format!("{}:{}:{}", saved, applied.map_or(0, Revision::get), running);
         let outcome = if applied.is_some_and(|revision| revision > saved) {
             self.pending_policy = None;
             Outcome::Unknown
@@ -759,16 +746,14 @@ impl Runner {
         now: Instant,
         wall: Option<u64>,
     ) {
-        frame
-            .complete
-            .extend([Kind::RemoteTraffic, Kind::RemoteJob]);
+        frame.complete.insert(Kind::RemoteTraffic);
         let current = targets
             .iter()
             .map(|target| target.id.clone())
             .collect::<BTreeSet<_>>();
         self.remote_clocks.retain(|id, _| current.contains(id));
         for target in targets {
-            if !target.active || target.retired {
+            if !target.state.is_active() {
                 continue;
             }
             let lineage = format!(
@@ -808,7 +793,7 @@ impl Runner {
             let fresh = clock.initial_age.is_some_and(|age| {
                 u128::from(age)
                     .saturating_add(now.saturating_duration_since(clock.captured).as_millis())
-                    <= u128::from(REMOTE_STALE)
+                    <= u128::from(store::remote_traffic::FRESH_MILLIS)
             });
             let current_source = target.source_target_revision == Some(target.revision)
                 && target.source_authorization_revision == Some(target.authorization_revision);
@@ -830,13 +815,14 @@ impl Runner {
                 } else {
                     Outcome::Unknown
                 }
-            } else if let Some(error) = target.source_error.as_deref() {
-                match error {
-                    "unsupported" => Outcome::Failure("remote_traffic_unsupported"),
-                    "not_authorized" => Outcome::Failure("remote_traffic_not_authorized"),
-                    "continuity_error" => Outcome::Failure("remote_traffic_continuity_error"),
-                    _ => Outcome::Failure("remote_traffic_unavailable"),
-                }
+            } else if let Some(error) = target.source_error {
+                use store::remote_traffic::Failure as TrafficFailure;
+                Outcome::Failure(match error {
+                    TrafficFailure::Unsupported => "remote_traffic_unsupported",
+                    TrafficFailure::NotAuthorized => "remote_traffic_not_authorized",
+                    TrafficFailure::Continuity => "remote_traffic_continuity_error",
+                    TrafficFailure::Unavailable => "remote_traffic_unavailable",
+                })
             } else if target.last_success_at.is_none() {
                 Outcome::Unknown
             } else if !fresh || !current_source {
@@ -863,29 +849,6 @@ impl Runner {
                 target: None,
                 outcome,
             });
-            if let (Some(job), Some(state)) = (target.job_id, target.job_state) {
-                if state == "superseded" {
-                    continue;
-                }
-                let outcome = match state.as_str() {
-                    "blocked" => Outcome::Failure("remote_job_blocked"),
-                    "rejected" => Outcome::Failure("remote_job_rejected"),
-                    "saved" | "applied" => Outcome::Success,
-                    _ => Outcome::Unknown,
-                };
-                frame.facts.push(Fact {
-                    key: key(Kind::RemoteJob, &target.id, Some(&job), "job"),
-                    lineage: format!(
-                        "{}:{}:{}",
-                        target.revision, target.authorization_revision, job
-                    ),
-                    stamp: format!("{}:{}", state, target.job_attempts.unwrap_or(0)),
-                    sequence: None,
-                    check: None,
-                    target: None,
-                    outcome,
-                });
-            }
         }
     }
 }
@@ -894,7 +857,12 @@ impl Runner {
 /// just the process-local counter. A changing service cannot retire incidents.
 fn service_identity(
     value: &crate::manage::proxy::service::View,
-) -> (u64, Option<u64>, crate::manage::proxy::service::Phase, bool) {
+) -> (
+    u64,
+    Option<Revision>,
+    crate::manage::proxy::service::Phase,
+    bool,
+) {
     (
         value.generation,
         value.configuration_revision,
@@ -903,11 +871,16 @@ fn service_identity(
     )
 }
 
-pub(super) fn key(kind: Kind, origin: &str, resource: Option<&str>, slot: &str) -> Key {
+pub(super) fn key(
+    kind: Kind,
+    origin: &NodeId,
+    resource: Option<AlertResourceId>,
+    slot: &str,
+) -> Key {
     Key {
         kind,
-        origin: origin.to_owned(),
-        resource: resource.map(str::to_owned),
+        origin: origin.clone(),
+        resource,
         slot: slot.to_owned(),
     }
 }

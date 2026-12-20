@@ -8,6 +8,8 @@ use super::{
     alerts,
     store::{self, targets::Target},
 };
+use crate::access::{Revision, revision::Counter};
+use crate::manage::{AlertBootId, NodeId};
 use std::{
     collections::{BTreeMap, BTreeSet},
     io,
@@ -15,14 +17,13 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub(super) const MAX_SOURCES: usize = 128;
 pub(super) const MAX_ITEMS: usize = 4096;
 pub(super) const STALE: Duration = Duration::from_secs(90);
 
 /// Actual authenticated response identity, never a JSON identity assertion.
 /// Persistence must check both fields again under the policy update gate.
 pub(super) struct Proof {
-    pub(super) target_revision: u64,
+    pub(super) target_revision: Revision,
     pub(super) authorization: store::RemoteAuthorization,
 }
 
@@ -60,28 +61,21 @@ impl Failure {
 /// are filtered to episodes seen active here, not advertised as remote history.
 pub(super) struct Observation {
     pub(super) proof: Arc<Proof>,
-    pub(super) boot_id: String,
+    pub(super) boot_id: AlertBootId,
     pub(super) revision: u64,
-    pub(super) received_at: Instant,
-    pub(super) source_age_millis: Option<u64>,
-    pub(super) collection_error: bool,
+    received_at: Instant,
+    source_age_millis: Option<u64>,
+    collection_error: bool,
     pub(super) dropped: u64,
     pub(super) active: Vec<alerts::Alert>,
     pub(super) recent: Vec<alerts::Alert>,
 }
 
 impl Observation {
-    pub(super) fn age_millis(&self, now: Instant) -> Option<u64> {
+    fn age_millis(&self, now: Instant) -> Option<u64> {
         self.source_age_millis?.checked_add(
             u64::try_from(now.saturating_duration_since(self.received_at).as_millis()).ok()?,
         )
-    }
-
-    pub(super) fn complete(&self, now: Instant) -> bool {
-        !self.collection_error
-            && self
-                .age_millis(now)
-                .is_some_and(|age| u128::from(age) < STALE.as_millis())
     }
 }
 
@@ -89,11 +83,32 @@ impl Observation {
 /// Keeping the previous response on a failed pull preserves incident identity;
 /// it is not permission to publish that response after authorization changes.
 pub(super) struct Source {
-    pub(super) peer_id: String,
-    pub(super) target_revision: u64,
+    pub(super) peer_id: NodeId,
+    pub(super) target_revision: Revision,
     pub(super) sequence: u64,
     pub(super) observation: Option<Arc<Observation>>,
-    pub(super) failure: Option<Failure>,
+    failure: Option<Failure>,
+}
+
+impl Source {
+    /// A failed pull blocks the retained sample. Age is evaluated at projection
+    /// time, so a sample that expires in the cache is treated like a late reply.
+    pub(super) fn sample(&self, now: Instant) -> Result<&Observation, Failure> {
+        if let Some(failure) = self.failure {
+            return Err(failure);
+        }
+        let value = self.observation.as_deref().ok_or(Failure::Pending)?;
+        if value.collection_error {
+            return Err(Failure::Incomplete);
+        }
+        if value
+            .age_millis(now)
+            .is_none_or(|age| u128::from(age) >= STALE.as_millis())
+        {
+            return Err(Failure::Stale);
+        }
+        Ok(value)
+    }
 }
 
 pub(super) struct Snapshot {
@@ -105,8 +120,7 @@ pub(super) struct Handle(Arc<Mutex<Cache>>);
 
 #[derive(Default)]
 struct Cache {
-    sources: BTreeMap<String, Arc<Source>>,
-    items: usize,
+    sources: BTreeMap<NodeId, Arc<Source>>,
     sequence: u64,
 }
 
@@ -124,38 +138,16 @@ impl Handle {
     /// budget; the journal independently verifies retirement before ending an
     /// incident. A changed target never inherits the old target's response.
     pub(super) fn reconcile(&self, targets: &[Target]) -> io::Result<()> {
-        if targets.len() > MAX_SOURCES {
-            return Err(unavailable());
-        }
         let mut cache = self.0.lock().map_err(|_| unavailable())?;
-        let peers: BTreeSet<_> = targets
-            .iter()
-            .map(|target| target.peer_id.as_str())
-            .collect();
-        if peers.len() != targets.len() {
-            return Err(unavailable());
-        }
-        cache
-            .sources
-            .retain(|peer, _| peers.contains(peer.as_str()));
-        cache.items = cache
-            .sources
-            .values()
-            .map(|source| item_count(source.observation.as_deref()))
-            .sum();
+        let peers: BTreeSet<_> = targets.iter().map(|target| &target.peer_id).collect();
+        cache.sources.retain(|peer, _| peers.contains(peer));
         for target in targets {
             let previous = cache.sources.get(&target.peer_id);
             if previous.is_some_and(|source| source.target_revision == target.revision) {
                 continue;
             }
-            let failure = if previous.is_some() {
-                Failure::Changed
-            } else {
-                Failure::Pending
-            };
-            let old_count = previous.map_or(0, |source| item_count(source.observation.as_deref()));
+            let failure = previous.is_some().then_some(Failure::Changed);
             let sequence = cache.next_sequence()?;
-            cache.items = cache.items.checked_sub(old_count).ok_or_else(unavailable)?;
             cache.sources.insert(
                 target.peer_id.clone(),
                 Arc::new(Source {
@@ -163,7 +155,7 @@ impl Handle {
                     target_revision: target.revision,
                     sequence,
                     observation: None,
-                    failure: Some(failure),
+                    failure,
                 }),
             );
         }
@@ -181,17 +173,9 @@ impl Handle {
         started: Instant,
     ) -> io::Result<()> {
         let peer = &proof.authorization.node_id;
-        if peer != &value.node_id || value.active.len() > 256 || value.recent.len() > 256 {
-            return Err(unavailable());
-        }
-        let revision = value.revision.parse::<u64>().map_err(|_| unavailable())?;
-        let dropped = value.dropped.parse::<u64>().map_err(|_| unavailable())?;
-        let source_age_millis = value
-            .age_millis
-            .as_deref()
-            .map(str::parse::<u64>)
-            .transpose()
-            .map_err(|_| unavailable())?;
+        let revision = value.revision.get();
+        let dropped = value.dropped.get();
+        let source_age_millis = value.age_millis.map(Counter::get);
         let mut cache = self.0.lock().map_err(|_| unavailable())?;
         let Some(previous) = cache.sources.get(peer).cloned() else {
             return Ok(());
@@ -213,26 +197,27 @@ impl Handle {
             .as_ref()
             .filter(|old| old.boot_id == value.boot_id)
             .into_iter()
-            .flat_map(|old| {
-                old.active
-                    .iter()
-                    .chain(&old.recent)
-                    .map(|item| item.id.as_str())
-            })
+            .flat_map(|old| old.active.iter().chain(&old.recent).map(|item| item.id))
             .collect();
         let recent: Vec<_> = value
             .recent
             .into_iter()
-            .filter(|item| tracked.contains(item.id.as_str()))
+            .filter(|item| tracked.contains(&item.id))
             .collect();
-        let old_count = item_count(previous.observation.as_deref());
         let new_count = value
             .active
             .len()
             .checked_add(recent.len())
             .ok_or_else(unavailable)?;
-        let remaining = cache.items.checked_sub(old_count).ok_or_else(unavailable)?;
-        let total = remaining.checked_add(new_count).ok_or_else(unavailable)?;
+        let total = cache
+            .sources
+            .iter()
+            .filter(|(id, _)| *id != peer)
+            .try_fold(new_count, |count, (_, source)| {
+                count
+                    .checked_add(item_count(source.observation.as_deref()))
+                    .ok_or_else(unavailable)
+            })?;
         if total > MAX_ITEMS {
             return cache.failed(peer, proof.target_revision, Failure::Capacity);
         }
@@ -248,14 +233,6 @@ impl Handle {
             active: value.active,
             recent,
         });
-        let failure = if !observation.complete(Instant::now()) && !observation.collection_error {
-            Some(Failure::Stale)
-        } else if observation.collection_error || observation.dropped != 0 {
-            Some(Failure::Incomplete)
-        } else {
-            None
-        };
-        cache.items = total;
         cache.sources.insert(
             previous.peer_id.clone(),
             Arc::new(Source {
@@ -263,13 +240,18 @@ impl Handle {
                 target_revision: previous.target_revision,
                 sequence,
                 observation: Some(observation),
-                failure,
+                failure: None,
             }),
         );
         Ok(())
     }
 
-    pub(super) fn failed(&self, peer: &str, revision: u64, failure: Failure) -> io::Result<()> {
+    pub(super) fn failed(
+        &self,
+        peer: &NodeId,
+        revision: Revision,
+        failure: Failure,
+    ) -> io::Result<()> {
         self.0
             .lock()
             .map_err(|_| unavailable())?
@@ -283,7 +265,7 @@ impl Cache {
         Ok(self.sequence)
     }
 
-    fn failed(&mut self, peer: &str, revision: u64, failure: Failure) -> io::Result<()> {
+    fn failed(&mut self, peer: &NodeId, revision: Revision, failure: Failure) -> io::Result<()> {
         let Some(previous) = self.sources.get(peer).cloned() else {
             return Ok(());
         };
@@ -292,7 +274,7 @@ impl Cache {
         }
         let sequence = self.next_sequence()?;
         self.sources.insert(
-            peer.to_owned(),
+            peer.clone(),
             Arc::new(Source {
                 peer_id: previous.peer_id.clone(),
                 target_revision: revision,

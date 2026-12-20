@@ -1,11 +1,4 @@
-export default [
-  { path: "/", redirect: "/nodes" },
-  {
-    path: "/nodes",
-    name: "nodes",
-    icon: "ClusterOutlined",
-    component: "./Nodes",
-  },
+const management = [
   { path: "/users", name: "users", icon: "TeamOutlined", component: "./Users" },
   {
     path: "/service",
@@ -31,5 +24,21 @@ export default [
     icon: "DatabaseOutlined",
     component: "./Resources",
   },
-  { path: "*", component: "./NotFound", layout: false },
 ];
+
+export default function createRoutes(demo: boolean) {
+  return [
+    { path: "/", redirect: "/nodes" },
+    {
+      path: "/nodes",
+      name: "nodes",
+      icon: "ClusterOutlined",
+      component: "./Nodes",
+    },
+    // The demo has no session provider. Keep live pages out of its route graph.
+    ...management.map((route) =>
+      demo ? { ...route, component: "./DemoUnavailable" } : route,
+    ),
+    { path: "*", component: "./NotFound", layout: false },
+  ];
+}

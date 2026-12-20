@@ -1,13 +1,7 @@
 // @vitest-environment jsdom
-import {
-  cleanup,
-  fireEvent,
-  render,
-  screen,
-  waitFor,
-} from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { lazy, Suspense, useEffect, type ReactNode } from "react";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import ManagementBoundary from ".";
 import { innerProvider } from "../../app";
 
@@ -22,10 +16,7 @@ vi.mock("../../auth/context", () => ({
     }, []);
     return children;
   },
-  useManagement: vi.fn(),
-}));
-vi.mock("../ManagementShell", () => ({
-  default: ({ children }: { children: ReactNode }) => children,
+  useManagement: () => ({ state: { phase: "authenticated" } }),
 }));
 vi.mock("../../hooks/useMessages", () => ({
   useMessages: () => ({ t: (key: string) => key }),
@@ -43,11 +34,6 @@ beforeEach(() => {
   // React reports the deliberately injected render error. Never inject a real
   // secret or allow its diagnostic text to enter the test's captured output.
   vi.spyOn(console, "error").mockImplementation(() => {});
-});
-afterEach(() => {
-  cleanup();
-  vi.restoreAllMocks();
-  vi.unstubAllGlobals();
 });
 
 describe("management render failure boundary", () => {

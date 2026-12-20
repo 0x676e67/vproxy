@@ -6,7 +6,7 @@
 //! It currently runs only during offline identity capture/verification, never
 //! on the proxy data path or as a substitute for pre-commit witness admission.
 
-use super::{backup, invalid_data, read_overview, recovery, sqlite_error};
+use super::{invalid_data, sqlite_error};
 use rusqlite::{Connection, types::ValueRef};
 use sha2::{Digest as _, Sha256};
 use std::{collections::BTreeSet, io};
@@ -15,57 +15,16 @@ const DOMAIN: &[u8] = b"vproxy.database.content.v1\0";
 const MAX_SCHEMA_OBJECTS: usize = 512;
 const MAX_COLUMNS: usize = 128;
 
-/// Hash one consistent SQL view. A caller's existing transaction is reused,
-/// including its uncommitted rows; otherwise a private read transaction spans
-/// the entire scan. No SQL data, journal mode, checkpoint or permission changes.
-/// Unknown application tables, unsupported schema, malformed catalog/value
-/// types and SQLite errors fail closed. I/O/scan time has no whole-command
-/// deadline. Application code retains only the catalog and one row at a time;
-/// SQLite retains its own cache/query-plan allocation policy. No serialized
-/// database or second vector of secret payloads is built.
-///
-/// A quarantined snapshot is checked first, then only its recovery singleton
-/// is projected to the recorded source state. This does not remove its actual
-/// SQL fence or make the archive runnable.
-pub(super) fn calculate(
-    connection: &Connection,
-    snapshot: Option<&recovery::Snapshot>,
-) -> io::Result<String> {
-    if connection.is_autocommit() {
-        let transaction = connection
-            .unchecked_transaction()
-            .map_err(|e| sqlite_error("cannot begin content commitment snapshot", e))?;
-        let result = calculate_in(&transaction, snapshot)?;
-        transaction
-            .commit()
-            .map_err(|e| sqlite_error("cannot complete content commitment snapshot", e))?;
-        Ok(result)
-    } else {
-        calculate_in(connection, snapshot)
-    }
-}
-
-fn calculate_in(
-    connection: &Connection,
-    snapshot: Option<&recovery::Snapshot>,
-) -> io::Result<String> {
-    let overview = read_overview(connection)?;
-    if !(25..=super::SCHEMA_VERSION).contains(&overview.schema_version) {
-        return Err(invalid_data(
-            "unsupported database content commitment schema",
-        ));
-    }
-    if let Some(snapshot) = snapshot {
-        recovery::check_snapshot(connection, Some(snapshot))?;
-    }
+/// Hash a single validated transaction in primary key order without buffering
+/// the database. The archive has a different file header, but the schema and
+/// all rows (including any prior recovery) are unchanged.
+pub(super) fn calculate_in(connection: &rusqlite::Transaction<'_>) -> io::Result<String> {
     let mut hash = Sha256::new();
     hash.update(DOMAIN);
     hash.update(super::APPLICATION_ID.to_be_bytes());
-    hash.update(overview.schema_version.to_be_bytes());
+    hash.update(super::SCHEMA_VERSION.to_be_bytes());
     let tables = catalog(connection, &mut hash)?;
-    let required: BTreeSet<_> = backup::tables(overview.schema_version)
-        .map(str::to_owned)
-        .collect();
+    let required: BTreeSet<_> = super::TABLES.iter().copied().map(str::to_owned).collect();
     if tables != required {
         return Err(invalid_data(
             "database content catalog is not the supported table set",
@@ -75,23 +34,8 @@ fn calculate_in(
         hash.update([0x10]);
         bytes(&mut hash, table.as_bytes())?;
         let columns = columns(connection, &table, &mut hash)?;
-        if table == "recovery_state"
-            && let Some(snapshot) = snapshot
-        {
-            let original = recovery::source_recovery_row(snapshot);
-            if original.len() != columns.count {
-                return Err(malformed());
-            }
-            hash.update([0x20]);
-            for value in &original {
-                cell(&mut hash, ValueRef::from(value))?;
-            }
-            hash.update([0x21]);
-            hash.update(1_u64.to_be_bytes());
-            continue;
-        }
         // Only validated schema identifiers enter this SQL. Values from a
-        // caller/row/marker are never interpolated, including recovery IDs.
+        // caller or row are never interpolated.
         let order = columns
             .primary_key
             .iter()
@@ -129,7 +73,7 @@ fn calculate_in(
         hash.update([0x21]);
         hash.update(count.to_be_bytes());
     }
-    Ok(encode(&hash.finalize()))
+    Ok(encode_sha256(&hash.finalize()))
 }
 
 /// Hash schema semantics as recorded by SQLite, but not root pages, physical
@@ -298,7 +242,7 @@ fn bytes(hash: &mut Sha256, value: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
-fn encode(digest: &[u8]) -> String {
+pub(in crate::manage) fn encode_sha256(digest: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut result = String::with_capacity(64);
     for &byte in digest {

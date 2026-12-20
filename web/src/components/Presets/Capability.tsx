@@ -7,26 +7,35 @@ import {
   Tag,
   Typography,
 } from "antd";
-import { useEffect, useRef, useState } from "react";
-import { apiError, type ApiError } from "../../api/client";
+import { useCallback, useState } from "react";
 import { errorMessage } from "../../api/messages";
 import type { PresetCapability } from "../../api/presets";
-import { useManagement } from "../../auth/context";
 import { useMessages } from "../../hooks/useMessages";
+import { useSessionRead } from "../../hooks/useSessionRead";
+
+const backendTitle = {
+  ready: "presets.backend.ready",
+  not_configured: "presets.backend.disabled",
+  feature_disabled: "presets.backend.disabled",
+  platform_unsupported: "presets.backend.unsupported",
+  proxy_unavailable: "presets.backend.unavailable",
+} as const;
 
 export function CapabilityView({ value }: { value: PresetCapability }) {
   const { t, intl } = useMessages();
+  const { backend } = value;
+  const ready = backend.state === "ready";
   return (
     <Space orientation="vertical" className="full-width">
       <Alert
-        type={value.backend_state === "ready" ? "info" : "warning"}
+        type={ready ? "info" : "warning"}
         showIcon
-        title={t(`presets.backend.${value.backend_state}`)}
+        title={t(backendTitle[backend.state])}
         description={t("presets.scopeHint")}
       />
-      {value.reason_code && (
+      {!ready && (
         <Typography.Text>
-          {t(`presets.reason.${value.reason_code}`)}
+          {t(`presets.reason.${backend.state}`)}
         </Typography.Text>
       )}
       <Descriptions
@@ -41,7 +50,7 @@ export function CapabilityView({ value }: { value: PresetCapability }) {
           {
             key: "abi",
             label: t("presets.abi"),
-            children: value.abi_version ?? "—",
+            children: ready ? backend.abi_version : "—",
           },
           {
             key: "at",
@@ -56,9 +65,9 @@ export function CapabilityView({ value }: { value: PresetCapability }) {
           {
             key: "names",
             label: t("presets.available"),
-            children: value.available_presets.length ? (
+            children: ready ? (
               <Space wrap>
-                {value.available_presets.map((name) => (
+                {backend.available_presets.map((name) => (
                   <Tag key={name}>{name}</Tag>
                 ))}
               </Space>
@@ -81,51 +90,11 @@ export default function CapabilityButton({
   disabled: boolean;
 }) {
   const { t } = useMessages();
-  const { controller, state } = useManagement();
-  const epoch = controller.generation();
   const [open, setOpen] = useState(false);
-  const [refresh, setRefresh] = useState(0);
-  const [view, setView] = useState<{
-    value: PresetCapability | null;
-    loading: boolean;
-    error: ApiError | null;
-  }>({ value: null, loading: false, error: null });
-  const serial = useRef(0);
-  useEffect(() => {
-    if (!open || !state.session || state.busy) return;
-    const request = new AbortController(),
-      id = ++serial.current;
-    setView({ value: null, loading: true, error: null });
-    void controller
-      .resource(
-        state.session,
-        (client, _csrf, signal) =>
-          peer === null
-            ? client.presets(signal)
-            : client.targetPresets(peer, signal),
-        request.signal,
-      )
-      .then((value) => {
-        if (
-          !request.signal.aborted &&
-          id === serial.current &&
-          epoch === controller.generation()
-        )
-          setView({ value, loading: false, error: null });
-      })
-      .catch((error) => {
-        if (
-          !request.signal.aborted &&
-          id === serial.current &&
-          epoch === controller.generation()
-        )
-          setView({ value: null, loading: false, error: apiError(error) });
-      });
-    return () => {
-      serial.current++;
-      request.abort();
-    };
-  }, [open, refresh, peer, controller, state.session, state.busy, epoch]);
+  const view = useSessionRead(
+    useCallback((client, signal) => client.presets(peer, signal), [peer]),
+    { enabled: open },
+  );
   const canClose = peer === null || !view.loading;
   return (
     <>
@@ -147,8 +116,8 @@ export default function CapabilityButton({
             </Typography.Text>
             <Button
               loading={view.loading}
-              disabled={view.loading || state.busy}
-              onClick={() => setRefresh((value) => value + 1)}
+              disabled={view.loading || view.blocked}
+              onClick={view.refresh}
             >
               {t("users.refresh")}
             </Button>

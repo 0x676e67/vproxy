@@ -14,6 +14,7 @@ import {
 } from "antd";
 import { useEffect, useRef, useState } from "react";
 import { ApiError, apiError } from "../../api/client";
+import { schemas } from "../../api/contract";
 import { errorMessage } from "../../api/messages";
 import {
   webhookChange,
@@ -193,7 +194,7 @@ export default function WebhookSettings() {
     const request = new AbortController();
     pending.current = request;
     const belongs = () => current() && !request.signal.aborted;
-    let lease: JournalLease<WebhookNote> | null = null,
+    let lease: JournalLease | null = null,
       admitted = false;
     setBusy(true);
     setFailure(null);
@@ -459,7 +460,7 @@ export default function WebhookSettings() {
               >
                 <Input.Password
                   autoComplete="off"
-                  maxLength={2048}
+                  maxLength={schemas.WebhookChange.properties.url.maxLength}
                   placeholder={
                     value.configured ? t("notifications.keep") : "https://"
                   }
@@ -472,7 +473,7 @@ export default function WebhookSettings() {
               >
                 <Input.Password
                   autoComplete="new-password"
-                  maxLength={1024}
+                  maxLength={schemas.WebhookChange.properties.bearer.maxLength}
                   placeholder={value.has_bearer ? t("notifications.keep") : ""}
                 />
               </Form.Item>
@@ -523,7 +524,9 @@ export default function WebhookSettings() {
                       disabled={
                         disabled ||
                         !!review ||
-                        delivery.attempts === 4_294_967_295
+                        delivery.attempts >
+                          schemas.WebhookRetry.properties.expected_attempts
+                            .maximum
                       }
                     >
                       {t("notifications.retry")}

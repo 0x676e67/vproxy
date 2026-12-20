@@ -3,7 +3,10 @@
 //! remote JSON cannot select a source, witness, writer or replacement operation.
 
 use super::Method;
-use crate::manage::witness::{Enrollment, Phase, Record, Transition};
+use crate::manage::{
+    NodeId,
+    witness::{Enrollment, Phase, Record, Transition},
+};
 use std::io;
 
 pub(super) const MAX_RESPONSE_BYTES: usize = 4096;
@@ -30,14 +33,10 @@ pub(in crate::manage) enum Action {
 impl Operation {
     /// Reject malformed or cross-target input before DNS, TLS or HTTP. The
     /// caller separately binds peer_node_id to its actual local source identity.
-    pub(in crate::manage) fn validate(&self, expected_witness: &str) -> io::Result<()> {
-        self.enrollment.validate()?;
-        if self.enrollment.witness_node_id != expected_witness {
-            return Err(invalid("witness differs from the selected endpoint"));
-        }
+    pub(in crate::manage) fn validate(&self) -> io::Result<()> {
         if let Action::Reserve(input) | Action::Confirm(input) = &self.action {
             input.validate()?;
-            if input.witness_node_id != expected_witness
+            if input.witness_node_id != self.enrollment.witness_node_id
                 || input.binding_id != self.enrollment.binding_id
                 || input.writer_id != self.enrollment.writer_id
             {
@@ -49,7 +48,6 @@ impl Operation {
 }
 
 pub(super) fn encode(operation: &Operation) -> io::Result<(Method, String, Vec<u8>)> {
-    operation.validate(&operation.enrollment.witness_node_id)?;
     let (path, input) = match &operation.action {
         Action::Inspect => {
             return Ok((
@@ -78,9 +76,8 @@ pub(super) fn encode(operation: &Operation) -> io::Result<(Method, String, Vec<u
 pub(super) fn decode(
     operation: &Operation,
     bytes: &[u8],
-    expected_witness: &str,
+    expected_witness: &NodeId,
 ) -> io::Result<Record> {
-    operation.validate(expected_witness)?;
     if bytes.len() > MAX_RESPONSE_BYTES {
         return Err(invalid("witness response exceeds its size limit"));
     }
@@ -89,13 +86,16 @@ pub(super) fn decode(
     record
         .validate()
         .map_err(|_| invalid("invalid witness record"))?;
-    if record.retired || record.enrollment != operation.enrollment {
+    if record.retired
+        || &record.enrollment.witness_node_id != expected_witness
+        || record.enrollment != operation.enrollment
+    {
         return Err(invalid(
             "witness response differs from the retained enrollment",
         ));
     }
     if let Action::Reserve(input) | Action::Confirm(input) = &operation.action {
-        if record.sequence != input.sequence
+        if record.sequence != input.sequence.into()
             || record.previous.as_ref() != Some(&input.previous)
             || record.commitment != input.commitment
         {

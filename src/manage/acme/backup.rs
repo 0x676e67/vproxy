@@ -78,11 +78,7 @@ pub(in crate::manage) fn verify(
 }
 
 fn namespace(origin: &str, options: &PlanOptions) -> io::Result<String> {
-    let configuration = options
-        .options()
-        .configure(origin)?
-        .ok_or_else(|| invalid("an ACME snapshot must explicitly select ACME"))?;
-    Ok(super::namespace(&configuration))
+    Ok(super::namespace(&options.configure(origin)?))
 }
 
 fn invalid(message: &'static str) -> io::Error {

@@ -11,6 +11,7 @@ mod api;
 mod assets;
 mod automation;
 mod certificates;
+mod changes;
 mod client;
 mod contract;
 mod controller;
@@ -19,7 +20,6 @@ mod drain;
 mod files;
 mod health;
 mod input;
-mod maintenance;
 mod node;
 mod notifications;
 mod observations;
@@ -40,16 +40,37 @@ mod user_search;
 mod views;
 mod witness;
 
+use crate::access::{AlertResourceId, Id, ListenerId, Name};
 use std::{
     env,
     io::{self, IsTerminal, Read, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 
 use argon2::{Argon2, PasswordHasher};
 use clap::Subcommand;
 use zeroize::Zeroizing;
 
+// Each alias names one identity shared by its commands, projections and rows.
+type NodeId = Id<store::Overview>;
+type AdminId = Id<store::Administrator>;
+type PrincipalId = Id<store::automation::View>;
+type OperationId = Id<store::operations::Operation>;
+type WebhookId = Id<notifications::Change>;
+type DeliveryId = Id<notifications::Envelope>;
+type ServiceRequestId = Id<store::proxy_service::Request>;
+type DrainRequestId = Id<drain::Request>;
+type RuntimeId = Id<drain::Runtime>;
+type MeterId = Id<store::traffic::Status>;
+type RunId = Id<traffic::Runner>;
+type AlertBootId = Id<alerts::Runner>;
+type HealthBootId = Id<health::Runner>;
+type BindingId = Id<witness::Enrollment>;
+type WriterId = Id<witness::Transition>;
+type RecoveryId = Id<store::recovery::Record>;
+type SnapshotId = Id<store::BackupImage>;
+
+const MAX_ADMINISTRATOR_BYTES: usize = 64;
 const MAX_PASSWORD_BYTES: usize = 1024;
 const MIN_PASSWORD_CHARACTERS: usize = 12;
 
@@ -67,15 +88,8 @@ pub enum Command {
         /// Dedicated persistent directory (default: platform local data directory)
         #[arg(long)]
         data_dir: Option<PathBuf>,
-        /// Node display name, distinct from its generated stable ID
-        #[arg(long)]
-        name: Option<String>,
-        /// Initial administrator login (not a proxy username)
-        #[arg(long)]
-        administrator: Option<String>,
-        /// Read a single password from redirected stdin, never the terminal
-        #[arg(long, requires_all = ["name", "administrator"])]
-        password_stdin: bool,
+        #[command(flatten)]
+        initial: InitialArgs,
     },
     /// Inspect existing state without creating, repairing, or changing it
     Status {
@@ -87,18 +101,9 @@ pub enum Command {
     Diagnose(diagnostics::Args),
     /// Test one exported proxy connection locally; sends real, metered traffic
     TestConnection(diagnostics::ConnectionArgs),
-    /// Explicitly migrate existing state after stopping management instances
-    Migrate {
-        /// Persistent directory; never initialized by migration
-        #[arg(long)]
-        data_dir: Option<PathBuf>,
-        /// New private SQLite backup path; an existing path is never overwritten
-        #[arg(long)]
-        backup: PathBuf,
-    },
     /// Make a verified private database backup after stopping management instances
     Backup {
-        /// Existing persistent directory; never initialized or migrated
+        /// Existing persistent directory; never initialized
         #[arg(long)]
         data_dir: Option<PathBuf>,
         /// New backup directory under an existing private parent; never overwritten
@@ -107,7 +112,7 @@ pub enum Command {
     },
     /// Check a completed backup without restoring it or changing live state
     VerifyBackup {
-        /// Backup directory containing management.sqlite3 and manifest.json
+        /// Database backup directory or the database/ directory of an identity snapshot
         #[arg(long)]
         input: PathBuf,
     },
@@ -124,7 +129,7 @@ pub enum Command {
     Recovery(recovery::Command),
     /// Recover an existing administrator offline, after making a private backup
     ResetPassword {
-        /// Persistent directory; never initialized or migrated by recovery
+        /// Persistent directory; never initialized by recovery
         #[arg(long)]
         data_dir: Option<PathBuf>,
         /// Existing administrator login; no new identity is created
@@ -171,23 +176,15 @@ pub(crate) fn run(command: Command) -> io::Result<()> {
     let overview = match command {
         Command::Acme(command) => return acme::run_offline(command),
         Command::Setup(command) => return setup::run(command),
-        Command::Init {
-            data_dir,
-            name,
-            administrator,
-            password_stdin,
-        } => {
+        Command::Init { data_dir, initial } => {
             let directory = directory(data_dir)?;
-            let (name, administrator, password) = if password_stdin {
-                let name = name.ok_or_else(|| missing_input("node name"))?;
-                let administrator = administrator.ok_or_else(|| missing_input("administrator"))?;
-                validate_names(&name, &administrator)?;
-                (name, administrator, password_from_stdin()?)
-            } else {
-                input::initialize(&directory, name, administrator)?
-            };
-            let password_hash = hash_password(&password)?;
-            let overview = store::initialize(&directory, &name, &administrator, &password_hash)?;
+            let initial = initial.collect(&directory)?;
+            let overview = store::initialize(
+                &directory,
+                &initial.name,
+                &initial.administrator,
+                &initial.password_hash,
+            )?;
             writeln!(
                 io::stderr().lock(),
                 "Initialized offline. Next configure HTTPS certificates and run `vproxy manage serve --help`. No server was started."
@@ -197,7 +194,6 @@ pub(crate) fn run(command: Command) -> io::Result<()> {
         Command::Status { data_dir } => store::inspect(&directory(data_dir)?)?,
         Command::Diagnose(args) => return diagnostics::run(args),
         Command::TestConnection(args) => return diagnostics::test_connection(args),
-        Command::Migrate { data_dir, backup } => store::migrate(&directory(data_dir)?, &backup)?,
         Command::Backup { data_dir, output } => {
             return print_backup(store::create_backup(&directory(data_dir)?, &output)?);
         }
@@ -243,7 +239,12 @@ pub(crate) fn run(command: Command) -> io::Result<()> {
 /// Print only backup metadata, never credential verifiers or certificate bytes.
 fn print_backup(manifest: store::BackupManifest) -> io::Result<()> {
     let mut output = io::stdout().lock();
+    let image = match manifest.image {
+        store::BackupImage::Database => "database",
+        store::BackupImage::Identity { .. } => "identity",
+    };
     writeln!(output, "backup_format={}", manifest.format_version)?;
+    writeln!(output, "image={image}")?;
     writeln!(output, "node_id={}", manifest.node_id)?;
     writeln!(output, "schema_version={}", manifest.schema_version)?;
     writeln!(output, "database_bytes={}", manifest.database_bytes)?;
@@ -293,24 +294,50 @@ fn directory(explicit: Option<PathBuf>) -> io::Result<PathBuf> {
         })
 }
 
-fn validate_names(name: &str, administrator: &str) -> io::Result<()> {
-    if name.is_empty()
-        || name.len() > 128
-        || name.chars().any(char::is_control)
-        || name.trim() != name
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "node name must be 1–128 UTF-8 bytes without control or surrounding whitespace",
-        ));
+/// All paths creating a new node accept the same non-secret inputs.
+#[derive(clap::Args)]
+pub struct InitialArgs {
+    /// Node display name, distinct from its generated stable ID
+    #[arg(long)]
+    name: Option<Name>,
+    /// Initial administrator login (not a proxy username)
+    #[arg(long)]
+    administrator: Option<String>,
+    /// Read a single password from redirected stdin, never the terminal
+    #[arg(long, requires_all = ["name", "administrator"])]
+    password_stdin: bool,
+}
+
+struct InitialAdministrator {
+    name: Name,
+    administrator: String,
+    password_hash: Zeroizing<String>,
+}
+
+impl InitialArgs {
+    fn collect(self, directory: &Path) -> io::Result<InitialAdministrator> {
+        let (name, administrator, password) = if self.password_stdin {
+            let name = self.name.ok_or_else(|| missing_input("node name"))?;
+            let administrator = self
+                .administrator
+                .ok_or_else(|| missing_input("administrator"))?;
+            validate_administrator(&administrator)?;
+            (name, administrator, password_from_stdin()?)
+        } else {
+            input::initialize(directory, self.name, self.administrator)?
+        };
+        Ok(InitialAdministrator {
+            name,
+            administrator,
+            password_hash: hash_password(&password)?,
+        })
     }
-    validate_administrator(administrator)
 }
 
 /// Keep recovery login selection identical to initialization, not proxy syntax.
 fn validate_administrator(administrator: &str) -> io::Result<()> {
     if administrator.is_empty()
-        || administrator.len() > 64
+        || administrator.len() > MAX_ADMINISTRATOR_BYTES
         || !administrator
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
@@ -366,6 +393,10 @@ fn read_password(reader: impl Read) -> io::Result<Zeroizing<Vec<u8>>> {
 }
 
 /// Shared acceptance policy for redirected and interactive password entry.
+fn valid_password_input(value: &str) -> bool {
+    value.len() <= MAX_PASSWORD_BYTES && !value.chars().any(char::is_control)
+}
+
 fn validate_password(password: &[u8]) -> io::Result<()> {
     let value = std::str::from_utf8(password).map_err(|_| {
         io::Error::new(
@@ -373,10 +404,7 @@ fn validate_password(password: &[u8]) -> io::Result<()> {
             "administrator password must be UTF-8",
         )
     })?;
-    if password.len() > MAX_PASSWORD_BYTES
-        || value.chars().count() < MIN_PASSWORD_CHARACTERS
-        || value.chars().any(char::is_control)
-    {
+    if !valid_password_input(value) || value.chars().count() < MIN_PASSWORD_CHARACTERS {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "administrator password must contain at least 12 characters, at most 1024 UTF-8 bytes, and no control characters",

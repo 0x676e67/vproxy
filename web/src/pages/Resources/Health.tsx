@@ -1,3 +1,4 @@
+import { resourcesHref } from "../../routing/scope";
 import { ProTable, type ProColumns } from "@ant-design/pro-components";
 import { Link } from "@umijs/max";
 import {
@@ -11,18 +12,14 @@ import {
   Typography,
 } from "antd";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { apiError, type ApiError } from "../../api/client";
-import type {
-  HealthCheck,
-  HealthEntry,
-  HealthSnapshot,
-} from "../../api/health";
+import type { HealthCheck, HealthEntry } from "../../api/health";
+import { queries } from "../../api/contract";
 import { errorMessage } from "../../api/messages";
-import { useManagement } from "../../auth/context";
 import { useMessages, type MessageKey } from "../../hooks/useMessages";
+import { useSessionRead } from "../../hooks/useSessionRead";
+import CursorPager, { useCursorPages } from "../../components/CursorPager";
 import { labelledColumns } from "../../components/DataTable";
-import { readRoutingView, routingReadDisabled } from "../../api/remoteRouting";
-import { resourcesHref, type Target } from "../../api/targets";
+import { type Target } from "../../api/targets";
 
 interface CheckRow {
   id: string;
@@ -47,103 +44,44 @@ export default function Health({
   onTarget: (target: Target | null) => void;
   onBusy: (busy: boolean) => void;
 }) {
-  const { controller, state } = useManagement();
   const { t, intl } = useMessages();
-  const epoch = controller.generation();
-  const [cursors, setCursors] = useState<(string | undefined)[]>([undefined]);
-  const [limit, setLimit] = useState(10);
-  const cursor = cursors.at(-1);
-  const [view, setView] = useState<{
-    snapshot: HealthSnapshot | null;
-    loading: boolean;
-    error: ApiError | null;
-    received: number | null;
-    restarted: boolean;
-  }>({
-    snapshot: null,
-    loading: true,
-    error: null,
-    received: null,
-    restarted: false,
-  });
-  const pending = useRef<AbortController | null>(null);
-  const serial = useRef(0);
-  const load = useCallback(() => {
-    const session = state.session;
-    if (!session || state.busy) return;
-    pending.current?.abort();
-    const request = new AbortController();
-    pending.current = request;
-    const id = ++serial.current;
-    setView((value) => ({ ...value, loading: true, error: null }));
-    void controller
-      .resource(
-        session,
-        (client, _csrf, signal) =>
-          readRoutingView(
-            client,
-            peer,
-            (read, signal) => read.health({ after: cursor, limit }, signal),
-            null,
-            signal,
-          ),
-        request.signal,
-      )
-      .then(({ data: snapshot, context }) => {
-        if (
-          !request.signal.aborted &&
-          id === serial.current &&
-          controller.generation() === epoch
-        ) {
-          onTarget(
-            context.scope.kind === "target" ? context.scope.target : null,
-          );
-          setView((current) => ({
-            snapshot,
-            loading: false,
-            error: null,
-            received: Date.now(),
-            restarted:
-              !!current.snapshot &&
-              current.snapshot.boot_id !== snapshot.boot_id,
-          }));
-        }
-      })
-      .catch((failure) => {
-        if (
-          !request.signal.aborted &&
-          id === serial.current &&
-          controller.generation() === epoch
-        )
-          setView({
-            snapshot: null,
-            loading: false,
-            error: apiError(failure),
-            received: null,
-            restarted: false,
-          });
-      });
-  }, [
-    controller,
-    state.session,
-    state.busy,
-    epoch,
-    cursor,
-    limit,
-    peer,
-    onTarget,
-  ]);
+  const pages = useCursorPages();
+  const { cursor } = pages;
+  const [limit, setLimit] = useState<number>(
+    queries["/proxy/health"].limit.default,
+  );
+  const lastBoot = useRef<string | undefined>(undefined);
+  const view = useSessionRead(
+    useCallback(
+      async (client, signal) => {
+        const target = peer === null ? null : await client.target(peer, signal);
+        const snapshot = await client.health(
+          peer,
+          { after: cursor, limit },
+          signal,
+        );
+        return {
+          target,
+          snapshot,
+          received: Date.now(),
+          restarted:
+            lastBoot.current !== undefined &&
+            lastBoot.current !== snapshot.boot_id,
+        };
+      },
+      [cursor, limit, peer],
+    ),
+    { retain: "loading" },
+  );
+  useEffect(() => {
+    lastBoot.current = view.value?.snapshot.boot_id;
+    if (view.value) onTarget(view.value.target);
+  }, [onTarget, view.value]);
   useEffect(() => {
     onBusy(peer !== null && view.loading);
     return () => onBusy(false);
   }, [view.loading, peer, onBusy]);
-  useEffect(() => {
-    load();
-    return () => {
-      serial.current++;
-      pending.current?.abort();
-    };
-  }, [load]);
+  const received = view.value?.received ?? null;
   const time = (value: number | null) =>
     value === null || Number.isNaN(new Date(value).getTime())
       ? "—"
@@ -195,7 +133,7 @@ export default function Health({
           >
             {t(`resources.${check.outcome}`)}
           </Tag>
-          {!view.loading && !state.busy && !view.error && (
+          {!view.loading && !view.blocked && !view.error && (
             <Collapse
               size="small"
               ghost
@@ -227,7 +165,7 @@ export default function Health({
       render: (_, { check }) => check.latency_millis ?? "—",
     },
   ];
-  const snapshot = view.snapshot;
+  const snapshot = view.value?.snapshot;
   const rows =
     snapshot?.entries.flatMap((entry) =>
       entry.checks.map((check) => ({
@@ -250,7 +188,9 @@ export default function Health({
           showIcon
           title={t(errorMessage(view.error))}
           action={
-            <Button onClick={load}>{t("resources.readLatestSnapshot")}</Button>
+            <Button onClick={view.refresh}>
+              {t("resources.readLatestSnapshot")}
+            </Button>
           }
         />
       )}
@@ -260,7 +200,7 @@ export default function Health({
       {snapshot && !snapshot.catalog_loaded && (
         <Alert type="info" showIcon title={t("resources.catalogNotLoaded")} />
       )}
-      {view.restarted && (
+      {view.value?.restarted && (
         <Alert type="info" showIcon title={t("resources.restartHint")} />
       )}
       {snapshot && (
@@ -302,7 +242,7 @@ export default function Health({
             {
               key: "retrieved",
               label: t("resources.retrieved"),
-              children: time(view.received),
+              children: time(received),
             },
           ]}
         />
@@ -310,12 +250,12 @@ export default function Health({
       <ProTable<CheckRow>
         className="management-data-table"
         headerTitle={t("resources.snapshotTitle", {
-          time: time(view.received),
+          time: time(received),
         })}
         rowKey="id"
         columns={labelledColumns(columns)}
         dataSource={rows}
-        loading={view.loading || state.busy}
+        loading={view.loading || view.blocked}
         options={false}
         search={false}
         pagination={false}
@@ -323,44 +263,34 @@ export default function Health({
         toolBarRender={() => [
           <Button
             key="refresh"
-            disabled={routingReadDisabled(peer, view.loading, state.busy)}
+            disabled={view.blocked || (peer !== null && view.loading)}
             loading={view.loading}
-            onClick={load}
+            onClick={view.refresh}
           >
             {t("resources.readLatestSnapshot")}
           </Button>,
         ]}
       />
-      <Space wrap>
-        <Typography.Text>{t("resources.pageSize")}</Typography.Text>
-        <Select<number>
-          aria-label={t("resources.pageSize")}
-          value={limit}
-          disabled={view.loading || state.busy}
-          options={[5, 10, 16].map((value) => ({ value, label: value }))}
-          onChange={(value) => {
-            setLimit(value);
-            setCursors([undefined]);
-          }}
-        />
-        <Button
-          disabled={view.loading || state.busy || cursors.length <= 1}
-          onClick={() => setCursors((value) => value.slice(0, -1))}
-        >
-          {t("users.previous")}
-        </Button>
-        <Typography.Text>
-          {t("users.page", { page: cursors.length })}
-        </Typography.Text>
-        <Button
-          disabled={view.loading || state.busy || !snapshot?.next_cursor}
-          onClick={() =>
-            setCursors((value) => [...value, snapshot!.next_cursor!])
-          }
-        >
-          {t("users.next")}
-        </Button>
-      </Space>
+      <CursorPager
+        pages={pages}
+        next={snapshot?.next_cursor}
+        disabled={view.loading || view.blocked}
+        leading={
+          <>
+            <Typography.Text>{t("resources.pageSize")}</Typography.Text>
+            <Select<number>
+              aria-label={t("resources.pageSize")}
+              value={limit}
+              disabled={view.loading || view.blocked}
+              options={[5, 10, 16].map((value) => ({ value, label: value }))}
+              onChange={(value) => {
+                setLimit(value);
+                pages.reset();
+              }}
+            />
+          </>
+        }
+      />
     </Space>
   );
 }

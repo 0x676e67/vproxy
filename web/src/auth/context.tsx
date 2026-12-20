@@ -24,12 +24,12 @@ export function ManagementProvider({ children }: { children: ReactNode }) {
   }, [controller]);
   useEffect(() => {
     const expected = state.session;
-    if (state.phase !== "authenticated" || state.busy || !expected) return;
+    if (state.busy || !expected) return;
     const timer = setTimeout(() => {
       if (controller.snapshot().session === expected) void controller.check();
     }, sessionRecheckDelay(expected.expires_at));
     return () => clearTimeout(timer);
-  }, [controller, state.phase, state.session, state.busy]);
+  }, [controller, state.session, state.busy]);
   return <Context.Provider value={controller}>{children}</Context.Provider>;
 }
 

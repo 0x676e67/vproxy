@@ -4,7 +4,7 @@ import { StaticRouter } from "react-router-dom/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { useLocation, useNavigate } from "@umijs/max";
 import { ScopeMenuLink, useScopeNavigation } from "./ScopeNavigation";
-import routes from "../../config/routes";
+import createRoutes from "../../config/routes";
 
 // Use the installed Router 7 context for links. Only the focused hook unit
 // substitutes its two inputs; production continues to use Umi's one Router.
@@ -48,7 +48,7 @@ describe("scope-aware ProLayout navigation adapter", () => {
       'href="/nodes"',
     );
     expect(render("/nodes", "/users")).toContain('href="/users"');
-    for (const route of routes.filter((entry) => entry.name))
+    for (const route of createRoutes(false).filter((entry) => "name" in entry))
       expect(render("/nodes", route.path)).toContain(`href="${route.path}"`);
     expect(render(`/users?target=${target}`, "/service")).toContain(
       'href="/service"',

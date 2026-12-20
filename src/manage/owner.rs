@@ -1,6 +1,8 @@
 //! Node-local offline ownership, authorized by private filesystem access.
 //! No remote endpoint, browser identity or password is accepted by these commands.
 
+use crate::access::Revision;
+use crate::manage::NodeId;
 use std::{
     io::{self, Write},
     path::PathBuf,
@@ -23,17 +25,17 @@ pub enum Command {
         data_dir: Option<PathBuf>,
         /// Stable ID already registered on this node; never an IP or administrator ID
         #[arg(long)]
-        controller_node_id: String,
+        controller_node_id: NodeId,
         /// Current epoch from owner status; even the same owner advances it
         #[arg(long)]
-        expected_epoch: u64,
+        expected_epoch: Revision,
     },
     /// Restore local policy ownership after stopping manage serve
     Takeover {
         #[arg(long)]
         data_dir: Option<PathBuf>,
         #[arg(long)]
-        expected_epoch: u64,
+        expected_epoch: Revision,
     },
 }
 
@@ -57,7 +59,7 @@ pub(super) fn run(command: Command) -> io::Result<()> {
     let overview = store::inspect(&directory)?;
     let owner = match change {
         Some((expected, controller)) => {
-            store::set_owner_offline(&directory, expected, controller.as_deref())?
+            store::set_owner_offline(&directory, expected, controller.as_ref())?
         }
         None => store::ownership(&directory)?,
     };
@@ -68,10 +70,5 @@ pub(super) fn run(command: Command) -> io::Result<()> {
         "controller_node_id={}",
         owner.controller_node_id.as_deref().unwrap_or("local")
     )?;
-    writeln!(output, "epoch={}", owner.epoch)?;
-    writeln!(
-        output,
-        "last_terminal_command={}",
-        owner.last_terminal_command
-    )
+    writeln!(output, "epoch={}", owner.epoch)
 }

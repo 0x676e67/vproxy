@@ -78,13 +78,11 @@ pub(in crate::manage) enum Code {
     InvalidDatabase,
     NamespaceMismatch,
     UnsupportedSchema,
-    OlderSupported,
     CurrentSchema,
     InvalidMetadata,
     RecoveryPending,
     RecoveryReady,
     RecoveryNative,
-    RecoveryLegacy,
     PrerequisiteFailed,
 }
 
@@ -131,7 +129,7 @@ impl Inspection {
 
 /// Inspect existing private storage through one normal read-only SQL snapshot.
 ///
-/// This accepts supported older schemas without upgrading them. Pending recovery
+/// Reports an unsupported schema without modifying it. Pending recovery
 /// needs operator attention, whereas a Ready row does not prove the configured
 /// certificate/key, listeners or any running service is usable. The usual two-
 /// second SQLite busy timeout bounds lock waits, not total query/diagnostic time.
@@ -269,63 +267,30 @@ fn inspect_snapshot(connection: &Connection, report: &mut Inspection) {
         }
     };
     report.observed_schema = u32::try_from(version).ok();
-    let Some(version) = report
-        .observed_schema
-        .filter(|version| (1..=SCHEMA_VERSION).contains(version))
-    else {
+    if report.observed_schema != Some(SCHEMA_VERSION) {
         report.record(Component::Schema, Status::Failed, Code::UnsupportedSchema);
         return;
+    }
+    report.record(Component::Schema, Status::Passed, Code::CurrentSchema);
+    let overview = match read_overview(connection) {
+        Ok(overview) => overview,
+        Err(error) => {
+            report.record(
+                Component::Metadata,
+                Status::Failed,
+                classify(error, Code::InvalidMetadata),
+            );
+            return;
+        }
     };
-    report.record(
-        Component::Schema,
-        Status::Passed,
-        if version == SCHEMA_VERSION {
-            Code::CurrentSchema
-        } else {
-            Code::OlderSupported
-        },
-    );
-    if let Err(error) = read_overview(connection) {
-        report.record(
-            Component::Metadata,
-            Status::Failed,
-            classify(error, Code::InvalidMetadata),
-        );
-        return;
-    }
     report.record(Component::Metadata, Status::Passed, Code::Checked);
-    if version < 14 {
-        report.record(Component::Recovery, Status::Passed, Code::RecoveryLegacy);
-        return;
-    }
-    // read_overview has validated the complete recovery row, including its pin
-    // and provenance. Project only booleans from that same transaction, not an
-    // independently opened recovery::status snapshot or any stored identity.
-    match connection.query_row(
-        "SELECT kind='native',phase='pending_review' FROM recovery_state WHERE singleton=1",
-        [],
-        |row| Ok((row.get::<_, bool>(0)?, row.get::<_, bool>(1)?)),
-    ) {
-        Ok((_, true)) => report.record(
-            Component::Recovery,
-            Status::NeedsAttention,
-            Code::RecoveryPending,
-        ),
-        Ok((true, false)) => {
-            report.record(Component::Recovery, Status::Passed, Code::RecoveryNative)
-        }
-        Ok((false, false)) => {
-            report.record(Component::Recovery, Status::Passed, Code::RecoveryReady)
-        }
-        Err(error) => report.record(
-            Component::Recovery,
-            Status::Failed,
-            classify(
-                super::sqlite_error("cannot project diagnostic recovery state", error),
-                Code::InvalidMetadata,
-            ),
-        ),
-    }
+    use super::recovery::Phase;
+    let (status, code) = match overview.recovery.map(|record| record.phase) {
+        None => (Status::Passed, Code::RecoveryNative),
+        Some(Phase::Ready) => (Status::Passed, Code::RecoveryReady),
+        Some(Phase::PendingReview) => (Status::NeedsAttention, Code::RecoveryPending),
+    };
+    report.record(Component::Recovery, status, code);
 }
 
 /// Inspect only constant sidecar leaves, even when the main database is absent.

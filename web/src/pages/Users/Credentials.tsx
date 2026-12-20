@@ -1,201 +1,103 @@
+import { trafficHref } from "../../routing/scope";
 import { Button, Drawer, Empty, Space, Tag, Typography, Alert } from "antd";
 import type { ColumnsType } from "antd/es/table";
+import CursorPager, { useCursorPages } from "../../components/CursorPager";
 import Table from "../../components/DataTable";
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useRef,
   useState,
   type ReactNode,
   type RefObject,
 } from "react";
 import { Link } from "@umijs/max";
-import { trafficHref } from "../../api/traffic";
-import { apiError, type ApiError } from "../../api/client";
-import type { ProxyOperations, ProxyScope, ScopeChange } from "../../api/scope";
+import { queries } from "../../api/contract";
 import type { Page, ProxyCredential, ProxyUser } from "../../api/proxy";
 import { errorMessage } from "../../api/messages";
-import { useManagement } from "../../auth/context";
-import type { MessageKey } from "../../hooks/useMessages";
 import { useMessages } from "../../hooks/useMessages";
+import { useSessionRead } from "../../hooks/useSessionRead";
 import ConnectionModal from "../../components/Connections/ConnectionModal";
-import type { UserChange } from "../../api/userOperations";
-
-export type MutationWork = (
-  client: ProxyOperations,
-  csrf: string,
-  signal: AbortSignal,
-) => Promise<ScopeChange>;
-export interface Confirmation {
-  title: MessageKey;
-  detail: MessageKey;
-  subject: { kind: "user" | "credential"; id: string };
-  revision: string;
-  secretExpected?: boolean;
-  user: ProxyUser;
-  credential?: ProxyCredential;
-  credentialSequence?: number;
-  danger?: boolean;
-  work: MutationWork;
-  userChange?: UserChange;
-}
-/** Public metadata only; replacing an observation invalidates an open review. */
-export interface CredentialObservation {
-  userId: string;
-  sequence: number;
-  revision: string | null;
-  loading: boolean;
-}
+import type { Confirmation } from "./Review";
 
 export default function Credentials({
   user,
-  refresh,
+  policyRevision,
   createdRevision,
+  refreshPolicy,
   busy,
-  createBlocked,
   readBlocked,
   close,
   confirm,
   notice,
-  scope,
+  peer,
   onReadBusy,
-  onObservation,
+  onPage,
   focusRegion,
 }: {
   user: ProxyUser;
-  refresh: number;
+  policyRevision: string;
   createdRevision?: string;
+  refreshPolicy: () => void;
   busy: boolean;
-  createBlocked: boolean;
   readBlocked: boolean;
   close: () => void;
   confirm: (operation: Confirmation, trigger: HTMLElement) => void;
   notice: ReactNode;
-  scope: ProxyScope;
+  peer: string | null;
   onReadBusy: (busy: boolean) => void;
-  onObservation: (value: CredentialObservation | null) => void;
+  onPage: (value: Page<ProxyCredential> | null) => void;
   focusRegion: RefObject<HTMLElement | null>;
 }) {
-  const { controller, state } = useManagement();
   const { t } = useMessages();
-  const [cursors, setCursors] = useState<(string | undefined)[]>([undefined]);
+  const pages = useCursorPages();
+  const { cursor } = pages;
   const [generator, setGenerator] = useState<ProxyCredential | null>(null);
   const generatorTrigger = useRef<HTMLElement | null>(null);
   useEffect(() => {
     if (!generator) generatorTrigger.current?.focus();
   }, [generator]);
-  const [view, setView] = useState<{
-    page: Page<ProxyCredential> | null;
-    loading: boolean;
-    error: ApiError | null;
-  }>({ page: null, loading: true, error: null });
-  const pending = useRef<AbortController | null>(null);
-  const serial = useRef(0);
-  const epoch = controller.generation();
-  const cursor = cursors.at(-1);
-  const load = useCallback(() => {
-    const session = state.session;
-    if (!session || state.busy) return;
-    pending.current?.abort();
-    const request = new AbortController();
-    pending.current = request;
-    const id = ++serial.current;
-    onObservation({
-      userId: user.id,
-      sequence: id,
-      revision: null,
-      loading: true,
-    });
-    setView((current) => ({ ...current, loading: true, error: null }));
-    void controller
-      .resource(
-        session,
-        (client, _csrf, signal) =>
-          scope.kind === "local"
-            ? client.credentials(
-                { user_id: user.id, after: cursor, limit: 25 },
-                signal,
-              )
-            : client.targetCredentials(
-                scope.target.node_id,
-                { user_id: user.id, after: cursor, limit: 25 },
-                signal,
-              ),
-        request.signal,
-      )
-      .then((page) => {
-        if (
-          !request.signal.aborted &&
-          id === serial.current &&
-          controller.generation() === epoch
-        ) {
-          setView({ page, loading: false, error: null });
-          onObservation({
-            userId: user.id,
-            sequence: id,
-            revision: page.revision,
-            loading: false,
-          });
-        }
-      })
-      .catch((error) => {
-        if (
-          !request.signal.aborted &&
-          id === serial.current &&
-          controller.generation() === epoch
-        ) {
-          setView({ page: null, loading: false, error: apiError(error) });
-          onObservation({
-            userId: user.id,
-            sequence: id,
-            revision: null,
-            loading: false,
-          });
-        }
-      });
-  }, [
-    controller,
-    state.session,
-    state.busy,
-    user.id,
-    cursor,
-    epoch,
-    scope.kind,
-    scope.kind === "target" ? scope.target.node_id : null,
-    onObservation,
-  ]);
-  useEffect(() => {
-    load();
-    return () => {
-      serial.current++;
-      pending.current?.abort();
-      onObservation(null);
-    };
-  }, [load, refresh, onObservation]);
-  const revision = view.page?.revision;
-  const observationBlocked =
-    view.loading ||
-    !revision ||
-    !!view.error ||
-    (scope.kind === "target" && revision !== scope.policy.saved_revision);
-  const disabled = busy || observationBlocked;
+  const view = useSessionRead(
+    useCallback(
+      (client, signal) =>
+        client.credentials(
+          peer,
+          {
+            user_id: user.id,
+            after: cursor,
+            limit: queries["/proxy/credentials"].limit.default,
+          },
+          signal,
+        ),
+      [cursor, peer, user.id],
+    ),
+    { retain: "loading" },
+  );
+  // A visible previous page may not authorize a new confirmation while refreshing.
+  useLayoutEffect(() => {
+    if (view.loading || !view.value) return;
+    onPage(view.value);
+    return () => onPage(null);
+  }, [onPage, view.loading, view.value]);
+  const revision = view.value?.revision;
+  const changed = !!revision && revision !== policyRevision;
+  const disabled = busy || view.loading || !revision || changed || user.deleted;
   const actions = (
     <Space wrap>
       <Button
         type="primary"
-        disabled={createBlocked || observationBlocked || user.deleted}
+        disabled={disabled}
         onClick={(event) =>
           confirm(
             {
               title: "users.createCredential",
               detail: "users.createCredentialHint",
-              subject: { kind: "user", id: user.id },
-              revision: revision!,
-              secretExpected: true,
               user,
-              credentialSequence: serial.current,
-              work: (client, csrf, signal) =>
-                client.createCredential(user.id, revision!, csrf, signal),
+              change: {
+                kind: "credential",
+                data: { action: "create_credential", user_id: user.id },
+              },
             },
             event.currentTarget,
           )
@@ -207,7 +109,11 @@ export default function Credentials({
             : "users.createCredential",
         )}
       </Button>
-      <Button onClick={load} disabled={readBlocked} loading={view.loading}>
+      <Button
+        onClick={view.refresh}
+        disabled={readBlocked}
+        loading={view.loading}
+      >
         {t("users.refresh")}
       </Button>
     </Space>
@@ -241,12 +147,7 @@ export default function Credentials({
       title: t("users.actions"),
       render: (_, row) => (
         <Space wrap>
-          <Link
-            to={trafficHref(
-              { kind: "credential", id: row.id },
-              scope.kind === "target" ? scope.target.node_id : null,
-            )}
-          >
+          <Link to={trafficHref({ kind: "credential", id: row.id }, peer)}>
             {t("traffic.open")}
           </Link>
           <Button
@@ -275,19 +176,16 @@ export default function Credentials({
                 {
                   title: row.active ? "users.disable" : "users.enable",
                   detail: "users.disableHint",
-                  subject: { kind: "credential", id: row.id },
-                  revision: revision!,
                   user,
                   credential: row,
-                  credentialSequence: serial.current,
-                  work: (client, csrf, signal) =>
-                    client.credentialState(
-                      row.id,
-                      !row.active,
-                      revision!,
-                      csrf,
-                      signal,
-                    ),
+                  change: {
+                    kind: "credential",
+                    data: {
+                      action: "set_credential_active",
+                      id: row.id,
+                      active: !row.active,
+                    },
+                  },
                 },
                 event.currentTarget,
               )
@@ -303,15 +201,13 @@ export default function Credentials({
                 {
                   title: "users.rotate",
                   detail: "users.rotateHint",
-                  subject: { kind: "credential", id: row.id },
-                  revision: revision!,
-                  secretExpected: true,
                   user,
                   credential: row,
-                  credentialSequence: serial.current,
                   danger: true,
-                  work: (client, csrf, signal) =>
-                    client.rotateCredential(row.id, revision!, csrf, signal),
+                  change: {
+                    kind: "credential",
+                    data: { action: "rotate_credential", id: row.id },
+                  },
                 },
                 event.currentTarget,
               )
@@ -328,14 +224,13 @@ export default function Credentials({
                 {
                   title: "users.revoke",
                   detail: "users.revokeHint",
-                  subject: { kind: "credential", id: row.id },
-                  revision: revision!,
                   user,
                   credential: row,
-                  credentialSequence: serial.current,
                   danger: true,
-                  work: (client, csrf, signal) =>
-                    client.revokeCredential(row.id, revision!, csrf, signal),
+                  change: {
+                    kind: "credential",
+                    data: { action: "revoke_credential", id: row.id },
+                  },
                 },
                 event.currentTarget,
               )
@@ -384,7 +279,21 @@ export default function Credentials({
                 type="error"
                 showIcon
                 title={t(errorMessage(view.error))}
-                action={<Button onClick={load}>{t("users.readAgain")}</Button>}
+                action={
+                  <Button onClick={view.refresh}>{t("users.readAgain")}</Button>
+                }
+              />
+            )}
+            {changed && (
+              <Alert
+                type="warning"
+                showIcon
+                title={t("users.conflict")}
+                action={
+                  <Button onClick={refreshPolicy}>
+                    {t("users.readLatest")}
+                  </Button>
+                }
               />
             )}
             {createdRevision && actions}
@@ -393,7 +302,7 @@ export default function Credentials({
             <Table<ProxyCredential>
               rowKey="id"
               columns={columns}
-              dataSource={view.page?.items ?? []}
+              dataSource={view.value?.items ?? []}
               loading={view.loading}
               pagination={false}
               scroll={{ x: 800 }}
@@ -401,39 +310,24 @@ export default function Credentials({
                 emptyText: <Empty description={t("users.noCredentials")} />,
               }}
             />
-            <Space wrap>
-              <Button
-                disabled={view.loading || readBlocked || cursors.length <= 1}
-                onClick={() => setCursors((value) => value.slice(0, -1))}
-              >
-                {t("users.previous")}
-              </Button>
-              <Typography.Text>
-                {t("users.page", { page: cursors.length })}
-              </Typography.Text>
-              <Button
-                disabled={
-                  view.loading || readBlocked || !view.page?.next_cursor
-                }
-                onClick={() =>
-                  setCursors((value) => [...value, view.page!.next_cursor!])
-                }
-              >
-                {t("users.next")}
-              </Button>
-            </Space>
+            <CursorPager
+              pages={pages}
+              next={view.value?.next_cursor}
+              disabled={view.loading || readBlocked}
+            />
           </Space>
         </div>
       </section>
-      {generator && !state.busy && (
+      {generator && !view.blocked && (
         <ConnectionModal
           inline
-          key={`${generator.id}:${epoch}`}
+          key={generator.id}
           user={user}
           credential={
-            view.page?.items.find((row) => row.id === generator.id) ?? generator
+            view.value?.items.find((row) => row.id === generator.id) ??
+            generator
           }
-          peer={scope.kind === "target" ? scope.target.node_id : null}
+          peer={peer}
           close={() => setGenerator(null)}
           onBusy={onReadBusy}
           readBlocked={view.loading}

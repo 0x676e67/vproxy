@@ -1,73 +1,32 @@
 //! Process-local listener control. Durable admission and authorisation remain
 //! the coordinator's responsibility; this handle never owns a worker runtime.
 
+use crate::manage::{AdminId, NodeId, RuntimeId};
 use std::{
     fmt, io,
     sync::{Arc, Mutex, MutexGuard},
 };
 
-use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-
-use crate::server::Handle;
-
-/// The administrator whose already-authorised request stopped new listeners.
-/// These identifiers are retained for exact duplicate detection, not authority.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(in crate::manage) enum DrainActor {
-    Local {
-        administrator_id: String,
-    },
-    Remote {
-        controller_node_id: String,
-        administrator_id: String,
-    },
-}
+use crate::{manage::drain, server::Handle};
 
 /// One explicit request bound to the current node, owner epoch and paused
 /// policy revision. A process restart creates a different runtime namespace.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(in crate::manage) struct DrainIntent {
-    pub(in crate::manage) node_id: String,
-    pub(in crate::manage) request_id: String,
-    pub(in crate::manage) epoch: u64,
-    pub(in crate::manage) revision: u64,
-    pub(in crate::manage) actor: DrainActor,
-}
-
-impl DrainIntent {
-    fn validate(&self) -> io::Result<()> {
-        let valid_id = super::super::store::valid_id;
-        let actor_valid = match &self.actor {
-            DrainActor::Local { administrator_id } => valid_id(administrator_id),
-            DrainActor::Remote {
-                controller_node_id,
-                administrator_id,
-            } => {
-                valid_id(controller_node_id)
-                    && controller_node_id != &self.node_id
-                    && valid_id(administrator_id)
-            }
-        };
-        if !valid_id(&self.node_id)
-            || !valid_id(&self.request_id)
-            || !actor_valid
-            || self.epoch == 0
-            || self.epoch > i64::MAX as u64
-            || self.revision == 0
-            || self.revision > i64::MAX as u64
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "invalid proxy drain intent",
-            ));
-        }
-        Ok(())
-    }
+    pub(in crate::manage) request: drain::Request,
+    /// Attribution is part of exact duplicate detection. The controller ID
+    /// comes from the ownership record in the authorized snapshot.
+    pub(in crate::manage) controller_node_id: Option<NodeId>,
+    pub(in crate::manage) administrator_id: AdminId,
 }
 
 /// Driver completion is distinct from destruction of its retained worker pool.
 /// `Drained` confirms listener tasks finished, never `runtime_stopped`.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(
+    Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize, utoipa::ToSchema,
+)]
+#[serde(rename_all = "snake_case")]
+#[schema(as = ProxyRuntimePhase)]
 pub(in crate::manage) enum Phase {
     Serving,
     Draining,
@@ -80,7 +39,7 @@ pub(in crate::manage) enum Phase {
 /// contract rather than serialise this internal state directly.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(in crate::manage) struct View {
-    pub(in crate::manage) runtime_id: String,
+    pub(in crate::manage) runtime_id: RuntimeId,
     pub(in crate::manage) phase: Phase,
     pub(in crate::manage) intent: Option<DrainIntent>,
     /// The actual shared Handle has entered bounded process stop. A drain's
@@ -121,7 +80,7 @@ struct State {
 }
 
 struct Shared {
-    runtime_id: String,
+    runtime_id: RuntimeId,
     handle: Handle,
     state: Mutex<State>,
 }
@@ -133,7 +92,7 @@ pub(in crate::manage) struct Lifecycle(Arc<Shared>);
 
 /// Entropy is obtained before worker construction. The private payload cannot
 /// be forged by a caller or fail after attaching the real runtime handle.
-pub(super) struct Identity(String);
+pub(super) struct Identity(RuntimeId);
 
 impl Identity {
     pub(super) fn attach(self, handle: Handle) -> Lifecycle {
@@ -152,10 +111,7 @@ impl Lifecycle {
     /// Allocate one unpredictable, canonical runtime identifier. Entropy failure
     /// must happen before constructing workers; attachment is then infallible.
     pub(super) fn prepare() -> io::Result<Identity> {
-        let mut bytes = [0; 16];
-        getrandom::fill(&mut bytes)
-            .map_err(|_| io::Error::other("proxy runtime identity unavailable"))?;
-        Ok(Identity(URL_SAFE_NO_PAD.encode(bytes)))
+        RuntimeId::random().map(Identity)
     }
 
     fn state(&self) -> io::Result<MutexGuard<'_, State>> {
@@ -181,17 +137,15 @@ impl Lifecycle {
         Ok(self.view(&state))
     }
 
-    /// Quiesce once after the coordinator has checked authorisation, ownership,
-    /// CAS and applied admission. Exact duplicate intent is idempotent; another
-    /// intent cannot adopt this drain. Process stop always remains irreversible.
+    /// An exact duplicate returns the retained observation. Only a new drain
+    /// needs the current pause and publication checks. The check must not block.
     pub(in crate::manage) fn request(
         &self,
-        runtime_id: &str,
         intent: DrainIntent,
+        check_pause: impl FnOnce(&drain::Request) -> io::Result<()>,
     ) -> io::Result<View> {
-        intent.validate()?;
         let mut state = self.state()?;
-        if runtime_id != self.0.runtime_id {
+        if intent.request.runtime_id != self.0.runtime_id {
             return Err(Error::RuntimeChanged.error());
         }
         if self.0.handle.is_stopping() {
@@ -204,6 +158,7 @@ impl Lifecycle {
                 Err(Error::AlreadyDraining.error())
             };
         }
+        check_pause(&intent.request)?;
         // The retained watch transition is atomic with respect to process stop.
         // Hold the state lock until the intent is installed so completion cannot
         // observe the quiesce without its corresponding request identity.

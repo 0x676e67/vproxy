@@ -1,8 +1,9 @@
 # Set up Web management locally
 
-This walkthrough creates one local node, opens its Web interface, and leads into
-creating a working proxy connection. Install a [Web build](installation.md) first.
-The shell examples below use a new private directory under your home directory.
+Install a [Web build](installation.md) before creating your first local node.
+Use a new private directory under your home directory. If you have an older
+installation, keep its files separate. This build accepts only
+[schema 31](backup-recovery.md#management-data-format).
 
 ## 1. Create a local signing authority
 
@@ -28,13 +29,24 @@ vproxy manage setup prepare --output "$vproxy_lab/node" \
   --node-origin https://localhost:8444
 ```
 
-Enter a display name, administrator name and password when prompted. The command
-creates the node's database, private keys and public certificate request. Each
-output must be a new directory; existing output is kept rather than overwritten.
+Enter a display name and administrator login, confirm creation, then enter the
+password twice. Use at least 12 characters and at most 1,024 UTF-8 bytes, with
+no control characters. The command creates the database in `$vproxy_lab/node/state`
+and writes the private keys and public certificate request under `$vproxy_lab/node`.
+Use that `state` directory for `--data-dir` in later management commands.
+
+For unattended setup, `manage setup prepare`, `manage init` and
+`manage restore` all accept `--name`, `--administrator` and `--password-stdin`
+together. Redirect one password line from a private file. `setup prepare`
+already initializes the database, so skip `manage init` in this walkthrough.
+
+Each setup step needs a new output directory. If the command stops or you lose
+its output, keep the files. Use `vproxy manage setup check --input PATH` to
+inspect a completed directory. It cannot resume or repair a partial output.
 
 ## 3. Sign the request
 
-Review the node ID and HTTPS names, then run:
+Review the node ID and HTTPS names before signing the request.
 
 ```sh
 vproxy manage setup sign --authority "$vproxy_lab/authority" \
@@ -42,7 +54,8 @@ vproxy manage setup sign --authority "$vproxy_lab/authority" \
 ```
 
 For a separate signing machine, copy only the node's `public.json` request there,
-and return only the signed response. The node's `admin.key`, `node.key` and `state/`
+and return the entire signed output directory with both `public.json` and
+`complete.json`. The node's `admin.key`, `node.key` and `state/`
 stay on the node. Signing does not register or authorize another node.
 
 ## 4. Create and run a launch plan
@@ -69,6 +82,7 @@ the administrator created in step 2.
 Management is now running. Continue with [Users and proxy connections](managed-proxy.md)
 to start a proxy listener, create a user and credential, and test the connection.
 
-For remote access, prepare the installation with the real HTTPS names clients
-will use and choose explicit listener addresses. See [Certificates](certificates.md)
-for public browser HTTPS and [Operating a node](operations.md) for service startup.
+For remote access, set the actual HTTPS origins during `setup prepare` and choose
+the local addresses with `--admin-bind` and `--node-bind` during `setup plan`.
+See [Certificates](certificates.md) for public browser HTTPS and
+[Operating a node](operations.md) for service startup.

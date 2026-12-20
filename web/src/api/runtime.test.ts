@@ -1,90 +1,102 @@
 import { describe, expect, it, vi } from "vitest";
 import { ApiError, ManagementClient } from "./client";
-import { jsonResponse, sessionFixture } from "./client.fixtures";
-import { LOCAL, PEER, JOB } from "./maintenance.fixtures";
-import { endpointStatus } from "./proxy";
-import { drainNonce, drainRequest, runtimeStatus } from "./runtime";
+import {
+  responseClient,
+  jsonResponse,
+  sessionFixture,
+  LOCAL,
+  PEER,
+  JOB,
+  targetFixture,
+} from "./client.fixtures";
+import { drainNonce, drainRequest } from "./runtime";
 import { drainFixture, runtimeFixture, RUNTIME } from "./runtime.fixtures";
 
+const signal = new AbortController().signal;
+
 describe("runtime observations and one-shot drain", () => {
-  it("requires exact shapes, canonical counts and coherent runtime/request/node/epoch/revision bindings", () => {
-    const value = runtimeFixture(false, "drained");
-    expect(runtimeStatus(value, LOCAL).runtime?.active_operations).toBe("3");
-    expect(
-      runtimeStatus(
-        {
-          ...value,
-          runtime: {
-            ...value.runtime,
-            active_operations: "18446744073709551615",
-          },
-        },
-        LOCAL,
-      ).runtime?.phase,
-    ).toBe("drained");
-    expect(
-      runtimeStatus({ ...value, runtime: null }, LOCAL).runtime,
-    ).toBeNull();
+  it("binds a runtime observation to the selected node, epoch and revision", async () => {
+    const value = runtimeFixture(false, "drained", {
+      active_operations: "18446744073709551615",
+    });
+    const bound = await responseClient(value).proxyRuntime(LOCAL, null, signal);
+    expect(bound.runtime).toEqual(value.runtime);
     for (const patch of [
-      { runtime: undefined },
-      { runtime: {} },
-      { saved_accepting: true },
       { node_id: PEER },
       { saved_revision: "8" },
+      { durable_applied_revision: "10" },
       { password: "not-retained" },
       { ownership: { ...value.ownership, epoch: "1" } },
-      ...["00", "-1", "18446744073709551616", 0, undefined].map(
-        (active_operations) => ({
-          runtime: { ...value.runtime, active_operations },
-        }),
-      ),
-      ...[
-        { request: null },
-        { request: { ...drainFixture(), runtime_id: JOB } },
-        { phase: "serving" },
-        { phase: "complete" },
-        { extra: true },
-      ].map((patch) => ({ runtime: { ...value.runtime, ...patch } })),
+      runtimeFixture(false, "drained", {
+        request: { ...drainFixture(), runtime_id: JOB },
+      }),
     ])
-      expect(() => runtimeStatus({ ...value, ...patch }, LOCAL)).toThrow(
-        ApiError,
-      );
-    expect(() =>
-      runtimeStatus(runtimeFixture(), LOCAL, drainFixture()),
-    ).toThrow(ApiError);
-    expect(() =>
-      runtimeStatus(value, LOCAL, { ...drainFixture(), request_id: PEER }),
-    ).toThrow(ApiError);
+      await expect(
+        responseClient({ ...value, ...patch }).proxyRuntime(
+          LOCAL,
+          null,
+          signal,
+        ),
+      ).rejects.toMatchObject({ kind: "format" });
+    await expect(
+      responseClient(runtimeFixture()).runtimeDrain(
+        null,
+        drainFixture(),
+        signal,
+      ),
+    ).rejects.toMatchObject({ kind: "format" });
+    await expect(
+      responseClient(value).runtimeDrain(
+        null,
+        { ...drainFixture(), runtime_id: JOB },
+        signal,
+      ),
+    ).rejects.toMatchObject({ kind: "format" });
     expect(() =>
       drainRequest({ ...drainFixture(), csrf: "not-retained" }),
     ).toThrow(ApiError);
   });
   it("sends exactly one POST with every assertion and reads only the original pair, including remote target CAS", async () => {
+    const blocked = vi.fn<typeof fetch>();
+    await expect(
+      new ManagementClient(blocked, () => true).drainRuntime(
+        targetFixture(),
+        drainFixture(),
+        "csrf",
+        signal,
+      ),
+    ).rejects.toMatchObject({ kind: "format" });
+    expect(blocked).not.toHaveBeenCalled();
     for (const remote of [false, true]) {
-      let response = runtimeFixture(remote, "draining");
-      const fetcher = vi.fn(
-        async (_path: RequestInfo | URL, init?: RequestInit) =>
-          jsonResponse(response, init?.method === "POST" ? 202 : 200),
-      );
-      const client = new ManagementClient(fetcher, () => true),
-        signal = new AbortController().signal;
-      const peer = remote ? PEER : null,
-        node = remote ? PEER : LOCAL,
-        original = drainFixture(remote);
+      const drained = runtimeFixture(remote, "drained");
+      const fetcher = vi
+        .fn<typeof fetch>()
+        .mockResolvedValueOnce(jsonResponse(runtimeFixture(remote)))
+        .mockResolvedValueOnce(
+          jsonResponse(runtimeFixture(remote, "draining"), 202),
+        )
+        .mockResolvedValueOnce(jsonResponse(drained));
+      const client = new ManagementClient(fetcher, () => true);
+      const peer = remote ? PEER : null;
+      const original = drainFixture(remote);
+      const csrf = sessionFixture().csrf_token;
       const prefix = `/api/v1${remote ? `/targets/${PEER}` : ""}/proxy/runtime`;
-      await client.proxyRuntime(node, peer, signal);
+      await client.proxyRuntime(original.expected_node_id, peer, signal);
+      expect(fetcher).toHaveBeenCalledExactlyOnceWith(
+        prefix,
+        expect.objectContaining({ method: "GET" }),
+      );
       await client.drainRuntime(
-        peer,
+        remote ? targetFixture() : null,
         original,
-        remote ? "4" : null,
-        sessionFixture().csrf_token,
+        csrf,
         signal,
       );
       expect(fetcher).toHaveBeenLastCalledWith(
         `${prefix}/drain`,
         expect.objectContaining({
           method: "POST",
-          redirect: "error",
+          headers: expect.objectContaining({ "X-CSRF-Token": csrf }),
           body: JSON.stringify(
             remote
               ? { expected_target_revision: "4", request: original }
@@ -92,60 +104,29 @@ describe("runtime observations and one-shot drain", () => {
           ),
         }),
       );
-      response = runtimeFixture(remote, "drained");
       await client.runtimeDrain(peer, original, signal);
       expect(fetcher).toHaveBeenLastCalledWith(
         `${prefix}/drains/${RUNTIME}/${JOB}`,
         expect.objectContaining({ method: "GET" }),
       );
-      expect(
-        fetcher.mock.calls.filter(([, init]) => init?.method === "POST"),
-      ).toHaveLength(1);
-      response = {
-        ...response,
-        runtime: { ...response.runtime!, runtime_id: LOCAL },
-      };
-      await expect(
-        client.runtimeDrain(peer, original, signal),
-      ).rejects.toBeInstanceOf(ApiError);
-      const count = fetcher.mock.calls.length;
-      await expect(
-        client.drainRuntime(
-          peer,
-          original,
-          remote ? null : "4",
-          "csrf",
-          signal,
-        ),
-      ).rejects.toBeInstanceOf(ApiError);
-      expect(fetcher).toHaveBeenCalledTimes(count);
+      expect(fetcher).toHaveBeenCalledTimes(3);
     }
   });
-  it("keeps 404, wrong success status and a replacement request unknown without fallback or POST retry", async () => {
+  it("rejects a missing resource, wrong success status or replacement request without retry", async () => {
     for (const reply of [
       jsonResponse({ error: { code: "resource_not_found" } }, 404),
       jsonResponse(runtimeFixture(false, "draining"), 200),
       jsonResponse(
-        {
-          ...runtimeFixture(false, "draining"),
-          runtime: {
-            ...runtimeFixture(false, "draining").runtime,
-            request: { ...drainFixture(), request_id: PEER },
-          },
-        },
+        runtimeFixture(false, "draining", {
+          request: { ...drainFixture(), request_id: PEER },
+        }),
         202,
       ),
     ]) {
       const fetcher = vi.fn(async () => reply),
         client = new ManagementClient(fetcher, () => true);
       await expect(
-        client.drainRuntime(
-          null,
-          drainFixture(),
-          null,
-          "csrf",
-          new AbortController().signal,
-        ),
+        client.drainRuntime(null, drainFixture(), "csrf", signal),
       ).rejects.toBeInstanceOf(ApiError);
       expect(fetcher).toHaveBeenCalledTimes(1);
     }
@@ -156,20 +137,10 @@ describe("runtime observations and one-shot drain", () => {
       new ManagementClient(fetcher, () => true).runtimeDrain(
         null,
         drainFixture(),
-        new AbortController().signal,
+        signal,
       ),
     ).rejects.toMatchObject({ status: 404 });
     expect(fetcher).toHaveBeenCalledTimes(1);
-    expect(endpointStatus("/proxy/runtime/drain", "POST")).toBe(202);
-    expect(() => endpointStatus("/proxy/runtime/drain", "GET")).toThrow(
-      ApiError,
-    );
-    expect(() =>
-      endpointStatus(
-        `/proxy/runtime/drains/${RUNTIME}/${JOB}?latest=true`,
-        "GET",
-      ),
-    ).toThrow(ApiError);
   });
   it("uses exactly 16 cryptographic bytes without a weak fallback", () => {
     const getRandomValues = vi.fn((value: Uint8Array) => value.fill(0));

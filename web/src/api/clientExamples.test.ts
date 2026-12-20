@@ -1,88 +1,66 @@
 import { describe, expect, it } from "vitest";
 import { connectionUsername } from "./connection";
-import {
-  clientExamples,
-  type ClientExampleInput,
-  type ClientExamples,
-} from "./clientExamples";
+import { clientExamples, type ClientExamples } from "./clientExamples";
+import { diagnosticProfile } from "./diagnosticProfile";
+import type { ConnectionExport } from "./endpoints";
 import { ApiError } from "./error";
 import { POOL } from "./presets.fixtures";
 
 const login = `vp2_${"ab".repeat(16)}`;
-const input = (): ClientExampleInput => ({
+const input: ConnectionExport = {
   protocol: "http",
   host: "proxy.example",
   port: 8080,
   username: login,
   operation: "http_connect",
-});
+};
 const supported = (result: ClientExamples) => {
   expect(result.supported).toBe(true);
   if (!result.supported) throw new Error("expected a supported example");
   return result;
 };
 
-describe("non-secret client examples", () => {
+describe("client examples and diagnostic profiles", () => {
   it.each(["http", "https", "socks5"] as const)(
-    "includes the selected password in ready-to-run %s examples without weakening TLS or DNS",
+    "exports %s CONNECT with an optional password only in the selected recipe",
     (protocol) => {
-      const password = "A".repeat(43);
-      const result = supported(
-        clientExamples(
-          {
-            ...input(),
-            protocol,
-            operation:
-              protocol === "socks5" ? "socks5_connect" : "http_connect",
-          },
-          password,
-        ),
-      );
-      expect(result.containsPassword).toBe(true);
-      expect(result.curl).toContain(`--proxy-user "${login}:${password}"`);
-      expect(result.python).toContain(`password = "${password}"`);
-      expect(result.python).not.toContain('getpass("Proxy password: ")');
-      expect(result.python).toContain("verify=True");
-      expect(result.curl).not.toMatch(/--insecure|--proxy-insecure/);
-      expect(result.curl).toContain(
-        `--proxy "${protocol === "socks5" ? "socks5h" : protocol}://`,
-      );
-    },
-  );
-
-  it("rejects malformed ready-to-run passwords rather than emitting shell fragments", () => {
-    for (const value of [
-      "",
-      "A".repeat(42),
-      "$(command)",
-      `${"A".repeat(42)}B`,
-      `${"A".repeat(43)}\n`,
-    ])
-      expect(() => clientExamples(input(), value)).toThrow(ApiError);
-  });
-  it("offers CONNECT-only recipes with explicit protocol and fixed HTTPS target", () => {
-    for (const protocol of ["http", "https", "socks5"] as const) {
-      const original: ClientExampleInput = {
-        ...input(),
+      const selected: ConnectionExport = {
+        ...input,
         protocol,
         operation: protocol === "socks5" ? "socks5_connect" : "http_connect",
       };
-      const result = supported(clientExamples(original));
       const scheme = protocol === "socks5" ? "socks5h" : protocol;
-      expect(result.curl).toContain(`--proxy "${scheme}://proxy.example:8080"`);
-      expect(result.curl).toContain(`--proxy-user "${login}"`);
-      expect(result.curl).toContain(
+      const recipe = supported(clientExamples(selected));
+      expect(recipe.curl).toContain(`--proxy "${scheme}://proxy.example:8080"`);
+      expect(recipe.curl).toContain(`--proxy-user "${login}"`);
+      expect(recipe.curl).toContain(
         protocol === "socks5" ? "--socks5-basic" : "--proxy-basic",
       );
-      expect(result.curl.endsWith('"https://example.com/"')).toBe(true);
-      expect(result.python).toContain(`"${scheme}://"`);
-      expect(result.pythonDependency).toBe(
+      expect(recipe.curl.endsWith('"https://example.com/"')).toBe(true);
+      expect(recipe.python).toContain(`"${scheme}://"`);
+      expect(recipe.pythonDependency).toBe(
         protocol === "socks5" ? "requests[socks]" : "requests",
       );
-      expect(result.httpsProxy).toBe(protocol === "https");
-      expect(original.protocol).toBe(protocol);
-    }
-  });
+      expect(recipe.httpsProxy).toBe(protocol === "https");
+      const password = "A".repeat(43);
+      const ready = supported(clientExamples(selected, password));
+      expect(ready.containsPassword).toBe(true);
+      expect(ready.curl).toContain(`--proxy-user "${login}:${password}"`);
+      expect(ready.curl).toContain(`--proxy "${scheme}://`);
+      expect(ready.curl).not.toMatch(/--insecure|--proxy-insecure/);
+      expect(ready.python).toContain(`password = "${password}"`);
+      expect(ready.python).not.toContain('getpass("Proxy password: ")');
+      expect(ready.python).toContain("verify=True");
+      expect(diagnosticProfile(selected)).toStrictEqual({
+        format_version: 1,
+        protocol,
+        host: input.host,
+        port: input.port,
+        username: login,
+        operation: "connect",
+      });
+    },
+  );
 
   it("preserves bracketed IPv6 and generated extension usernames without shell fragments", () => {
     const username = connectionUsername(
@@ -90,14 +68,12 @@ describe("non-secret client examples", () => {
       { kind: "pool", id: POOL },
       "ios",
     );
-    const result = supported(
-      clientExamples({
-        ...input(),
-        host: "[2001:db8::7]",
-        port: 443,
-        username,
-      }),
-    );
+    const ipv6 = { ...input, host: "[2001:db8::7]", port: 443, username };
+    const result = supported(clientExamples(ipv6));
+    expect(diagnosticProfile(ipv6)).toMatchObject({
+      host: "2001:db8::7",
+      username,
+    });
     expect(result.curl).toContain('--proxy "http://[2001:db8::7]:443"');
     expect(result.curl).toContain(`--proxy-user "${username}"`);
     expect(result.python).toContain('"@[2001:db8::7]:443"');
@@ -105,8 +81,19 @@ describe("non-secret client examples", () => {
     expect(result.python).toContain('quote(password, safe="")');
   });
 
+  it("exports canonical hosts accepted by the diagnostic CLI", () => {
+    for (const [host, canonical] of [
+      ["PROXY.EXAMPLE", "proxy.example"],
+      ["2001:0DB8:0:0:0:0:0:7", "2001:db8::7"],
+      ["::ffff:c000:207", "::ffff:192.0.2.7"],
+      ["::ffff:192.0.2.7", "::ffff:192.0.2.7"],
+      ["::192.0.2.7", "::c000:207"],
+    ])
+      expect(diagnosticProfile({ ...input, host })?.host).toBe(canonical);
+  });
+
   it("does not let config files or NO_PROXY silently bypass the selected curl proxy", () => {
-    const { curl } = supported(clientExamples(input()));
+    const { curl } = supported(clientExamples(input));
     expect(curl.startsWith("curl --disable ")).toBe(true);
     expect(curl).toContain('--noproxy ""');
     expect(curl).toContain("--connect-timeout 10 --max-time 30");
@@ -118,7 +105,7 @@ describe("non-secret client examples", () => {
   });
 
   it("prompts privately in Python, bounds requests and prints only status", () => {
-    const { python } = supported(clientExamples(input()));
+    const { python } = supported(clientExamples(input));
     expect(python).toContain('warnings.simplefilter("error", GetPassWarning)');
     expect(python).toContain('password = getpass("Proxy password: ")');
     expect(python).toContain("session.trust_env = False");
@@ -151,33 +138,33 @@ describe("non-secret client examples", () => {
       ["masque", "masque_udp"],
       ["http", "socks5_connect"],
       ["socks5", "http_connect"],
-    ] as const)
-      expect(clientExamples({ ...input(), protocol, operation })).toEqual({
+    ] as const) {
+      const selected = { ...input, protocol, operation };
+      expect(diagnosticProfile(selected)).toBeNull();
+      expect(clientExamples(selected)).toEqual({
         supported: false,
         reason: "operation_unsupported",
       });
+    }
   });
 
-  it("rejects password fields, unknown inputs, URL userinfo and command injection", () => {
-    for (const value of [
-      null,
-      { ...input(), password: "not-an-input" },
-      { ...input(), secret: "not-an-input" },
-      { ...input(), destination: "https://different.example/" },
-      { ...input(), operation: "unknown" },
-      { ...input(), protocol: "auto" },
-      { ...input(), username: "admin" },
-      { ...input(), username: `${login}\n` },
-      { ...input(), username: `${login}:secret@elsewhere` },
-      { ...input(), username: `${login}\";run-command` },
-      { ...input(), username: `${login}-session-$(run-command)` },
-      { ...input(), username: `${login}-ttl-18446744073709551616` },
-      { ...input(), host: "user:secret@proxy.example" },
-      { ...input(), host: 'proxy.example";run-command' },
-      { ...input(), host: "$(run-command)" },
-      { ...input(), host: "[fe80::1%3]" },
-      { ...input(), port: "8080" },
+  it("rejects secret-bearing or unknown metadata and unsafe command text", () => {
+    for (const extra of [
+      { password: "not-an-input" },
+      { target: "https://outside.invalid/" },
+    ]) {
+      const data = { ...input, ...extra };
+      expect(() => diagnosticProfile(data)).toThrow(ApiError);
+      expect(() => clientExamples(data)).toThrow(ApiError);
+    }
+    for (const invalid of [
+      { username: `${login}";run-command` },
+      { username: `${login}-session-$(run-command)` },
+      { host: "user:secret@proxy.example" },
+      { host: 'proxy.example";run-command' },
+      { host: "$(run-command)" },
     ])
-      expect(() => clientExamples(value as never)).toThrow(ApiError);
+      expect(() => clientExamples({ ...input, ...invalid })).toThrow(ApiError);
+    expect(() => clientExamples(input, "$(command)")).toThrow(ApiError);
   });
 });

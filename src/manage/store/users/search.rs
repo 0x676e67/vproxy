@@ -1,59 +1,39 @@
 //! Bounded, non-secret user search inside the caller's read transaction.
 
-use rusqlite::{OptionalExtension as _, types::ValueRef};
-
 use super::{
-    Page, UserRecord, UserView, invalid_data, open_existing, read_overview, read_state, read_user,
-    sqlite_error, validate_user,
+    Overview, Page, UserDirectory, UserRecord, invalid_data, read_state, read_user, sqlite_error,
 };
 use crate::{
     access::MAX_USERS,
-    manage::user_search::{Mode, Query},
+    manage::user_search::{Query, UserSearchCursor},
 };
-use std::{io, path::Path};
+use std::io;
 
-/// Reads a search page without loading credentials or changing policy. Name
-/// search scans at most MAX_USERS+1 metadata rows; ID mode uses the primary key.
-/// The query, cursor, identity and revision are checked in one read snapshot.
-pub(in crate::manage) fn search_users(
-    directory: &Path,
-    query: &Query,
-) -> io::Result<Page<UserView>> {
-    let mut connection = open_existing(directory, false)?;
-    let transaction = connection
-        .transaction()
-        .map_err(|error| sqlite_error("cannot begin user search", error))?;
-    let page = search_users_in(&transaction, query)?;
-    transaction
-        .commit()
-        .map_err(|error| sqlite_error("cannot complete user search", error))?;
-    Ok(page)
+impl UserDirectory<'_> {
+    /// Check the cursor, identity and revision in one authorized snapshot.
+    /// Name search scans at most MAX_USERS+1 metadata rows, ID uses the primary key.
+    pub(in crate::manage) fn search(
+        self,
+        query: &Query,
+    ) -> io::Result<Page<UserRecord, UserSearchCursor>> {
+        self.read(|connection, overview| search_users_in(connection, overview, query))
+    }
 }
 
-/// Remote callers authorize exact DER/current ownership in this same snapshot
-/// before calling here. A cursor never grants permission to read its node.
-pub(in crate::manage::store) fn search_users_in(
+fn search_users_in(
     connection: &rusqlite::Connection,
+    overview: &Overview,
     query: &Query,
-) -> io::Result<Page<UserView>> {
-    let revision = read_state(connection)?.0;
-    let node_id = read_overview(connection)?.node_id;
-    let after = query.check_cursor(&node_id, revision)?;
-    if query.mode() == Mode::Id {
-        let user = connection
-            .query_row(
-                "SELECT id, name, active, deleted, protocols, concurrent_limit, revision
-             FROM proxy_users WHERE id = ?1",
-                [query.q()],
-                bounded_read_user,
-            )
-            .optional()
-            .map_err(|error| sqlite_error("cannot read exact user search", error))?;
+) -> io::Result<Page<UserRecord, UserSearchCursor>> {
+    let revision = read_state(connection)?.revision;
+    let after = query.check_cursor(&overview.node_id, revision)?;
+    if let Some(id) = query.id() {
+        let user = super::find_user(connection, id)?;
         let mut items = Vec::new();
         if let Some(user) = user {
-            validate_user(&user, revision)?;
+            user.validate(revision)?;
             if query.include_deleted() || !user.deleted {
-                items.push(UserView::from(&user));
+                items.push(user);
             }
         }
         return Ok(Page {
@@ -92,15 +72,15 @@ pub(in crate::manage::store) fn search_users_in(
             return Err(invalid_data("user search exceeds policy capacity"));
         }
         scanned += 1;
-        let user = bounded_read_user(row)
+        let user = read_user(row)
             .map_err(|error| sqlite_error("cannot read user search metadata", error))?;
-        validate_user(&user, revision)?;
+        user.validate(revision)?;
         if items.len() < retained
             && (query.include_deleted() || !user.deleted)
-            && after.is_none_or(|after| user.id.as_str() > after)
+            && after.is_none_or(|after| &user.id > after)
             && query.matches(&user.id, &user.name)
         {
-            items.push(UserView::from(&user));
+            items.push(user);
         }
     }
     let more = items.len() > limit;
@@ -110,7 +90,7 @@ pub(in crate::manage::store) fn search_users_in(
     let next_cursor = if more {
         items
             .last()
-            .map(|user| query.next_cursor(&node_id, revision, &user.id))
+            .map(|user| query.next_cursor(&overview.node_id, revision, &user.id))
             .transpose()?
     } else {
         None
@@ -120,22 +100,4 @@ pub(in crate::manage::store) fn search_users_in(
         items,
         next_cursor,
     })
-}
-
-/// Check borrowed SQLite TEXT before `read_user` allocates owned strings. A
-/// malformed database cannot turn one bounded metadata row into a giant copy.
-fn bounded_read_user(row: &rusqlite::Row<'_>) -> rusqlite::Result<UserRecord> {
-    for (column, minimum, maximum) in [(0, 22, 22), (1, 1, 128)] {
-        let value = row.get_ref(column)?;
-        if !matches!(value, ValueRef::Text(bytes)
-            if (minimum..=maximum).contains(&bytes.len()) && std::str::from_utf8(bytes).is_ok())
-        {
-            return Err(rusqlite::Error::FromSqlConversionFailure(
-                column,
-                value.data_type(),
-                Box::new(invalid_data("user search text metadata is malformed")),
-            ));
-        }
-    }
-    read_user(row)
 }

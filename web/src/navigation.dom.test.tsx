@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
-import { isValidElement, useState } from "react";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { fireEvent, render, screen } from "@testing-library/react";
+import { useState } from "react";
+import { beforeEach, expect, it, vi } from "vitest";
 import { antd, layout } from "./app";
 import { ConsoleThemeProvider } from "./theme";
 import messages from "./locales/en-US";
@@ -20,10 +20,6 @@ vi.mock("./hooks/useMessages", () => ({
 }));
 
 beforeEach(() => vi.stubGlobal("__VPROXY_DEMO__", false));
-afterEach(() => {
-  cleanup();
-  vi.unstubAllGlobals();
-});
 
 it("focuses the first invalid field by default without replacing explicit form settings", () => {
   const validateMessages = { required: "Complete this field" };
@@ -46,21 +42,12 @@ it.each([false, true])(
   (mobile) => {
     function Harness() {
       const config = layout({});
-      expect(config.layout).toBe("mix");
-      expect(config.headerTitleRender).toBe(false);
-      expect(
-        typeof config.menuHeaderRender === "function"
-          ? config.menuHeaderRender(null, null)
-          : undefined,
-      ).toBeNull();
       const [collapsed, setCollapsed] = useState(mobile);
       const props = {
         collapsed,
         isMobile: mobile,
         onCollapse: setCollapsed,
       };
-      expect(config.collapsedButtonRender).toBe(false);
-      expect(config.menuExtraRender).toBe(false);
       const header =
         typeof config.headerContentRender === "function"
           ? config.headerContentRender(props, null)
@@ -96,24 +83,3 @@ it.each([false, true])(
     expect(screen.getByRole("button", { name: before })).toBe(button);
   },
 );
-
-it("keeps preferences before notifications and the account at the end", () => {
-  function Harness() {
-    const config = layout({});
-    const actions =
-      typeof config.actionsRender === "function"
-        ? config.actionsRender({ isMobile: false })
-        : null;
-    expect(
-      Array.isArray(actions)
-        ? actions.map((action) => (isValidElement(action) ? action.key : null))
-        : actions,
-    ).toEqual(["tools", "alerts", "account"]);
-    return null;
-  }
-  render(
-    <ConsoleThemeProvider>
-      <Harness />
-    </ConsoleThemeProvider>,
-  );
-});

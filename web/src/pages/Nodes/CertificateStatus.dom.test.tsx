@@ -2,7 +2,6 @@
 // @vitest-environment-options {"url":"https://manager.example/"}
 import {
   act,
-  cleanup,
   fireEvent,
   render,
   screen,
@@ -10,30 +9,26 @@ import {
 } from "@testing-library/react";
 import { ConfigProvider } from "antd";
 import { StrictMode, useState } from "react";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { CertificateStatus as Status } from "../../api/certificates";
-import { jsonResponse, sessionFixture } from "../../api/client.fixtures";
+import {
+  jsonResponse,
+  sessionFixture,
+  LOCAL,
+  PEER,
+  JOB as ENDPOINT,
+} from "../../api/client.fixtures";
+import type { SessionController } from "../../auth/session";
 import { ManagementProvider, useManagement } from "../../auth/context";
 import ManagementGate from "../../components/ManagementGate";
 import messages from "../../locales/en-US";
 import CertificateStatus from "./CertificateStatus";
 
-vi.mock("../../hooks/useMessages", async () => {
-  const captions = (await import("../../locales/en-US")).default;
-  return {
-    useMessages: () => ({
-      intl: { locale: "en-US" },
-      t: (id: keyof typeof captions) => captions[id],
-    }),
-  };
-});
+vi.mock("@umijs/max", () => import("../../test/umi"));
 
-const NODE_A = "AAECAwQFBgcICQoLDA0ODw";
-const NODE_B = "EBESExQVFhcYGRobHB0eHw";
-const ENDPOINT = "ICEiIyQlJicoKSorLC0uLw";
 const OLD_SHA = "ab".repeat(32);
 const NEW_SHA = "ef".repeat(32);
-function status(nodeId = NODE_A, automatic = false, sha256 = OLD_SHA): Status {
+function status(nodeId = LOCAL, automatic = false, sha256 = OLD_SHA): Status {
   const leaf = {
     sha256,
     not_before_unix_s: "100",
@@ -73,87 +68,53 @@ function status(nodeId = NODE_A, automatic = false, sha256 = OLD_SHA): Status {
     ],
   };
 }
-function deferred<T>() {
-  let resolve!: (value: T) => void;
-  const promise = new Promise<T>((accept) => {
-    resolve = accept;
-  });
-  return { promise, resolve };
-}
+const staging = {
+  mode: "acme",
+  environment: "staging",
+  challenge: "tls-alpn-01",
+  certificate: {
+    not_before_unix_s: "100",
+    not_after_unix_s: "200",
+    available: true,
+  },
+  activity: "waiting",
+  next_attempt_at_unix_s: "175",
+  last_failure: "review_required",
+  observed_at_unix_s: "150",
+};
 let readStatus: () => Promise<Response>;
-let checkSession: () => Promise<void>;
+let readAcme: () => Promise<Response>;
+let controller: SessionController;
 let requests: { path: string; method: string; signal: AbortSignal | null }[];
 beforeEach(() => {
   requests = [];
   readStatus = async () => jsonResponse(status());
-  vi.stubGlobal(
-    "ResizeObserver",
-    class {
-      observe() {}
-      unobserve() {}
-      disconnect() {}
-    },
-  );
-  vi.stubGlobal("matchMedia", (media: string) => ({
-    matches: false,
-    media,
-    onchange: null,
-    addListener() {},
-    removeListener() {},
-    addEventListener() {},
-    removeEventListener() {},
-    dispatchEvent: () => false,
-  }));
-  const computed = window.getComputedStyle.bind(window);
-  vi.spyOn(window, "getComputedStyle").mockImplementation((element) =>
-    computed(element),
-  );
+  readAcme = async () => jsonResponse(staging);
   vi.stubGlobal(
     "fetch",
-    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    async (input: RequestInfo | URL, init?: RequestInit) => {
       const path = String(input),
         method = init?.method ?? "GET";
       requests.push({ path, method, signal: init?.signal ?? null });
       if (path === "/api/v1/auth/session")
-        return jsonResponse({
-          ...sessionFixture(),
-          expires_at: Math.floor(Date.now() / 1000) + 3600,
-        });
+        return jsonResponse(sessionFixture());
       if (path === "/api/v1/tls/status" && method === "GET")
         return readStatus();
-      if (path === "/api/v1/tls/acme" && method === "GET")
-        return jsonResponse({
-          mode: "acme",
-          environment: "staging",
-          challenge: "http-01",
-          certificate: {
-            not_before_unix_s: "100",
-            not_after_unix_s: "1000000",
-            available: true,
-          },
-          activity: "waiting",
-          next_attempt_at_unix_s: "1000",
-          last_failure: null,
-          observed_at_unix_s: "150",
-        });
+      if (path === "/api/v1/tls/acme" && method === "GET") return readAcme();
+      if (path === "/api/v1/auth/logout" && method === "POST")
+        return new Response(null, { status: 204 });
       throw new Error("Unexpected fixture API request");
-    }),
+    },
   );
-});
-afterEach(() => {
-  cleanup();
-  vi.restoreAllMocks();
-  vi.unstubAllGlobals();
 });
 
 function Host() {
-  const { controller } = useManagement();
-  const [nodeId, setNodeId] = useState(NODE_A);
+  controller = useManagement().controller;
+  const [nodeId, setNodeId] = useState(LOCAL);
   const [rendered, setRendered] = useState(0);
-  checkSession = () => controller.check();
   return (
     <>
-      <button onClick={() => setNodeId(NODE_B)}>test.node</button>
+      <button onClick={() => setNodeId(PEER)}>test.node</button>
       <button onClick={() => setRendered((value) => value + 1)}>
         test.render
       </button>
@@ -184,6 +145,13 @@ const acmeReads = () =>
 const toggle = () =>
   fireEvent.click(
     screen.getByRole("button", { name: messages["certificates.title"] }),
+  );
+
+const toggleAcme = () =>
+  fireEvent.click(screen.getByRole("button", { name: messages["acme.title"] }));
+const refreshAcme = () =>
+  fireEvent.click(
+    screen.getByRole("button", { name: messages["acme.refresh"] }),
   );
 
 describe("local loaded certificate panel", () => {
@@ -235,7 +203,7 @@ describe("local loaded certificate panel", () => {
     expect(requests.every((request) => request.method === "GET")).toBe(true);
   });
 
-  it("keeps 404 local and nests legacy ACME status only after an explicit ACME-source snapshot", async () => {
+  it("recovers from a local 404 and shows an ACME failure alongside a usable certificate only on demand", async () => {
     readStatus = async () =>
       jsonResponse(
         { error: { code: "not_found", message: "private-certificate-marker" } },
@@ -247,90 +215,156 @@ describe("local loaded certificate panel", () => {
     expect(screen.getByText("Local node remains visible")).toBeTruthy();
     expect(screen.queryByText("private-certificate-marker")).toBeNull();
     expect(acmeReads()).toHaveLength(0);
-    readStatus = async () => jsonResponse(status(NODE_A, true));
+    readStatus = async () => jsonResponse(status(LOCAL, true));
     fireEvent.click(
       screen.getByRole("button", { name: messages["certificates.refresh"] }),
     );
     await screen.findByRole("button", { name: messages["acme.title"] });
     expect(acmeReads()).toHaveLength(0);
-    fireEvent.click(
-      screen.getByRole("button", { name: messages["acme.title"] }),
-    );
+    toggleAcme();
     await screen.findByText(messages["acme.stagingWarning"]);
+    expect(screen.getByText(messages["acme.available"])).toBeTruthy();
+    expect(
+      screen.getByText(messages["acme.failure.review_required"]),
+    ).toBeTruthy();
     expect(acmeReads()).toHaveLength(1);
+    readAcme = async () =>
+      jsonResponse({
+        ...staging,
+        next_attempt_at_unix_s: undefined,
+        activity: "working",
+        environment: "production",
+        challenge: "http-01",
+      });
+    refreshAcme();
+    await screen.findByText(messages["acme.activity.working"]);
+    expect(screen.queryByText(messages["acme.stagingWarning"])).toBeNull();
+    expect(screen.getByText(messages["acme.available"])).toBeTruthy();
+    expect(screen.getByText(messages["acme.lastFailure"])).toBeTruthy();
+    toggleAcme();
+    expect(acmeReads()).toHaveLength(2);
     expect(reads()).toHaveLength(2);
+    expect(requests.every((request) => request.method === "GET")).toBe(true);
   });
 
-  it("aborts closing and ignores the old response after reopening", async () => {
-    const late = deferred<Response>();
-    readStatus = () => late.promise;
+  it.each(["close", "session revalidation", "local node identity changes"])(
+    "requires a new expansion after %s and discards the old certificate",
+    async (boundary) => {
+      const late = Promise.withResolvers<Response>();
+      readStatus = () => late.promise;
+      await mount();
+      toggle();
+      await waitFor(() => expect(reads()).toHaveLength(1));
+      const signal = reads()[0].signal;
+      if (boundary === "close") toggle();
+      else if (boundary === "session revalidation")
+        await act(() => controller.check());
+      else fireEvent.click(screen.getByRole("button", { name: "test.node" }));
+      await waitFor(() => expect(signal?.aborted).toBe(true));
+      expect(
+        screen.getByRole("button", {
+          name: messages["certificates.title"],
+          expanded: false,
+        }),
+      ).toBeTruthy();
+      expect(reads()).toHaveLength(1);
+      const node = boundary === "local node identity changes" ? PEER : LOCAL;
+      readStatus = async () => jsonResponse(status(node, false, NEW_SHA));
+      toggle();
+      await screen.findByText(NEW_SHA);
+      await act(async () => late.resolve(jsonResponse(status())));
+      expect(screen.queryByText(OLD_SHA)).toBeNull();
+      expect(screen.getByText(NEW_SHA)).toBeTruthy();
+      expect(reads()).toHaveLength(2);
+    },
+  );
+});
+
+describe("ACME on the local management certificate", () => {
+  async function openAcme() {
+    toggle();
+    await screen.findByRole("button", { name: messages["acme.title"] });
+    toggleAcme();
+  }
+  beforeEach(async () => {
+    readStatus = async () => jsonResponse(status(LOCAL, true));
     await mount();
-    toggle();
-    await waitFor(() => expect(reads()).toHaveLength(1));
-    const signal = reads()[0].signal;
-    toggle();
-    await waitFor(() => expect(signal?.aborted).toBe(true));
-    readStatus = async () => jsonResponse(status(NODE_A, false, NEW_SHA));
-    toggle();
-    await screen.findByText(NEW_SHA);
-    await act(async () => {
-      late.resolve(jsonResponse(status()));
-    });
-    expect(screen.queryByText(OLD_SHA)).toBeNull();
-    expect(screen.getByText(NEW_SHA)).toBeTruthy();
-    expect(reads()).toHaveLength(2);
   });
 
-  it("requires a new expansion after session revalidation and rejects its abort-ignoring old response", async () => {
-    const late = deferred<Response>();
-    readStatus = () => late.promise;
-    await mount();
-    toggle();
-    await waitFor(() => expect(reads()).toHaveLength(1));
-    const signal = reads()[0].signal;
-    await act(async () => {
-      await checkSession();
-    });
-    expect(signal?.aborted).toBe(true);
-    expect(
-      screen
-        .getByRole("button", { name: messages["certificates.title"] })
-        .getAttribute("aria-expanded"),
-    ).toBe("false");
+  it("keeps a legacy 404 local and allows an explicit refresh to manual mode", async () => {
+    readAcme = async () =>
+      jsonResponse(
+        { error: { code: "not_found", message: "private-status-marker" } },
+        404,
+      );
+    await openAcme();
+    await screen.findByText(messages["acme.unsupported"]);
+    expect(screen.getByText(OLD_SHA)).toBeTruthy();
+    expect(screen.queryByText("private-status-marker")).toBeNull();
+    expect(acmeReads()).toHaveLength(1);
+    readAcme = async () => jsonResponse({ mode: "manual" });
+    refreshAcme();
+    await screen.findByText(messages["acme.manual"]);
+    expect(screen.queryByText(messages["acme.unsupported"])).toBeNull();
+    expect(acmeReads()).toHaveLength(2);
     expect(reads()).toHaveLength(1);
-    readStatus = async () => jsonResponse(status(NODE_A, false, NEW_SHA));
-    toggle();
-    await screen.findByText(NEW_SHA);
-    await act(async () => {
-      late.resolve(jsonResponse(status()));
-    });
-    expect(screen.queryByText(OLD_SHA)).toBeNull();
-    expect(reads()).toHaveLength(2);
   });
 
-  it("closes on local node identity changes and never installs another node's late snapshot", async () => {
-    const late = deferred<Response>();
-    readStatus = () => late.promise;
-    await mount();
-    toggle();
-    await waitFor(() => expect(reads()).toHaveLength(1));
-    const signal = reads()[0].signal;
-    fireEvent.click(screen.getByRole("button", { name: "test.node" }));
-    expect(signal?.aborted).toBe(true);
+  it("requires explicit expansion again after a batched session check", async () => {
+    await openAcme();
+    await screen.findByText(messages["acme.stagingWarning"]);
+    await act(() => controller.check());
+    expect(controller.snapshot().phase).toBe("authenticated");
+    expect(screen.queryByText(messages["acme.stagingWarning"])).toBeNull();
     expect(
-      screen
-        .getByRole("button", { name: messages["certificates.title"] })
-        .getAttribute("aria-expanded"),
-    ).toBe("false");
-    expect(reads()).toHaveLength(1);
-    readStatus = async () => jsonResponse(status(NODE_B, false, NEW_SHA));
+      screen.getByRole("button", {
+        name: messages["certificates.title"],
+        expanded: false,
+      }),
+    ).toBeTruthy();
     toggle();
-    await screen.findByText(NEW_SHA);
-    await act(async () => {
-      late.resolve(jsonResponse(status()));
+    await screen.findByRole("button", {
+      name: messages["acme.title"],
+      expanded: false,
     });
-    expect(screen.queryByText(OLD_SHA)).toBeNull();
-    expect(screen.getByText(NEW_SHA)).toBeTruthy();
-    expect(reads()).toHaveLength(2);
+    expect(acmeReads()).toHaveLength(1);
+    readAcme = async () => jsonResponse({ mode: "manual" });
+    toggleAcme();
+    await screen.findByText(messages["acme.manual"]);
+    expect(acmeReads()).toHaveLength(2);
   });
+
+  it.each(["close", "logout"])(
+    "ignores a late ACME reply after %s and reopening",
+    async (boundary) => {
+      const late = Promise.withResolvers<Response>();
+      readAcme = () => late.promise;
+      await openAcme();
+      await waitFor(() => expect(acmeReads()).toHaveLength(1));
+      const signal = acmeReads()[0].signal;
+      if (boundary === "close") toggleAcme();
+      else {
+        await act(() => controller.logout());
+        expect(controller.snapshot().phase).toBe("anonymous");
+      }
+      expect(signal?.aborted).toBe(true);
+      readAcme = async () => jsonResponse({ mode: "manual" });
+      if (boundary === "close") toggleAcme();
+      else {
+        await act(() => controller.check());
+        await openAcme();
+      }
+      await screen.findByText(messages["acme.manual"]);
+      await act(async () => late.resolve(jsonResponse(staging)));
+      expect(screen.queryByText(messages["acme.stagingWarning"])).toBeNull();
+      expect(screen.queryByText(messages["acme.available"])).toBeNull();
+      expect(screen.getByText(messages["acme.manual"])).toBeTruthy();
+      expect(acmeReads()).toHaveLength(2);
+      expect(
+        requests
+          .filter((request) => request.method !== "GET")
+          .map((request) => request.path),
+      ).toEqual(boundary === "logout" ? ["/api/v1/auth/logout"] : []);
+    },
+  );
 });

@@ -1,0 +1,53 @@
+//! Only an authenticated browser may request disclosure of a specific generation.
+//! Both destinations require the session administrator, even for this read.
+
+use super::{
+    catalog::Resource,
+    scope::{Executor, Scope},
+    *,
+};
+use crate::access::CredentialId;
+use crate::manage::{
+    store::admission::Authority,
+    views::{CredentialSecret, SecretRequest},
+};
+
+/// Read a saved proxy password
+///
+/// This explicit session request checks the administrator, selected node,
+/// ownership epoch, user and current credential generation. A registered
+/// target also requires its registration revision and a live connection.
+/// Revoked credentials and deleted users cannot reveal passwords. Missing
+/// encrypted copies return credential_secret_not_saved. This read never
+/// generates, rotates or reconstructs a password. A database backup alone
+/// cannot recover the separately protected decryption key.
+#[utoipa::path(
+    post, path = "/credentials/{resource}/secret", tag = "Users",
+    request_body = SecretRequest,
+    extensions(("x-vproxy-max-query-bytes" = json!(0))),
+    responses(
+        (status = 200, description = "The current saved credential generation.", body = CredentialSecret),
+    )
+)]
+pub(super) async fn read_proxy_password(
+    scope: Scope,
+    Extension(actor): Extension<AdminId>,
+    ResourcePath(path): ResourcePath<Resource<CredentialId>>,
+    request: Request,
+) -> Result<Json<CredentialSecret>, ApiError> {
+    let credential = path.resource;
+    let (executor, input) = scope
+        .command(request, |input: &SecretRequest| &input.expected_node_id)
+        .await?;
+    let secret = match executor {
+        Executor::Local(policy) => policy
+            .credential_secret(Authority::Local(actor), credential, input)
+            .await
+            .map_err(policy_error)?,
+        Executor::Target { service, revision } => service
+            .credential_secret(actor, revision, credential, input)
+            .await
+            .map_err(targets::remote_error)?,
+    };
+    Ok(Json(secret))
+}

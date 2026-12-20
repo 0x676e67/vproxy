@@ -1,0 +1,105 @@
+{
+  "User": {
+    "allOf": [
+      {
+        "if": {"properties": {"deleted": {"const": true}}},
+        "then": {"properties": {"active": {"const": false}}}
+      }
+    ]
+  },
+  "Credential": {
+    "allOf": [
+      {
+        "if": {"properties": {"revoked": {"const": true}}},
+        "then": {"properties": {"active": {"const": false}}}
+      }
+    ]
+  },
+  "OperationResult": {
+    "if": {
+      "properties": {
+        "action": {"const": "create_user"},
+        "result": {"properties": {"state": {"not": {"const": "saved"}}}}
+      }
+    },
+    "then": {"properties": {"user_id": {"type": "null"}}},
+    "else": {"properties": {"user_id": {"$ref": "#/components/schemas/Id"}}}
+  },
+  "ProxyPolicy": {
+    "allOf": [
+      {
+        "if": {"properties": {"proxy_running": {"const": false}}, "required": ["proxy_running"]},
+        "then": {"properties": {"applied_revision": {"type": "null"}}}
+      }
+    ]
+  },
+  "HealthCheck": {
+    "allOf": [
+      {
+        "else": {"properties": {"target": {"minLength": 3, "type": "string"}}},
+        "if": {"properties": {"kind": {"const": "bind"}}},
+        "then": {"properties": {"target": {"type": "null"}}}
+      }
+    ]
+  },
+  "ProxyRuntimeState": {
+    "oneOf": [
+      {"properties": {"phase": {"const": "serving"}, "request": {"type": "null"}}},
+      {
+        "properties": {
+          "phase": {"enum": ["draining", "drained", "interrupted", "failed"]},
+          "request": {"$ref": "#/components/schemas/ProxyRuntimeDrainRequest"}
+        }
+      }
+    ]
+  },
+  "ProxyRuntimeStatus": {
+    "allOf": [
+      {
+        "if": {
+          "properties": {
+            "runtime": {
+              "properties": {"phase": {"enum": ["draining", "drained", "interrupted", "failed"]}},
+              "required": ["phase"],
+              "type": "object"
+            }
+          }
+        },
+        "then": {"properties": {"can_resume": {"const": false}, "saved_accepting": {"const": false}}}
+      },
+      {
+        "if": {"properties": {"saved_accepting": {"const": true}}},
+        "then": {"properties": {"can_resume": {"const": false}}}
+      }
+    ]
+  },
+  "Envelope_TrafficTotals": {
+    "allOf": [
+      {
+        "properties": {
+          "data": {
+            "properties": {
+              "active_run_id": {"type": "null"},
+              "checkpoint_error": {"const": false},
+              "checkpoint_failure_stage": {"type": "null"},
+              "items": {
+                "items": {
+                  "properties": {
+                    "live_download_bytes": {"type": "null"},
+                    "live_saturated": {"type": "null"},
+                    "live_upload_bytes": {"type": "null"}
+                  }
+                }
+              },
+              "last_completed_cycle_age_millis": {"type": "null"},
+              "last_completed_cycle_at_unix_ms": {"type": "null"}
+            }
+          }
+        }
+      }
+    ]
+  },
+  "EndpointDetachedSetting": {
+    "allOf": [{"properties": {"selection": {"not": {"properties": {"mode": {"const": "inherit"}}}}}}]
+  }
+}

@@ -5,30 +5,48 @@
 //! observation authorizes an address, measures an entire prefix, or changes the
 //! admission policy. No health lock or storage lookup enters proxy forwarding.
 
+use crate::access::AddressId;
+use crate::manage::HealthBootId;
 use std::{
     collections::HashSet,
     future::Future,
     io,
     net::{IpAddr, SocketAddr},
+    num::NonZeroU64,
     sync::{Arc, Mutex, MutexGuard},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use serde::{Deserialize, Serialize, Serializer};
+use serde::{Deserialize, Serialize};
 use tokio::{task::JoinSet, time::Instant};
 use tokio_util::sync::CancellationToken;
 
-use super::{policy::Coordinator, store};
+use super::{contract, policy::Coordinator, store};
 use crate::{
-    access::routing::{AddressRecord, MAX_ADDRESSES, ResourceState, RoutingData},
+    access::{
+        Revision,
+        revision::{Counter, PositiveCounter},
+        routing::{AddressRecord, MAX_ADDRESSES, ResourceState, RoutingData},
+    },
     connect::Connector,
     ext::Extension,
 };
 
+pub(super) const CATALOG_UNAVAILABLE: &str = "catalog_unavailable";
+pub(super) const MAX_CONCURRENCY: usize = 4;
+pub(super) const MAX_TCP_TARGETS: usize = 4;
+
+pub(super) fn valid_target(target: SocketAddr) -> bool {
+    target.port() != 0
+        && crate::access::routing::valid_ip(target.ip())
+        && !matches!(target, SocketAddr::V6(address)
+            if address.scope_id() != 0 || address.flowinfo() != 0)
+}
+
 /// Startup-only, trusted local probe policy. Targets are literal socket addresses;
 /// no DNS, URL, redirect, HTTP credentials, or node TLS identity is involved.
-#[derive(Clone)]
+#[derive(Clone, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub(super) struct Config {
     pub(super) interval_secs: u64,
     pub(super) timeout_secs: u64,
@@ -57,16 +75,13 @@ impl Config {
         let mut unique = HashSet::new();
         if !(10..=86_400).contains(&self.interval_secs)
             || !(1..=10).contains(&self.timeout_secs)
-            || !(1..=4).contains(&self.concurrency)
+            || !(1..=MAX_CONCURRENCY).contains(&self.concurrency)
             || !(1..=16).contains(&self.probes_per_second)
-            || self.targets.len() > 4
-            || self.targets.iter().any(|target| {
-                target.port() == 0
-                    || !crate::access::routing::valid_ip(target.ip())
-                    || matches!(target, SocketAddr::V6(address)
-                        if address.scope_id() != 0 || address.flowinfo() != 0)
-                    || !unique.insert(*target)
-            })
+            || self.targets.len() > MAX_TCP_TARGETS
+            || self
+                .targets
+                .iter()
+                .any(|&target| !valid_target(target) || !unique.insert(target))
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -79,8 +94,9 @@ impl Config {
 
 /// Every outcome belongs to one source/check/target only. There is deliberately
 /// no global healthy/unhealthy flag or automatic failover decision.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "snake_case")]
+#[schema(as = HealthOutcome)]
 pub(super) enum FixedOutcome {
     Unknown,
     Success,
@@ -94,53 +110,82 @@ pub(super) enum FixedOutcome {
     Cancelled,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "snake_case")]
+#[schema(as = HealthCheckKind)]
 pub(super) enum CheckKind {
     Bind,
     Tcp,
 }
 
-/// A fresh observation or Unknown after monotonic expiry. Wall-clock timestamps
-/// are presentation only; clock adjustments cannot extend observation validity.
-#[derive(Serialize)]
+// A fresh observation or Unknown after monotonic expiry. Wall-clock timestamps
+// are presentation only; clock adjustments cannot extend observation validity.
+#[derive(Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
+#[schema(as = HealthCheck)]
 pub(super) struct CheckView {
     pub(super) kind: CheckKind,
+    #[schema(value_type = Option<String>, required, max_length = 64)]
     pub(super) target: Option<SocketAddr>,
     pub(super) outcome: FixedOutcome,
-    #[serde(serialize_with = "optional_decimal")]
-    pub(super) sequence: Option<u64>,
+    #[schema(required)]
+    pub(super) sequence: Option<PositiveCounter>,
+    #[schema(schema_with = contract::observation_time, required)]
     pub(super) observed_at_unix_ms: Option<u64>,
+    #[schema(schema_with = contract::observation_age, required)]
     pub(super) age_millis: Option<u64>,
+    #[schema(schema_with = contract::observation_age, required)]
     pub(super) latency_millis: Option<u64>,
 }
 
-/// Only Active concrete addresses appear. Missing entries and unobserved checks
-/// remain unknown; no address is synthesized from an inventory prefix.
-#[derive(Serialize)]
+// Only active addresses appear. A prefix never implies an observed address.
+#[derive(Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
+#[schema(as = HealthEntry)]
 pub(super) struct Entry {
-    pub(super) address_id: String,
-    #[serde(serialize_with = "decimal")]
-    pub(super) address_revision: u64,
+    pub(super) address_id: AddressId,
+    pub(super) address_revision: Revision,
+    #[schema(schema_with = contract::routing_ip)]
     pub(super) ip: IpAddr,
+    #[schema(min_items = 1, max_items = 5)]
     pub(super) checks: Vec<CheckView>,
 }
 
-/// Bounded read-side projection, independent of routing/admission. Sequences and
-/// revisions serialize as decimal strings to preserve all integer bits in JS.
-#[derive(Serialize)]
+/// A bounded page of observations from one process boot. Missing or expired
+/// results are unknown. Binding and TCP checks establish neither reachability
+/// across a prefix nor permission to use an address. Decimal strings preserve
+/// full counter precision.
+#[derive(Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
+#[schema(as = HealthPage)]
 pub(super) struct Snapshot {
-    pub(super) boot_id: String,
-    #[serde(serialize_with = "decimal")]
-    pub(super) sequence: u64,
-    #[serde(serialize_with = "optional_decimal")]
-    pub(super) catalog_revision: Option<u64>,
+    pub(super) boot_id: HealthBootId,
+    pub(super) sequence: Counter,
+    #[schema(required)]
+    pub(super) catalog_revision: Option<Revision>,
     pub(super) catalog_loaded: bool,
-    pub(super) catalog_error: Option<&'static str>,
+    #[schema(schema_with = catalog_error, required)]
+    pub(super) catalog_error: Option<String>,
+    #[schema(schema_with = contract::observation_time, required)]
     pub(super) catalog_observed_at_unix_ms: Option<u64>,
+    #[schema(schema_with = contract::observation_age, required)]
     pub(super) catalog_age_millis: Option<u64>,
+    #[schema(schema_with = contract::count::<{ MAX_CONCURRENCY }>)]
     pub(super) in_flight: usize,
+    #[schema(max_items = 16)]
     pub(super) entries: Vec<Entry>,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    #[schema(required)]
+    pub(super) next_cursor: Option<AddressId>,
+}
+
+fn catalog_error() -> utoipa::openapi::schema::ObjectBuilder {
+    utoipa::openapi::schema::ObjectBuilder::new()
+        .schema_type(utoipa::openapi::schema::SchemaType::AnyValue)
+        .enum_values(Some([
+            serde_json::json!(CATALOG_UNAVAILABLE),
+            serde_json::Value::Null,
+        ]))
 }
 
 #[derive(Clone)]
@@ -155,14 +200,14 @@ pub(super) struct Runner {
 }
 
 struct Shared {
-    boot_id: String,
+    boot_id: HealthBootId,
     validity: Duration,
     state: Mutex<State>,
 }
 
 struct State {
     sequence: u64,
-    catalog_revision: Option<u64>,
+    catalog_revision: Option<Revision>,
     catalog_error: Option<&'static str>,
     catalog_success: Option<Instant>,
     catalog_observed_at: Option<u64>,
@@ -171,9 +216,20 @@ struct State {
     in_flight: usize,
 }
 
+impl State {
+    // Zero is the empty snapshot. A completed observation always has a positive sequence.
+    fn advance(&mut self) -> io::Result<PositiveCounter> {
+        let next = NonZeroU64::MIN
+            .checked_add(self.sequence)
+            .ok_or_else(unavailable)?;
+        self.sequence = next.get();
+        Ok(PositiveCounter(next))
+    }
+}
+
 struct Address {
-    id: String,
-    revision: u64,
+    id: AddressId,
+    revision: Revision,
     ip: IpAddr,
     checks: Vec<Observation>,
 }
@@ -186,7 +242,7 @@ struct Observation {
 
 struct Sample {
     outcome: FixedOutcome,
-    sequence: u64,
+    sequence: PositiveCounter,
     completed: Instant,
     observed_at: Option<u64>,
     latency: Duration,
@@ -201,8 +257,8 @@ enum Check {
 /// Resource identity, not the unrelated global policy revision, fences late work.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 struct Key {
-    id: String,
-    revision: u64,
+    id: AddressId,
+    revision: Revision,
     ip: IpAddr,
     check: Check,
 }
@@ -223,10 +279,8 @@ pub(super) fn new(
     config: Config,
 ) -> io::Result<(Handle, Runner)> {
     config.validate()?;
-    let mut identity = [0; 16];
-    getrandom::fill(&mut identity).map_err(|_| unavailable())?;
     let shared = Arc::new(Shared {
-        boot_id: URL_SAFE_NO_PAD.encode(identity),
+        boot_id: HealthBootId::random()?,
         validity: Duration::from_secs(config.interval_secs * 3),
         state: Mutex::new(State {
             sequence: 0,
@@ -264,16 +318,30 @@ impl Handle {
         u64::try_from(self.0.validity.as_millis()).unwrap_or(u64::MAX)
     }
 
-    /// Clone at most 1024 addresses × five checks under an observation-only
-    /// mutex. Poison is an error, never a panic or a fabricated healthy result.
-    pub(super) fn snapshot(&self) -> io::Result<Snapshot> {
+    /// The alert collector needs the complete catalog. HTTP readers ask for a
+    /// page, so locate the cursor before copying any check results under the lock.
+    pub(super) fn snapshot(
+        &self,
+        page: Option<&store::PageRequest<AddressId>>,
+    ) -> io::Result<Snapshot> {
         let now = Instant::now();
         let state = self.0.state()?;
         let catalog_fresh = state
             .catalog_success
             .is_some_and(|time| now.saturating_duration_since(time) < self.0.validity);
-        let entries = state
-            .entries
+        let mut addresses = state.entries.as_slice();
+        let mut next_cursor = None;
+        if let Some(page) = page {
+            if let Some(after) = &page.after {
+                let start = addresses.partition_point(|entry| entry.id <= *after);
+                addresses = &addresses[start..];
+            }
+            if addresses.len() > page.limit as usize {
+                addresses = &addresses[..page.limit as usize];
+                next_cursor = addresses.last().map(|entry| entry.id.clone());
+            }
+        }
+        let entries = addresses
             .iter()
             .map(|address| Entry {
                 address_id: address.id.clone(),
@@ -287,15 +355,13 @@ impl Handle {
                         let age =
                             sample.map(|sample| now.saturating_duration_since(sample.completed));
                         let fresh = catalog_fresh && age.is_some_and(|age| age < self.0.validity);
+                        let (kind, target) = match observation.check {
+                            Check::Bind => (CheckKind::Bind, None),
+                            Check::Tcp(target) => (CheckKind::Tcp, Some(target)),
+                        };
                         CheckView {
-                            kind: match observation.check {
-                                Check::Bind => CheckKind::Bind,
-                                Check::Tcp(_) => CheckKind::Tcp,
-                            },
-                            target: match observation.check {
-                                Check::Bind => None,
-                                Check::Tcp(target) => Some(target),
-                            },
+                            kind,
+                            target,
                             outcome: if fresh {
                                 sample.map_or(FixedOutcome::Unknown, |sample| sample.outcome)
                             } else {
@@ -312,16 +378,17 @@ impl Handle {
             .collect();
         Ok(Snapshot {
             boot_id: self.0.boot_id.clone(),
-            sequence: state.sequence,
+            sequence: Counter(state.sequence),
             catalog_revision: state.catalog_revision,
             catalog_loaded: state.catalog_success.is_some(),
-            catalog_error: state.catalog_error,
+            catalog_error: state.catalog_error.map(str::to_owned),
             catalog_observed_at_unix_ms: state.catalog_observed_at,
             catalog_age_millis: state
                 .catalog_success
                 .map(|time| millis(now.saturating_duration_since(time))),
             in_flight: state.in_flight,
             entries,
+            next_cursor,
         })
     }
 }
@@ -381,15 +448,15 @@ impl Runner {
         result
     }
 
-    fn catalog(&mut self, result: io::Result<(u64, RoutingData)>) -> io::Result<()> {
+    fn catalog(&mut self, result: io::Result<(Revision, RoutingData)>) -> io::Result<()> {
         let mut state = self.shared.state()?;
-        state.sequence = state.sequence.checked_add(1).ok_or_else(unavailable)?;
+        state.advance()?;
         let (revision, catalog) = match result {
             Ok(value) => value,
             Err(_) => {
                 // Stop launches immediately. Existing observations are not
                 // rewritten as failures; monotonic expiry handles stale data.
-                state.catalog_error = Some("catalog_unavailable");
+                state.catalog_error = Some(CATALOG_UNAVAILABLE);
                 return Ok(());
             }
         };
@@ -498,10 +565,10 @@ impl Runner {
         else {
             return Ok(());
         };
-        state.sequence = state.sequence.checked_add(1).ok_or_else(unavailable)?;
+        let sequence = state.advance()?;
         state.entries[address_index].checks[check_index].sample = Some(Sample {
             outcome: completion.outcome,
-            sequence: state.sequence,
+            sequence,
             completed: completion.completed,
             observed_at: completion.observed_at,
             latency: completion.latency,
@@ -570,17 +637,6 @@ fn millis(duration: Duration) -> u64 {
     // Presentation only: even an extreme clock/uptime cannot lose JS precision.
     const MAX_SAFE: u128 = (1u128 << 53) - 1;
     duration.as_millis().min(MAX_SAFE) as u64
-}
-
-fn decimal<S: Serializer>(value: &u64, serializer: S) -> Result<S::Ok, S::Error> {
-    serializer.collect_str(value)
-}
-
-fn optional_decimal<S: Serializer>(value: &Option<u64>, serializer: S) -> Result<S::Ok, S::Error> {
-    match value {
-        Some(value) => serializer.serialize_some(&value.to_string()),
-        None => serializer.serialize_none(),
-    }
 }
 
 fn unavailable() -> io::Error {

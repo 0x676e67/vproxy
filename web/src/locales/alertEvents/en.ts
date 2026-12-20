@@ -16,13 +16,11 @@ export default {
   "alertEvents.storeCapacity":
     "History storage has reached its limit. Check the original acknowledgement result before another action.",
   "alertEvents.scope":
-    "Reads durable records on this management node, including retained background observations when enabled. Source IDs identify the observed node. Selecting an origin filters local records without contacting it or reading its history.",
+    "This node stores the events shown here. Filtering by source stays local. An event ID searches all sources.",
   "alertEvents.warning":
-    "History does not prove current health. Acknowledging only marks a state as reviewed; it does not repair a problem.",
+    "History can differ from current health. Marking an event as read leaves the issue unchanged.",
   "alertEvents.refresh": "Read latest events",
   "alertEvents.eventId": "Original event ID",
-  "alertEvents.exactHint":
-    "Exact IDs are looked up across all origins on this management node.",
   "alertEvents.observer": "Observing management node",
   "alertEvents.lookup": "Find event",
   "alertEvents.invalidId":

@@ -1,9 +1,9 @@
+import { trafficHref } from "../../routing/scope";
 import { DownOutlined } from "@ant-design/icons";
 import { Link } from "@umijs/max";
 import { Button, Dropdown, Space } from "antd";
 import { useEffect, useRef, useState } from "react";
 import type { ProxyUser } from "../../api/proxy";
-import { trafficHref } from "../../api/traffic";
 import { useMessages } from "../../hooks/useMessages";
 
 export type UserAction =

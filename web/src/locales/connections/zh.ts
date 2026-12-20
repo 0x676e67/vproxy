@@ -44,30 +44,17 @@ export default {
   "connections.readLatest": "读取最新入口",
   "connections.metadataRevision": "入口版本",
   "connections.metadataSaved": "入口已保存",
-  "connections.metadataTicketHint":
-    "此任务只保存入口地址，不更新代理策略版本。",
   "connections.endpointDetails": "入口说明",
   "connections.connectivityNotTested": "尚未测试连通性",
   "connections.endpointCapacity":
     "覆盖项已达上限。请核对并清除历史覆盖，再修改入口。",
+  "connections.declarationChanged": "入口配置已变化，请读取最新入口后再编辑。",
   "connections.declarationSaved": "入口已保存。",
-  "connections.remoteSaved": "入口已保存。请读取最新入口。",
-  "connections.declarationRejected":
-    "入口保存被拒绝。请读取最新入口，再重新核对。",
-  "connections.declarationQueued": "任务已记录，请检查结果，勿重复保存。",
-  "connections.checkDeclaration": "检查任务",
   "connections.writeUnknown":
-    "保存结果未知，请勿重发。先读取最新入口或检查已有任务；核对当前状态后，可明确开始新的修改。关闭窗口不会确认旧结果。",
+    "保存结果未知。请读取最新入口，核对后再开始新的修改。",
   "connections.beginNewDeclaration": "开始新的修改",
   "connections.newDeclarationNotice":
     "上次保存结果仍未知。新修改将基于当前入口，不会重发旧请求。",
-  "connections.managementUnsupported":
-    "此节点仅可读取入口。请先升级软件或迁移管理数据库。",
-  "connections.otherCommand":
-    "该节点有待确认或阻塞任务。请先检查任务，再修改入口。",
-  "connections.metadataTicket": "入口任务",
-  "connections.blockedTicket":
-    "任务已阻塞，请保留任务 ID 并联系管理员。此页只能检查结果，不能重试、替换任务或再次保存。",
   "connections.detached": "历史覆盖项",
   "connections.detachedHint":
     "以下设置不匹配当前监听器，不是可用入口。只能清除，不能转给其它监听器。",
@@ -96,7 +83,7 @@ export default {
     "请由获授权的管理员填写入口，不会用监听地址或管理端口补齐。",
   "connections.withoutCredentials": "链接不含用户名和密码",
   "connections.credentialHint":
-    "在该节点的用户凭证中打开连接配置，读取已保存密码并生成认证链接。旧凭证可能没有密码副本。",
+    "在该节点的用户凭证中打开连接配置，读取已保存密码并生成认证链接。",
   "connections.selectEndpoint": "选择代理入口",
   "connections.endpointChanged":
     "原入口已变化或不再可选。地址已保留，请重新选择入口。",
@@ -121,8 +108,6 @@ export default {
     "按需读取每种资源前 50 条；未读取的授权 ID 仍可选。名称、IP、地址族和状态仅供识别，不代表健康、可达或实际出口；生成时仍会重新检查授权。",
   "connections.namesFailed":
     "名称未能按当前策略版本读取，仍显示授权 ID。可刷新授权后重试；不会使用其它节点或旧版本名称替代。",
-  "connections.unsupported":
-    "该远端节点不支持读取代理入口。请检查并升级目标节点；不会使用本机或其它节点的地址替代。仍可在凭证配置中手动输入已确认的入口。",
   "connections.copyAuthenticatedUrl": "复制代理 URL",
   "connections.clipboardWarning":
     "复制的密码可能被剪贴板历史、同步或其它应用读取。仅在可信设备使用，用后清除剪贴板。",

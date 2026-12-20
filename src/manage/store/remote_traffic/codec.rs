@@ -1,147 +1,39 @@
-//! Private, versioned canonical cache representation. JSON is only a bounded
-//! typed encoding here, not an accepted remote request/body or generic payload.
+//! Integrity and continuity of the last accepted snapshot. The peer response
+//! and this private cache share the same bounded set of counters and windows.
 
 use super::{MAX_BYTES, NodeSnapshot, invalid_data};
-use crate::access::traffic::{PROTOCOL_COUNT, legacy_values, legacy_window};
 use crate::{
-    manage::store::traffic::{Status, Window},
+    access::traffic::PROTOCOL_COUNT,
+    manage::store::traffic::{Resolution, ZERO, validate_windows},
     traffic::Snapshot,
 };
-use serde::{Deserialize, Serialize};
 use std::io;
 
-const ZERO: Snapshot = Snapshot {
-    upload: 0,
-    download: 0,
-    saturated: false,
-};
-
-const MAX_TIME: u64 = 9_007_199_254_740_991;
-
-serde_with::serde_conv!(
-    CounterTuple,
-    Snapshot,
-    |value: &Snapshot| (value.upload, value.download, value.saturated),
-    |(upload, download, saturated): (u64, u64, bool)| Ok::<_, std::convert::Infallible>(Snapshot {
-        upload,
-        download,
-        saturated
-    })
-);
-
-#[serde_with::serde_as]
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Stored {
-    version: u8,
-    node: String,
-    epoch: String,
-    run: Option<String>,
-    cursor: u64,
-    clean: bool,
-    loss: bool,
-    gap: bool,
-    uncertain: bool,
-    checkpoint: Option<u64>,
-    started: Option<u64>,
-    #[serde_as(as = "Vec<CounterTuple>")]
-    totals: Vec<Snapshot>,
-    minute: Vec<StoredWindow>,
-    hour: Vec<StoredWindow>,
-    day: Vec<StoredWindow>,
-    floors: [Option<u64>; 3],
-}
-#[serde_with::serde_as]
-#[derive(Serialize, Deserialize)]
-struct StoredWindow(
-    u64,
-    #[serde_as(as = "Vec<Option<CounterTuple>>")] Vec<Option<Snapshot>>,
-);
-
-pub(super) fn validate(snapshot: &NodeSnapshot) -> io::Result<()> {
-    if !snapshot.status.http_split
-        && (snapshot.totals[3..].iter().any(|value| *value != ZERO)
-            || snapshot
-                .minute
-                .iter()
-                .chain(&snapshot.hour)
-                .chain(&snapshot.day)
-                .any(|window| window.values[3..].iter().any(Option::is_some)))
+pub(in crate::manage) fn validate(snapshot: &NodeSnapshot) -> io::Result<()> {
+    snapshot.status.validate()?;
+    for ((windows, resolution), floor) in [&snapshot.minute, &snapshot.hour, &snapshot.day]
+        .into_iter()
+        .zip(Resolution::ALL)
+        .zip(snapshot.floors)
     {
-        return Err(invalid_data(
-            "legacy traffic contains split protocol counters",
-        ));
-    }
-    let status = &snapshot.status;
-    if !super::valid_id(&status.node_id)
-        || !super::valid_id(&status.meter_epoch)
-        || status
-            .run_id
-            .as_ref()
-            .is_some_and(|id| !super::valid_id(id))
-        || !status.clean && status.run_id.is_none()
-        || status.cursor > i64::MAX as u64
-        || status
-            .last_checkpoint_at
-            .is_some_and(|time| time > MAX_TIME)
-        || status.meter_started_at.is_some_and(|time| time > MAX_TIME)
-    {
-        return Err(invalid_data("invalid remote traffic metadata"));
-    }
-    for ((windows, limit, width), floor) in [
-        (&snapshot.minute, 60, 60_000),
-        (&snapshot.hour, 48, 3_600_000),
-        (&snapshot.day, 30, 86_400_000),
-    ]
-    .into_iter()
-    .zip(snapshot.floors)
-    {
-        if floor.is_some_and(|floor| floor > MAX_TIME || !floor.is_multiple_of(width)) {
-            return Err(invalid_data("invalid remote traffic retention floor"));
-        }
-        if windows.len() > limit {
+        if windows.len() as u64 > resolution.retention() {
             return Err(invalid_data("remote traffic window capacity exceeded"));
         }
-        let mut previous = None;
-        let mut uploads = [0u128; PROTOCOL_COUNT];
-        let mut downloads = [0u128; PROTOCOL_COUNT];
+        validate_windows(windows, resolution, floor, None)?;
+        let mut sums = [ZERO; PROTOCOL_COUNT];
         for window in windows {
-            if window.window_id > MAX_TIME
-                || !window.window_id.is_multiple_of(width)
-                || floor.is_some_and(|floor| window.window_id < floor)
-                || previous.is_some_and(|old| old >= window.window_id)
-                || window.values.iter().all(Option::is_none)
-            {
-                return Err(invalid_data("invalid remote traffic window ordering"));
-            }
-            previous = Some(window.window_id);
-            for (index, (value, total)) in window.values.iter().zip(snapshot.totals).enumerate() {
-                if value.is_some_and(|value| {
-                    value.upload > total.upload
-                        || value.download > total.download
-                        || value.saturated && !total.saturated
-                }) {
-                    return Err(invalid_data(
-                        "remote traffic window exceeds cumulative total",
-                    ));
-                }
+            for (index, value) in window.values.iter().enumerate() {
                 if let Some(value) = value {
-                    uploads[index] = uploads[index]
-                        .checked_add(u128::from(value.upload))
-                        .ok_or_else(|| invalid_data("remote traffic window sum overflow"))?;
-                    downloads[index] = downloads[index]
-                        .checked_add(u128::from(value.download))
-                        .ok_or_else(|| invalid_data("remote traffic window sum overflow"))?;
+                    monotonic(*value, snapshot.totals[index])?;
+                    sums[index] = sums[index].sum(*value);
                 }
             }
         }
-        for ((upload, download), total) in uploads.into_iter().zip(downloads).zip(snapshot.totals) {
-            // A saturated lifetime is only a lower bound. Otherwise disjoint
-            // windows in one resolution cannot collectively exceed it.
-            if !total.saturated
-                && (upload > u128::from(total.upload) || download > u128::from(total.download))
-            {
-                return Err(invalid_data("remote traffic window sum exceeds lifetime"));
+        // For a saturated lifetime only individual lower bounds are known.
+        // Otherwise even the sum of disjoint windows must fit the lifetime.
+        for (sum, total) in sums.into_iter().zip(snapshot.totals) {
+            if !total.saturated {
+                monotonic(sum, total)?;
             }
         }
     }
@@ -150,30 +42,7 @@ pub(super) fn validate(snapshot: &NodeSnapshot) -> io::Result<()> {
 
 pub(super) fn encode(snapshot: &NodeSnapshot) -> io::Result<Vec<u8>> {
     validate(snapshot)?;
-    let protocols = if snapshot.status.http_split {
-        PROTOCOL_COUNT
-    } else {
-        3
-    };
-    let stored = Stored {
-        version: if snapshot.status.http_split { 2 } else { 1 },
-        node: snapshot.status.node_id.clone(),
-        epoch: snapshot.status.meter_epoch.clone(),
-        run: snapshot.status.run_id.clone(),
-        cursor: snapshot.status.cursor,
-        clean: snapshot.status.clean,
-        loss: snapshot.status.loss_possible,
-        gap: snapshot.status.history_gap,
-        uncertain: snapshot.status.time_uncertain,
-        checkpoint: snapshot.status.last_checkpoint_at,
-        started: snapshot.status.meter_started_at,
-        totals: snapshot.totals.into_iter().take(protocols).collect(),
-        minute: windows(&snapshot.minute, protocols),
-        hour: windows(&snapshot.hour, protocols),
-        day: windows(&snapshot.day, protocols),
-        floors: snapshot.floors,
-    };
-    let bytes = serde_json::to_vec(&stored)
+    let bytes = serde_json::to_vec(snapshot)
         .map_err(|_| invalid_data("cannot encode typed remote traffic cache"))?;
     if bytes.len() > MAX_BYTES {
         return Err(invalid_data(
@@ -182,38 +51,6 @@ pub(super) fn encode(snapshot: &NodeSnapshot) -> io::Result<Vec<u8>> {
     }
     Ok(bytes)
 }
-fn windows(values: &[Window], protocols: usize) -> Vec<StoredWindow> {
-    values
-        .iter()
-        .map(|window| {
-            StoredWindow(
-                window.window_id,
-                window.values.into_iter().take(protocols).collect(),
-            )
-        })
-        .collect()
-}
-fn restore(values: Vec<StoredWindow>, split: bool) -> io::Result<Vec<Window>> {
-    values
-        .into_iter()
-        .map(|window| {
-            Ok(Window {
-                window_id: window.0,
-                values: {
-                    let expected = if split { PROTOCOL_COUNT } else { 3 };
-                    if window.1.len() != expected {
-                        return Err(invalid_data("invalid cached traffic protocol count"));
-                    }
-                    let mut restored = [None; PROTOCOL_COUNT];
-                    for (slot, value) in restored.iter_mut().zip(window.1) {
-                        *slot = value;
-                    }
-                    restored
-                },
-            })
-        })
-        .collect()
-}
 
 pub(super) fn decode(bytes: &[u8]) -> io::Result<NodeSnapshot> {
     if bytes.len() > MAX_BYTES {
@@ -221,81 +58,13 @@ pub(super) fn decode(bytes: &[u8]) -> io::Result<NodeSnapshot> {
             "remote traffic cache exceeds representation budget",
         ));
     }
-    let stored: Stored = serde_json::from_slice(bytes)
+    let snapshot = serde_json::from_slice(bytes)
         .map_err(|_| invalid_data("invalid typed remote traffic cache"))?;
-    if !matches!(stored.version, 1 | 2) {
-        return Err(invalid_data("unsupported remote traffic cache version"));
-    }
-    let split = stored.version == 2;
-    if stored.totals.len() != if split { PROTOCOL_COUNT } else { 3 } {
-        return Err(invalid_data("invalid cached traffic total count"));
-    }
-    let mut totals = [ZERO; PROTOCOL_COUNT];
-    for (slot, value) in totals.iter_mut().zip(stored.totals) {
-        *slot = value;
-    }
-    let snapshot = NodeSnapshot {
-        status: Status {
-            http_split: split,
-            node_id: stored.node,
-            meter_epoch: stored.epoch,
-            run_id: stored.run,
-            cursor: stored.cursor,
-            clean: stored.clean,
-            loss_possible: stored.loss,
-            history_gap: stored.gap,
-            time_uncertain: stored.uncertain,
-            last_checkpoint_at: stored.checkpoint,
-            meter_started_at: stored.started,
-        },
-        totals,
-        minute: restore(stored.minute, split)?,
-        hour: restore(stored.hour, split)?,
-        day: restore(stored.day, split)?,
-        floors: stored.floors,
-    };
-    if encode(&snapshot)? != bytes {
-        return Err(invalid_data("remote traffic cache is not canonical"));
-    }
+    validate(&snapshot)?;
     Ok(snapshot)
 }
 
 pub(super) fn check_progress(old: &NodeSnapshot, new: &NodeSnapshot) -> io::Result<()> {
-    if old.status.http_split && !new.status.http_split {
-        return Err(invalid_data("remote traffic protocol format regressed"));
-    }
-    if !old.status.http_split && new.status.http_split {
-        // Compare the old representation against an equivalent family view,
-        // not the smaller, preserved legacy slot alone. The accepted value is
-        // still the original validated split snapshot, never this projection.
-        validate(new)?;
-        let mut status = new.status.clone();
-        status.http_split = false;
-        let [http, socks, masque] = legacy_values(new.totals);
-        let project = |windows: &[Window]| {
-            windows
-                .iter()
-                .map(|window| {
-                    let [http, socks, masque] = legacy_window(window.values);
-                    Window {
-                        window_id: window.window_id,
-                        values: [http, socks, masque, None, None],
-                    }
-                })
-                .collect()
-        };
-        return check_progress(
-            old,
-            &NodeSnapshot {
-                status,
-                totals: [http, socks, masque, ZERO, ZERO],
-                floors: new.floors,
-                minute: project(&new.minute),
-                hour: project(&new.hour),
-                day: project(&new.day),
-            },
-        );
-    }
     if old.status.node_id != new.status.node_id
         || old.status.meter_epoch != new.status.meter_epoch
         || new.status.cursor < old.status.cursor
@@ -307,8 +76,12 @@ pub(super) fn check_progress(old: &NodeSnapshot, new: &NodeSnapshot) -> io::Resu
     {
         return Err(invalid_data("remote traffic continuity changed"));
     }
-    if old.status.cursor == new.status.cursor && encode(old)? != encode(new)? {
-        return Err(invalid_data("remote traffic same-cursor snapshot changed"));
+    if old.status.cursor == new.status.cursor {
+        return if old == new {
+            Ok(())
+        } else {
+            Err(invalid_data("remote traffic same-cursor snapshot changed"))
+        };
     }
     for (old, new) in old.totals.into_iter().zip(new.totals) {
         monotonic(old, new)?;

@@ -1,4 +1,4 @@
-//! Fixed, offline C6 certificate profiles; no file, database or network I/O.
+//! Fixed offline certificate profiles for browser HTTPS and node mTLS.
 //!
 //! CSR signatures prove possession of the requested key, not authorization for
 //! a DNS name or node role. The caller separately selects the trusted request,
@@ -20,10 +20,7 @@ use rustls::{
     server::{ParsedCertificate, WebPkiClientVerifier},
 };
 use rustls_pemfile::Item;
-use rustls_pki_types::{
-    CertificateDer, CertificateSigningRequestDer, PrivateKeyDer, ServerName, UnixTime,
-};
-use serde::{Deserialize, Serialize};
+use rustls_pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
 use sha2::{Digest as _, Sha256};
 use time::OffsetDateTime;
 use x509_cert::{
@@ -60,16 +57,10 @@ use x509_cert::der::oid::db::{
     },
 };
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Role {
     Admin,
     Node,
-}
-
-pub(super) struct Generated {
-    pub(super) key_pem: Zeroizing<String>,
-    pub(super) request_pem: String,
 }
 
 pub(super) struct Authority {
@@ -77,28 +68,21 @@ pub(super) struct Authority {
     pub(super) certificate_pem: String,
 }
 
-pub(super) struct RootInfo {
-    pub(super) role: Role,
-    pub(super) der_sha256: String,
-    pub(super) spki_sha256: String,
-}
-
-pub(super) struct RequestInfo {
-    pub(super) der_sha256: String,
-    pub(super) spki_sha256: String,
-}
-
-struct Root {
+/// Only a self-signed root of the requested role can issue a request.
+pub(super) struct Root {
     role: Role,
     der: CertificateDer<'static>,
-    spki: Vec<u8>,
+    pub(super) spki: Vec<u8>,
     not_before: u64,
     not_after: u64,
 }
 
-struct Request {
-    der: CertificateSigningRequestDer<'static>,
-    spki: Vec<u8>,
+/// The checked CSR, name and issuer travel together from validation to signing
+/// or launch. A CSR proves key possession, never permission to own a DNS name.
+pub(super) struct Request {
+    pub(super) root: Root,
+    canonical: String,
+    pub(super) spki: Vec<u8>,
     parsed: CertificateSigningRequestParams,
 }
 
@@ -140,7 +124,7 @@ pub(super) fn name(input: &str) -> io::Result<String> {
 /// The caller creates separate Admin and Node roots and compares their SPKIs;
 /// generating a root neither installs trust nor authorizes any peer.
 pub(super) fn authority(role: Role, now: u64) -> io::Result<Authority> {
-    let (not_before, not_after) = period(now, CA_SECONDS)?;
+    let (not_before, not_after) = period(now, CA_SECONDS, None)?;
     let key = KeyPair::generate().map_err(|_| invalid())?;
     let mut params = CertificateParams::default();
     params.not_before = not_before;
@@ -151,248 +135,56 @@ pub(super) fn authority(role: Role, now: u64) -> io::Result<Authority> {
     params.distinguished_name = distinguished(root_cn(role));
     let certificate = params.self_signed(&key).map_err(|_| invalid())?;
     let certificate_pem = certificate.pem();
-    root_info(&certificate_pem, now)?;
     Ok(Authority {
         key_pem: Zeroizing::new(key.serialize_pem()),
         certificate_pem,
     })
 }
 
-/// Generate an independent P-256 key and signed PKCS#10 request for one fixed
-/// role/name. No certificate is issued. The CA must still authenticate the
-/// request's origin: PoP does not prove name ownership (RFC 2986 §§3–4).
-/// <https://www.rfc-editor.org/rfc/rfc2986.html#section-3>.
-pub(super) fn request(role: Role, requested_name: &str) -> io::Result<Generated> {
-    let canonical = name(requested_name)?;
-    let params = leaf_parameters(role, &canonical)?;
-    let key = KeyPair::generate().map_err(|_| invalid())?;
-    let request_pem = params
-        .serialize_request(&key)
-        .and_then(|request| request.pem())
-        .map_err(|_| invalid())?;
-    inspect_request(role, &canonical, &request_pem)?;
-    Ok(Generated {
-        key_pem: Zeroizing::new(key.serialize_pem()),
-        request_pem,
-    })
+/// The same PKCS#10 template is used at first installation and during recovery.
+/// <https://www.rfc-editor.org/rfc/rfc2986.html#section-4>.
+pub(super) fn request(
+    role: Role,
+    canonical: &str,
+) -> io::Result<super::super::store::recovery::Identity> {
+    super::super::recovery::new_identity(leaf_parameters(role, canonical)?)
 }
 
-/// Check one complete, self-signed C6 root certificate and return public pins.
-/// CA eligibility, key usage and current validity are checked explicitly;
-/// PKIX trust anchors are inputs, not ordinary chain certificates, so WebPKI
-/// chain success alone cannot establish these root properties (RFC 5280 §6.1).
+impl Request {
+    /// Issue from the local fixed-purpose template without copying the CSR's
+    /// requested parameters. The issuer must cover the full leaf interval.
+    pub(super) fn sign(&self, issuer_key: &str, now: u64) -> io::Result<String> {
+        let key = checked_key(issuer_key, &self.root.spki)?;
+        let (not_before, not_after) = period(now, LEAF_SECONDS, Some(&self.root))?;
+        let mut params = leaf_parameters(self.root.role, &self.canonical)?;
+        params.not_before = not_before;
+        params.not_after = not_after;
+        params.serial_number = Some(serial()?);
+        params.use_authority_key_identifier_extension = true;
+        let issuer = Issuer::from_ca_cert_der(&self.root.der, key).map_err(|_| invalid())?;
+        let certificate = params
+            .signed_by(&self.parsed.public_key, &issuer)
+            .map_err(|_| invalid())?;
+        Ok(certificate.pem())
+    }
+
+    /// Verify the exact signed leaf, its reference name and both node usages.
+    pub(super) fn verify(&self, pem: &str, now: u64) -> io::Result<()> {
+        checked_leaf(
+            self.root.role,
+            &self.canonical,
+            &self.root,
+            pem,
+            &self.spki,
+            now,
+        )
+    }
+}
+
+/// WebPKI treats a configured root as a trust anchor. Check its intended role,
+/// signature, CA constraints and lifetime before using it as an issuer.
 /// <https://www.rfc-editor.org/rfc/rfc5280.html#section-6.1>.
-pub(super) fn root_info(ca_pem: &str, now: u64) -> io::Result<RootInfo> {
-    let root = checked_root(ca_pem, now)?;
-    Ok(RootInfo {
-        role: root.role,
-        der_sha256: hash(root.der.as_ref()),
-        spki_sha256: hash(&root.spki),
-    })
-}
-
-/// Validate one strict C6 CSR: exact role/name, version zero, a single unique
-/// extension-request attribute, the fixed non-CA profile and a valid signature.
-/// Raw attributes/extensions are checked before rcgen's convenience parser,
-/// whose parsed-extension iterator otherwise hides duplicate attributes and
-/// whose DER loader accepts an unused remainder.
-pub(super) fn inspect_request(
-    role: Role,
-    requested_name: &str,
-    pem: &str,
-) -> io::Result<RequestInfo> {
-    let request = checked_request(role, &name(requested_name)?, pem)?;
-    Ok(RequestInfo {
-        der_sha256: hash(request.der.as_ref()),
-        spki_sha256: hash(&request.spki),
-    })
-}
-
-/// Accept only the original recovery CSR template: one node SAN, digitalSignature,
-/// serverAuth/clientAuth and no basicConstraints request. The issued leaf still
-/// uses the ordinary explicit non-CA C6 template. No broader CSR is imported.
-pub(super) fn inspect_recovery_request(name: &str, pem: &str) -> io::Result<RequestInfo> {
-    let request = checked_request_for(Role::Node, &self::name(name)?, pem, true)?;
-    Ok(RequestInfo {
-        der_sha256: hash(request.der.as_ref()),
-        spki_sha256: hash(&request.spki),
-    })
-}
-
-/// Check the CA certificate against its actual P-256 private key without
-/// signing a dummy certificate or changing either input.
-pub(super) fn verify_authority(ca_pem: &str, key_pem: &str, now: u64) -> io::Result<()> {
-    checked_authority(ca_pem, key_pem, now).map(|_| ())
-}
-
-/// Validate the CSR before comparing complete DER SubjectPublicKeyInfo with
-/// the actual private key. Comparing only its inner BIT STRING would omit the
-/// algorithm/curve binding (RFC 5280 §4.1.2.7).
-/// <https://www.rfc-editor.org/rfc/rfc5280.html#section-4.1.2.7>.
-pub(super) fn verify_request_key(
-    role: Role,
-    requested_name: &str,
-    csr_pem: &str,
-    key_pem: &str,
-) -> io::Result<RequestInfo> {
-    verify_request_key_for(role, requested_name, csr_pem, key_pem, false)
-}
-
-/// Recheck the fixed recovery CSR and compare its full SPKI with the retained
-/// private key. The caller separately checks the permanent database pin.
-pub(super) fn verify_recovery_request_key(
-    name: &str,
-    csr: &str,
-    key: &str,
-) -> io::Result<RequestInfo> {
-    verify_request_key_for(Role::Node, name, csr, key, true)
-}
-
-fn verify_request_key_for(
-    role: Role,
-    requested_name: &str,
-    csr_pem: &str,
-    key_pem: &str,
-    recovery: bool,
-) -> io::Result<RequestInfo> {
-    let request = checked_request_for(role, &name(requested_name)?, csr_pem, recovery)?;
-    let key = checked_key(key_pem)?;
-    if key.subject_public_key_info() != request.spki {
-        return Err(invalid());
-    }
-    Ok(RequestInfo {
-        der_sha256: hash(request.der.as_ref()),
-        spki_sha256: hash(&request.spki),
-    })
-}
-
-/// Issue one 90-day certificate using a fresh fixed template, never copying
-/// the requester's CertificateParams. The root must cover the entire requested
-/// leaf interval; an almost-expired root is rejected instead of silently
-/// shortening validity. This does not authorize or enroll the new leaf.
-pub(super) fn sign(
-    role: Role,
-    requested_name: &str,
-    csr_pem: &str,
-    ca_pem: &str,
-    key_pem: &str,
-    now: u64,
-) -> io::Result<String> {
-    sign_for(role, requested_name, csr_pem, ca_pem, key_pem, now, false)
-}
-
-/// Sign the checked recovery CSR using the ordinary non-CA node leaf profile;
-/// no extension requested by the older CSR is blindly copied into the leaf.
-pub(super) fn sign_recovery(
-    name: &str,
-    csr: &str,
-    ca: &str,
-    key: &str,
-    now: u64,
-) -> io::Result<String> {
-    sign_for(Role::Node, name, csr, ca, key, now, true)
-}
-
-fn sign_for(
-    role: Role,
-    requested_name: &str,
-    csr_pem: &str,
-    ca_pem: &str,
-    key_pem: &str,
-    now: u64,
-    recovery: bool,
-) -> io::Result<String> {
-    let canonical = name(requested_name)?;
-    let request = checked_request_for(role, &canonical, csr_pem, recovery)?;
-    let (root, key) = checked_authority(ca_pem, key_pem, now)?;
-    let (not_before, not_after) = period(now, LEAF_SECONDS)?;
-    let mut params = leaf_parameters(role, &canonical)?;
-    params.not_before = not_before;
-    params.not_after = not_after;
-    params.serial_number = Some(serial()?);
-    params.use_authority_key_identifier_extension = true;
-    if root.role != role
-        || timestamp(not_before)? < root.not_before
-        || timestamp(not_after)? > root.not_after
-        || request.spki == root.spki
-    {
-        return Err(invalid());
-    }
-    // Rcgen imports issuer metadata but deliberately does not check CA status,
-    // validity or key matching. Those checks have already used the same bytes.
-    let issuer = Issuer::from_ca_cert_der(&root.der, key).map_err(|_| invalid())?;
-    let certificate = params
-        .signed_by(&request.parsed.public_key, &issuer)
-        .map_err(|_| invalid())?;
-    let pem = certificate.pem();
-    checked_leaf(role, &canonical, &root, &pem, &request.spki, now)?;
-    Ok(pem)
-}
-
-/// Verify the root, signed leaf, CSR and actual private key as one identity.
-/// Only the C6 direct-root profile is accepted; intermediate chains and broader
-/// external templates are outside this helper. Normal WebPKI chain/time/usage
-/// and reference-name verification still run after the fixed-profile checks.
-pub(super) fn verify(
-    role: Role,
-    requested_name: &str,
-    ca_pem: &str,
-    cert_pem: &str,
-    key_pem: &str,
-    csr_pem: &str,
-    now: u64,
-) -> io::Result<()> {
-    verify_for(
-        role,
-        requested_name,
-        ca_pem,
-        cert_pem,
-        key_pem,
-        csr_pem,
-        now,
-        false,
-    )
-}
-
-/// Verify a newly issued C6 node leaf against the original recovery CSR/key.
-/// Root eligibility, current validity, reference name and both EKUs remain the
-/// same as ordinary setup; only the CSR's historical template differs.
-pub(super) fn verify_recovery(
-    name: &str,
-    ca: &str,
-    cert: &str,
-    key: &str,
-    csr: &str,
-    now: u64,
-) -> io::Result<()> {
-    verify_for(Role::Node, name, ca, cert, key, csr, now, true)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn verify_for(
-    role: Role,
-    requested_name: &str,
-    ca_pem: &str,
-    cert_pem: &str,
-    key_pem: &str,
-    csr_pem: &str,
-    now: u64,
-    recovery: bool,
-) -> io::Result<()> {
-    let canonical = name(requested_name)?;
-    let root = checked_root(ca_pem, now)?;
-    let request = checked_request_for(role, &canonical, csr_pem, recovery)?;
-    let key = checked_key(key_pem)?;
-    if root.role != role
-        || key.subject_public_key_info() != request.spki
-        || request.spki == root.spki
-    {
-        return Err(invalid());
-    }
-    checked_leaf(role, &canonical, &root, cert_pem, &request.spki, now)
-}
-
-fn checked_root(pem: &str, now: u64) -> io::Result<Root> {
+pub(super) fn checked_root(role: Role, pem: &str, now: u64) -> io::Result<Root> {
     let der = certificate_der(pem)?;
     let certificate = parsed_certificate(&der)?;
     let tbs = certificate.tbs_certificate();
@@ -404,13 +196,7 @@ fn checked_root(pem: &str, now: u64) -> io::Result<Root> {
     if tbs.subject() != tbs.issuer() {
         return Err(invalid());
     }
-    let role = if subject(tbs.subject(), root_cn(Role::Admin)).is_ok() {
-        Role::Admin
-    } else if subject(tbs.subject(), root_cn(Role::Node)).is_ok() {
-        Role::Node
-    } else {
-        return Err(invalid());
-    };
+    subject(tbs.subject(), root_cn(role))?;
     let expected = vec![
         expected(KU, true, vec![0x03, 0x02, 0x02, 0x04])?,
         expected(
@@ -447,28 +233,10 @@ fn checked_root(pem: &str, now: u64) -> io::Result<Root> {
     })
 }
 
-fn checked_authority(ca_pem: &str, key_pem: &str, now: u64) -> io::Result<(Root, KeyPair)> {
-    let root = checked_root(ca_pem, now)?;
-    let key = checked_key(key_pem)?;
-    if key.subject_public_key_info() != root.spki {
-        return Err(invalid());
-    }
-    Ok((root, key))
-}
-
-fn checked_request(role: Role, canonical: &str, pem: &str) -> io::Result<Request> {
-    checked_request_for(role, canonical, pem, false)
-}
-
-fn checked_request_for(
-    role: Role,
-    canonical: &str,
-    pem: &str,
-    recovery: bool,
-) -> io::Result<Request> {
-    if recovery && role != Role::Node {
-        return Err(invalid());
-    }
+/// Retain the parsed public key for signing. Check the complete CSR first,
+/// including attributes that a convenience parser may omit or coalesce.
+pub(super) fn checked_request(root: Root, canonical: String, pem: &str) -> io::Result<Request> {
+    let role = root.role;
     let Item::Csr(der) = single_pem(pem, "CERTIFICATE REQUEST", MAX_PUBLIC_PEM)? else {
         return Err(invalid());
     };
@@ -491,41 +259,7 @@ fn checked_request_for(
     }
     let value = attribute.values.get(0).ok_or_else(invalid)?;
     let requested: Vec<Extension> = value.decode_as().map_err(|_| invalid())?;
-    // Recovery retains the original DNS letter case in its signed SAN.
-    let requested_name = if recovery {
-        let san = requested
-            .iter()
-            .find(|extension| extension.extn_id == SAN)
-            .ok_or_else(invalid)?;
-        let names = SubjectAltName::from_der(san.extn_value.as_bytes()).map_err(|_| invalid())?;
-        match names.0.as_slice() {
-            [GeneralName::DnsName(actual)] if name(actual.as_str())? == canonical => {
-                actual.as_str().to_owned()
-            }
-            [GeneralName::IpAddress(actual)]
-                if canonical.parse::<IpAddr>().is_ok_and(|ip| match ip {
-                    IpAddr::V4(ip) => actual.as_bytes() == ip.octets(),
-                    IpAddr::V6(ip) => actual.as_bytes() == ip.octets(),
-                }) =>
-            {
-                canonical.to_owned()
-            }
-            _ => return Err(invalid()),
-        }
-    } else {
-        canonical.to_owned()
-    };
-    let mut expected_extensions = leaf_extensions(role, &requested_name, None, None)?;
-    if recovery {
-        expected_extensions.retain(|extension| extension.extn_id != BC);
-    }
-    extensions(&requested, &expected_extensions)?;
-    // Keep the original CSR order and omitted DEFAULT critical=false encoding;
-    // the library's encoder replaces the former request-info reconstruction.
-    if requested
-        .iter()
-        .zip(&expected_extensions)
-        .any(|(actual, expected)| actual.extn_id != expected.extn_id)
+    if requested != leaf_extensions(role, &canonical, None, None)?
         || requested.to_der().map_err(|_| invalid())? != value.to_der().map_err(|_| invalid())?
     {
         return Err(invalid());
@@ -537,7 +271,12 @@ fn checked_request_for(
     if parsed.public_key.subject_public_key_info() != spki {
         return Err(invalid());
     }
-    Ok(Request { der, spki, parsed })
+    Ok(Request {
+        root,
+        canonical,
+        spki,
+        parsed,
+    })
 }
 
 fn checked_leaf(
@@ -610,8 +349,7 @@ fn parsed_certificate(der: &CertificateDer<'_>) -> io::Result<Certificate> {
     }
     supported_spki(tbs.subject_public_key_info())?;
     let serial = tbs.serial_number().as_bytes();
-    // The library also accepts legacy negative/zero CA serials. C6 keeps its
-    // positive, nonzero profile and counts the complete encoded integer value.
+    // The certificate library also accepts negative and zero serial numbers.
     if serial.len() > 20
         || serial.first().is_some_and(|byte| byte & 0x80 != 0)
         || serial.iter().all(|byte| *byte == 0)
@@ -638,16 +376,26 @@ fn supported_spki(spki: &SubjectPublicKeyInfo) -> io::Result<()> {
     Ok(())
 }
 
-fn checked_key(pem: &str) -> io::Result<KeyPair> {
+/// Compare full DER SubjectPublicKeyInfo to bind the algorithm and curve
+/// as well as the public point.
+/// <https://www.rfc-editor.org/rfc/rfc5280.html#section-4.1.2.7>.
+pub(super) fn checked_key(pem: &str, expected: &[u8]) -> io::Result<KeyPair> {
     let Item::Pkcs8Key(key) = single_pem(pem, "PRIVATE KEY", MAX_KEY_PEM)? else {
         return Err(invalid());
     };
     let key = Zeroizing::new(PrivateKeyDer::Pkcs8(key));
     let parsed = KeyPair::try_from(&*key).map_err(|_| invalid())?;
-    if parsed.algorithm() != &PKCS_ECDSA_P256_SHA256 {
+    if parsed.algorithm() != &PKCS_ECDSA_P256_SHA256 || parsed.subject_public_key_info() != expected
+    {
         return Err(invalid());
     }
     Ok(parsed)
+}
+
+/// A detached signed response can only be checked for one complete leaf.
+/// The receiving node verifies the request, key, chain and origin together.
+pub(super) fn check_certificate(pem: &str) -> io::Result<()> {
+    parsed_certificate(&certificate_der(pem)?).map(|_| ())
 }
 
 fn certificate_der(pem: &str) -> io::Result<CertificateDer<'static>> {
@@ -689,7 +437,7 @@ fn single_pem(pem: &str, label: &str, bound: usize) -> io::Result<Item> {
     Ok(item)
 }
 
-fn leaf_parameters(role: Role, canonical: &str) -> io::Result<CertificateParams> {
+pub(super) fn leaf_parameters(role: Role, canonical: &str) -> io::Result<CertificateParams> {
     let mut params = CertificateParams::new(vec![canonical.to_owned()]).map_err(|_| invalid())?;
     params.distinguished_name = distinguished(leaf_cn(role));
     params.is_ca = IsCa::ExplicitNoCa;
@@ -810,18 +558,25 @@ fn leaf_cn(role: Role) -> &'static str {
     }
 }
 
-fn period(now: u64, lifetime: u64) -> io::Result<(OffsetDateTime, OffsetDateTime)> {
-    let start = i64::try_from(now.saturating_sub(SKEW)).map_err(|_| invalid())?;
-    let end =
-        i64::try_from(now.checked_add(lifetime).ok_or_else(invalid)?).map_err(|_| invalid())?;
-    Ok((
-        OffsetDateTime::from_unix_timestamp(start).map_err(|_| invalid())?,
-        OffsetDateTime::from_unix_timestamp(end).map_err(|_| invalid())?,
-    ))
-}
-
-fn timestamp(value: OffsetDateTime) -> io::Result<u64> {
-    u64::try_from(value.unix_timestamp()).map_err(|_| invalid())
+fn period(
+    now: u64,
+    lifetime: u64,
+    issuer: Option<&Root>,
+) -> io::Result<(OffsetDateTime, OffsetDateTime)> {
+    let mut start = now.saturating_sub(SKEW);
+    let end = now.checked_add(lifetime).ok_or_else(invalid)?;
+    if let Some(root) = issuer {
+        // Backdating absorbs small clock shifts, but cannot predate the issuer.
+        start = start.max(root.not_before);
+        if end > root.not_after {
+            return Err(invalid());
+        }
+    }
+    let time = |seconds: u64| {
+        let seconds = i64::try_from(seconds).map_err(|_| invalid())?;
+        OffsetDateTime::from_unix_timestamp(seconds).map_err(|_| invalid())
+    };
+    Ok((time(start)?, time(end)?))
 }
 
 fn validity(certificate: &Certificate, now: u64, lifetime: u64) -> io::Result<(u64, u64)> {
@@ -852,16 +607,6 @@ fn serial() -> io::Result<SerialNumber> {
     Ok(SerialNumber::from_slice(&bytes))
 }
 
-fn hash(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut result = String::with_capacity(64);
-    for byte in Sha256::digest(bytes) {
-        result.push(char::from(HEX[usize::from(byte >> 4)]));
-        result.push(char::from(HEX[usize::from(byte & 15)]));
-    }
-    result
-}
-
 fn invalid() -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidData,
@@ -886,42 +631,25 @@ mod tests {
 
     #[test]
     fn both_profiles_complete_without_distributing_private_keys_or_trust() -> io::Result<()> {
-        let admin = authority(Role::Admin, NOW)?;
-        let node = authority(Role::Node, NOW)?;
-        let admin_info = root_info(&admin.certificate_pem, NOW)?;
-        let node_info = root_info(&node.certificate_pem, NOW)?;
-        assert_eq!(admin_info.role, Role::Admin);
-        assert_eq!(node_info.role, Role::Node);
-        for (role, name, ca) in [
-            (Role::Admin, "127.0.0.1", &admin),
-            (Role::Node, "node.example", &node),
+        // A freshly created issuer may be one second ahead of the signing clock.
+        for (role, name, issued) in [
+            (Role::Admin, "127.0.0.1", NOW),
+            (Role::Node, "node.example", NOW - 1),
         ] {
-            verify_authority(&ca.certificate_pem, &ca.key_pem, NOW)?;
+            let ca = authority(role, NOW)?;
+            let root = checked_root(role, &ca.certificate_pem, issued)?;
             let generated = request(role, name)?;
-            verify_request_key(role, name, &generated.request_pem, &generated.key_pem)?;
-            let certificate = sign(
-                role,
-                name,
-                &generated.request_pem,
-                &ca.certificate_pem,
-                &ca.key_pem,
-                NOW,
-            )?;
-            verify(
-                role,
-                name,
-                &ca.certificate_pem,
-                &certificate,
-                &generated.key_pem,
-                &generated.request_pem,
-                NOW,
-            )?;
+            let checked = checked_request(root, name.to_owned(), &generated.request_pem)?;
+            checked_key(&generated.key_pem, &checked.spki)?;
+            assert!(checked_key(&ca.key_pem, &checked.spki).is_err());
+            let certificate = checked.sign(&ca.key_pem, issued)?;
+            checked.verify(&certificate, issued)?;
             let der = certificate_der(&certificate)?;
             let validity = *parsed_certificate(&der)?.tbs_certificate().validity();
             assert_eq!(validity.not_before.to_unix_duration().as_secs(), NOW - SKEW);
             assert_eq!(
                 validity.not_after.to_unix_duration().as_secs(),
-                NOW + LEAF_SECONDS
+                issued + LEAF_SECONDS
             );
         }
         Ok(())
@@ -930,6 +658,14 @@ mod tests {
     #[test]
     fn validly_signed_csrs_cannot_escalate_extensions_or_ca_status() -> io::Result<()> {
         let key = KeyPair::generate().map_err(|_| invalid())?;
+        let ca = authority(Role::Node, NOW)?;
+        let inspect = |pem: &str| {
+            checked_request(
+                checked_root(Role::Node, &ca.certificate_pem, NOW)?,
+                "node.example".into(),
+                pem,
+            )
+        };
         for change in 0..6 {
             let mut params = leaf_parameters(Role::Node, "node.example")?;
             match change {
@@ -955,19 +691,12 @@ mod tests {
                     )),
             }
             assert!(
-                inspect_request(Role::Node, "node.example", &csr(&params, &key)?).is_err(),
+                inspect(&csr(&params, &key)?).is_err(),
                 "accepted escalation {change}"
             );
         }
         let p384 = KeyPair::generate_for(&PKCS_ECDSA_P384_SHA384).map_err(|_| invalid())?;
-        assert!(
-            inspect_request(
-                Role::Node,
-                "node.example",
-                &csr(&leaf_parameters(Role::Node, "node.example")?, &p384)?
-            )
-            .is_err()
-        );
+        assert!(inspect(&csr(&leaf_parameters(Role::Node, "node.example")?, &p384)?).is_err());
         Ok(())
     }
 }

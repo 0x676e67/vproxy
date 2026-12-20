@@ -1,95 +1,211 @@
-//! Schema-5 finite egress inventory, permissions and actor-preserving audit.
+//! Finite egress inventory and per-user routing permissions.
 //!
 //! All writes run inside the existing policy CAS/owner transaction. IPs and IDs
 //! remain tombstones, and no table or API attempts to configure the host network.
 
 use super::{
-    PolicyChange, random_id, read_overview, sqlite_error,
-    users::{self, Actor},
-    valid_id,
+    Catalog, Page, PageRequest,
+    policy::{Edit, PolicyEdit, Recorded, require_capacity, rows},
+    sqlite_error,
 };
 use crate::access::{
-    PolicyData,
+    AddressId, Id, MAX_USERS, Name, PoolId, PrefixId, Revision, UserId,
+    presets::PoolPreset,
     routing::{
         self as model, AddressFamily, AddressRecord, PoolRecord, PrefixRecord, ResourceState,
-        RoutePermission, RoutingData, RoutingEntity,
+        RoutePermission, RoutingData,
     },
 };
-use rusqlite::{Connection, params};
-use std::{
-    collections::{HashMap, HashSet},
-    io,
-    path::Path,
-};
+use crate::manage::{contract, views::Entity};
+use rusqlite::{Connection, OptionalExtension, Params, ToSql, params};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use std::{collections::HashMap, io, net::IpAddr, path::Path};
 
-/// Add routing objects after v4, preserving existing policies and explicit legacy grants.
 pub(super) fn create_schema(connection: &Connection) -> io::Result<()> {
     connection.execute_batch("CREATE TABLE routing_prefixes(id TEXT PRIMARY KEY NOT NULL CHECK(length(id)=22),name TEXT NOT NULL CHECK(length(name) BETWEEN 1 AND 128),cidr TEXT NOT NULL UNIQUE,retired INTEGER NOT NULL CHECK(retired IN(0,1)),revision INTEGER NOT NULL CHECK(revision>=1)) STRICT;
     CREATE TABLE routing_addresses(id TEXT PRIMARY KEY NOT NULL CHECK(length(id)=22),name TEXT NOT NULL CHECK(length(name) BETWEEN 1 AND 128),address TEXT NOT NULL UNIQUE,prefix_id TEXT REFERENCES routing_prefixes(id) ON DELETE RESTRICT,state TEXT NOT NULL CHECK(state IN('active','draining','retired')),revision INTEGER NOT NULL CHECK(revision>=1)) STRICT;
     CREATE TABLE routing_pools(id TEXT PRIMARY KEY NOT NULL CHECK(length(id)=22),name TEXT NOT NULL CHECK(length(name) BETWEEN 1 AND 128),family TEXT NOT NULL CHECK(family IN('v4','v6')),state TEXT NOT NULL CHECK(state IN('active','draining','retired')),revision INTEGER NOT NULL CHECK(revision>=1)) STRICT;
     CREATE TABLE routing_pool_members(pool_id TEXT NOT NULL REFERENCES routing_pools(id) ON DELETE RESTRICT,address_id TEXT NOT NULL REFERENCES routing_addresses(id) ON DELETE RESTRICT,PRIMARY KEY(pool_id,address_id)) STRICT;
     CREATE TABLE routing_permissions(user_id TEXT PRIMARY KEY NOT NULL REFERENCES proxy_users(id) ON DELETE RESTRICT,legacy_allowed INTEGER NOT NULL CHECK(legacy_allowed IN(0,1))) STRICT;
-    INSERT INTO routing_permissions SELECT id,1 FROM proxy_users;
     CREATE TABLE routing_exit_grants(user_id TEXT NOT NULL REFERENCES routing_permissions(user_id) ON DELETE RESTRICT,address_id TEXT NOT NULL REFERENCES routing_addresses(id) ON DELETE RESTRICT,PRIMARY KEY(user_id,address_id)) STRICT;
-    CREATE TABLE routing_pool_grants(user_id TEXT NOT NULL REFERENCES routing_permissions(user_id) ON DELETE RESTRICT,pool_id TEXT NOT NULL REFERENCES routing_pools(id) ON DELETE RESTRICT,PRIMARY KEY(user_id,pool_id)) STRICT;
-    CREATE TABLE routing_audit(sequence INTEGER PRIMARY KEY,entry TEXT NOT NULL CHECK(entry IN('local_management','node_management')),administrator_id TEXT REFERENCES administrators(id) ON DELETE RESTRICT,controller_node_id TEXT REFERENCES peers(node_id) ON DELETE RESTRICT,controller_epoch INTEGER CHECK(controller_epoch>=1),command_id INTEGER CHECK(command_id>=1),source_administrator_id TEXT,action TEXT NOT NULL CHECK(action IN('create_prefix','retire_prefix','create_address','set_address_state','create_pool','set_pool_state','add_pool_member','remove_pool_member','set_route_permission')),resource_id TEXT NOT NULL CHECK(length(resource_id)=22),policy_revision INTEGER NOT NULL CHECK(policy_revision>=1),CHECK((entry='local_management' AND administrator_id IS NOT NULL AND controller_node_id IS NULL AND controller_epoch IS NULL AND command_id IS NULL AND source_administrator_id IS NULL) OR (entry='node_management' AND administrator_id IS NULL AND controller_node_id IS NOT NULL AND controller_epoch IS NOT NULL AND command_id IS NOT NULL AND source_administrator_id IS NOT NULL AND length(source_administrator_id)=22))) STRICT;")
+    CREATE TABLE routing_pool_grants(user_id TEXT NOT NULL REFERENCES routing_permissions(user_id) ON DELETE RESTRICT,pool_id TEXT NOT NULL REFERENCES routing_pools(id) ON DELETE RESTRICT,PRIMARY KEY(user_id,pool_id)) STRICT;")
     .map_err(|error|sqlite_error("cannot create finite routing schema",error))
 }
 
-/// Read non-secret routing in one bounded snapshot. Schema<5 requires explicit migration.
-/// This blocks on SQLite and belongs on the existing management blocking executor.
-pub(in crate::manage) fn routing_data(directory: &Path) -> io::Result<(u64, RoutingData)> {
-    let mut connection = super::peers::open_existing(directory, false)?;
-    let transaction = connection
-        .transaction()
-        .map_err(|error| sqlite_error("cannot inspect finite routing", error))?;
-    let result = data_in(&transaction)?;
-    transaction
-        .commit()
-        .map_err(|error| sqlite_error("cannot finish finite routing inspection", error))?;
-    Ok(result)
+/// A list only needs the membership count. Loading the member IDs is a separate query.
+#[derive(Deserialize)]
+pub(in crate::manage) struct PoolSummary {
+    #[serde(flatten)]
+    pub(in crate::manage) pool: PoolRecord,
+    pub(in crate::manage) member_count: usize,
 }
 
-/// Validate bounded routing and its actual user set in the caller's snapshot.
-pub(super) fn data_in(connection: &Connection) -> io::Result<(u64, RoutingData)> {
-    if read_overview(connection)?.schema_version < 5 {
+impl Catalog<'_> {
+    pub(in crate::manage) fn prefixes(
+        self,
+        page: PageRequest<PrefixId>,
+    ) -> io::Result<Page<PrefixRecord>> {
+        self.versioned(|db, revision| {
+            let rows = select::<PrefixRecord>(
+                db,
+                "SELECT * FROM routing_prefixes WHERE id > ?1 ORDER BY id LIMIT ?2",
+                params![page.start(), page.fetch_limit()],
+            )?;
+            for prefix in &rows {
+                check_revision(prefix.revision, revision)?;
+            }
+            Ok(page.finish(revision, rows, |prefix| &prefix.id))
+        })
+    }
+
+    pub(in crate::manage) fn addresses(
+        self,
+        page: PageRequest<AddressId>,
+    ) -> io::Result<Page<AddressRecord>> {
+        self.versioned(|db, revision| {
+            let rows = select::<AddressRecord>(
+                db,
+                "SELECT * FROM routing_addresses WHERE id > ?1 ORDER BY id LIMIT ?2",
+                params![page.start(), page.fetch_limit()],
+            )?;
+            for address in &rows {
+                check_address(address, revision)?;
+            }
+            Ok(page.finish(revision, rows, |address| &address.id))
+        })
+    }
+
+    pub(in crate::manage) fn address(
+        self,
+        id: &AddressId,
+    ) -> io::Result<(Revision, AddressRecord)> {
+        self.versioned(|db, revision| {
+            let address = resource(db, id)?;
+            check_address(&address, revision)?;
+            Ok((revision, address))
+        })
+    }
+
+    pub(in crate::manage) fn pools(
+        self,
+        page: PageRequest<PoolId>,
+    ) -> io::Result<Page<PoolSummary, PoolId>> {
+        self.versioned(|db, revision| {
+            let rows = select::<PoolSummary>(
+                db,
+                "SELECT p.*, count(m.address_id) AS member_count FROM routing_pools p
+                     LEFT JOIN routing_pool_members m ON m.pool_id = p.id
+                     WHERE p.id > ?1 GROUP BY p.id ORDER BY p.id LIMIT ?2",
+                params![page.start(), page.fetch_limit()],
+            )?;
+            for summary in &rows {
+                check_revision(summary.pool.revision, revision)?;
+                if summary.member_count > model::MAX_ADDRESSES {
+                    return Err(corrupt());
+                }
+            }
+            Ok(page.finish(revision, rows, |entry| &entry.pool.id))
+        })
+    }
+
+    pub(in crate::manage) fn pool_members(
+        self,
+        id: &PoolId,
+        page: PageRequest<AddressId>,
+    ) -> io::Result<Page<AddressId, AddressId>> {
+        self.versioned(|db, revision| {
+            // An empty page (including a cursor beyond the end) still names an existing pool.
+            let pool = resource(db, id)?;
+            check_revision(pool.revision, revision)?;
+            let ids = select(
+                db,
+                "SELECT address_id FROM routing_pool_members
+                 WHERE pool_id=?1 AND address_id>?2 ORDER BY address_id LIMIT ?3",
+                params![id, page.start(), page.fetch_limit()],
+            )?;
+            Ok(page.finish(revision, ids, |id| id))
+        })
+    }
+
+    pub(in crate::manage) fn route_permission(
+        self,
+        user: &UserId,
+    ) -> io::Result<(Revision, RoutePermission)> {
+        self.versioned(|db, revision| {
+            let mut permission = db
+                .query_row(
+                    "SELECT p.user_id, p.legacy_allowed
+                     FROM proxy_users u LEFT JOIN routing_permissions p ON p.user_id=u.id
+                     WHERE u.id=?1",
+                    [user],
+                    read_permission,
+                )
+                .optional()
+                .map_err(|error| sqlite_error("cannot read route permission", error))?
+                .ok_or_else(missing)?;
+            permission.exits = grants(db, user)?;
+            permission.pools = grants(db, user)?;
+            Ok((revision, permission))
+        })
+    }
+}
+
+fn check_revision(revision: Revision, current: Revision) -> io::Result<()> {
+    if revision > current {
         return Err(corrupt());
     }
-    let revision = users::read_state(connection)?.0;
-    let data = read(connection)?;
-    let users = {
-        let mut statement = connection
-            .prepare("SELECT id FROM proxy_users LIMIT 1025")
-            .map_err(|error| sqlite_error("cannot inspect route owners", error))?;
-        let rows = statement
-            .query_map([], |row| row.get::<_, String>(0))
-            .map_err(|error| sqlite_error("cannot query route owners", error))?;
-        rows.collect::<Result<Vec<_>, _>>()
-            .map_err(|error| sqlite_error("cannot read route owners", error))?
-    };
-    if users.len() > crate::access::MAX_USERS {
+    Ok(())
+}
+
+fn check_address(address: &AddressRecord, revision: Revision) -> io::Result<()> {
+    if !model::valid_ip(address.ip) {
         return Err(corrupt());
     }
-    model::validate(&data, &users.iter().map(String::as_str).collect(), revision)?;
-    Ok((revision, data))
+    check_revision(address.revision, revision)
+}
+
+fn read_permission(row: &rusqlite::Row<'_>) -> rusqlite::Result<RoutePermission> {
+    Ok(RoutePermission {
+        user_id: row.get(0)?,
+        legacy_allowed: super::read_bool(row, 1)?,
+        exits: Vec::new(),
+        pools: Vec::new(),
+    })
+}
+
+/// Health needs the complete inventory and validated relationships.
+pub(in crate::manage) fn routing_data(directory: &Path) -> io::Result<(Revision, RoutingData)> {
+    Catalog::local(directory).versioned(|connection, revision| {
+        let data = read(connection)?;
+        let users = select::<UserId>(
+            connection,
+            "SELECT id FROM proxy_users LIMIT ?1",
+            [MAX_USERS + 1],
+        )?;
+        if users.len() > MAX_USERS {
+            return Err(corrupt());
+        }
+        model::validate(&data, &users.iter().collect(), revision)?;
+        Ok((revision, data))
+    })
 }
 
 /// Caller supplies a read/write transaction; all relationship joins stay in this snapshot.
 pub(super) fn read(connection: &Connection) -> io::Result<RoutingData> {
-    let prefixes = collect(
+    let prefixes = select::<PrefixRecord>(
         connection,
-        "SELECT id,name,cidr,retired,revision FROM routing_prefixes ORDER BY id LIMIT 257",
-        serde_rusqlite::from_row_with_columns::<PrefixRecord>,
+        "SELECT id,name,cidr,retired,revision FROM routing_prefixes ORDER BY id LIMIT ?1",
+        [model::MAX_PREFIXES + 1],
     )?;
-    let addresses = collect(
+    let addresses = select::<AddressRecord>(
         connection,
-        "SELECT id,name,address,prefix_id,state,revision FROM routing_addresses ORDER BY id LIMIT 1025",
-        serde_rusqlite::from_row_with_columns::<AddressRecord>,
+        "SELECT id,name,address,prefix_id,state,revision FROM routing_addresses ORDER BY id LIMIT ?1",
+        [model::MAX_ADDRESSES + 1],
     )?;
-    let mut pools = collect(
+    let mut pools = select::<PoolRecord>(
         connection,
-        "SELECT id,name,family,state,revision FROM routing_pools ORDER BY id LIMIT 129",
-        serde_rusqlite::from_row_with_columns::<PoolRecord>,
+        "SELECT id,name,family,state,revision FROM routing_pools ORDER BY id LIMIT ?1",
+        [model::MAX_POOLS + 1],
     )?;
     if prefixes.len() > model::MAX_PREFIXES
         || addresses.len() > model::MAX_ADDRESSES
@@ -97,80 +213,37 @@ pub(super) fn read(connection: &Connection) -> io::Result<RoutingData> {
     {
         return Err(corrupt());
     }
-    // One bounded cold-path index avoids scanning every pool for every member.
-    // Duplicate parent identities are errors, never silently overwritten keys.
-    let mut pool_indices = HashMap::with_capacity(pools.len());
-    for (index, pool) in pools.iter().enumerate() {
-        if pool_indices.insert(pool.id.clone(), index).is_some() {
-            return Err(corrupt());
-        }
-    }
-    let members = collect(
+    load_links(
         connection,
-        "SELECT pool_id,address_id FROM routing_pool_members ORDER BY pool_id,address_id LIMIT 8193",
-        |row, _| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+        "SELECT pool_id,address_id FROM routing_pool_members ORDER BY pool_id,address_id LIMIT ?1",
+        model::MAX_MEMBERS,
+        &mut pools,
+        |pool| (&pool.id, &mut pool.members),
     )?;
-    if members.len() > model::MAX_MEMBERS {
+    let mut permissions = rows(
+        connection,
+        "SELECT user_id,legacy_allowed FROM routing_permissions ORDER BY user_id LIMIT ?1",
+        [MAX_USERS + 1],
+        read_permission,
+    )?;
+    if permissions.len() > MAX_USERS {
         return Err(corrupt());
     }
-    for (pool, address) in members {
-        let index = *pool_indices.get(&pool).ok_or_else(corrupt)?;
-        pools
-            .get_mut(index)
-            .ok_or_else(corrupt)?
-            .members
-            .push(address);
-    }
-    let mut permissions = collect(
+    let grant_limit = MAX_USERS * model::MAX_GRANTS;
+    load_links(
         connection,
-        "SELECT user_id,legacy_allowed FROM routing_permissions ORDER BY user_id LIMIT 1025",
-        |row, _| {
-            Ok(RoutePermission {
-                user_id: row.get(0)?,
-                legacy_allowed: users::read_bool(row, 1)?,
-                exits: Vec::new(),
-                pools: Vec::new(),
-            })
-        },
+        "SELECT user_id,address_id FROM routing_exit_grants ORDER BY user_id,address_id LIMIT ?1",
+        grant_limit,
+        &mut permissions,
+        |p| (&p.user_id, &mut p.exits),
     )?;
-    if permissions.len() > crate::access::MAX_USERS {
-        return Err(corrupt());
-    }
-    let mut permission_indices = HashMap::with_capacity(permissions.len());
-    for (index, permission) in permissions.iter().enumerate() {
-        if permission_indices
-            .insert(permission.user_id.clone(), index)
-            .is_some()
-        {
-            return Err(corrupt());
-        }
-    }
-    for (sql, is_exit) in [
-        (
-            "SELECT user_id,address_id FROM routing_exit_grants ORDER BY user_id,address_id LIMIT 32769",
-            true,
-        ),
-        (
-            "SELECT user_id,pool_id FROM routing_pool_grants ORDER BY user_id,pool_id LIMIT 32769",
-            false,
-        ),
-    ] {
-        let grants = collect(connection, sql, |row, _| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        })?;
-        if grants.len() > crate::access::MAX_USERS * model::MAX_GRANTS {
-            return Err(corrupt());
-        }
-        for (user, id) in grants {
-            let index = *permission_indices.get(&user).ok_or_else(corrupt)?;
-            let permission = permissions.get_mut(index).ok_or_else(corrupt)?;
-            if is_exit {
-                permission.exits.push(id);
-            } else {
-                permission.pools.push(id);
-            }
-        }
-    }
+    load_links(
+        connection,
+        "SELECT user_id,pool_id FROM routing_pool_grants ORDER BY user_id,pool_id LIMIT ?1",
+        grant_limit,
+        &mut permissions,
+        |p| (&p.user_id, &mut p.pools),
+    )?;
     Ok(RoutingData {
         prefixes,
         addresses,
@@ -178,358 +251,481 @@ pub(super) fn read(connection: &Connection) -> io::Result<RoutingData> {
         permissions,
     })
 }
-fn collect<T>(
+
+/// A membership or a grant has one parent and one typed list of children.
+/// Index the destination lists directly so loading needs no row-index lookups.
+fn load_links<T, P, C>(
+    db: &Connection,
+    sql: &str,
+    limit: usize,
+    parents: &mut [T],
+    fields: impl Fn(&mut T) -> (&Id<P>, &mut Vec<Id<C>>),
+) -> io::Result<()> {
+    let mut lists = HashMap::with_capacity(parents.len());
+    for parent in parents {
+        let (id, children) = fields(parent);
+        if lists.insert(id, children).is_some() {
+            return Err(corrupt());
+        }
+    }
+    let mut statement = db
+        .prepare(sql)
+        .map_err(|error| sqlite_error("cannot prepare routing links", error))?;
+    let links = statement
+        .query_map([limit + 1], |row| {
+            Ok((row.get::<_, Id<P>>(0)?, row.get::<_, Id<C>>(1)?))
+        })
+        .map_err(|error| sqlite_error("cannot query routing links", error))?;
+    for (index, link) in links.enumerate() {
+        if index == limit {
+            return Err(corrupt());
+        }
+        let (parent, child) =
+            link.map_err(|error| sqlite_error("cannot read routing link", error))?;
+        lists.get_mut(&parent).ok_or_else(corrupt)?.push(child);
+    }
+    Ok(())
+}
+
+/// Only addresses and pools can be granted. New grants select a live target
+/// in the insert itself. Reads retain old grants after retirement.
+trait GrantTarget {
+    const LIST: &'static str;
+    const CLEAR: &'static str;
+    const INSERT: &'static str;
+}
+
+impl GrantTarget for AddressRecord {
+    const LIST: &'static str = "SELECT address_id FROM routing_exit_grants
+        WHERE user_id=?1 ORDER BY address_id LIMIT ?2";
+    const CLEAR: &'static str = "DELETE FROM routing_exit_grants WHERE user_id=?1";
+    const INSERT: &'static str = "INSERT INTO routing_exit_grants
+        SELECT ?1, id FROM routing_addresses WHERE id=?2 AND state<>'retired'";
+}
+
+impl GrantTarget for PoolRecord {
+    const LIST: &'static str = "SELECT pool_id FROM routing_pool_grants
+        WHERE user_id=?1 ORDER BY pool_id LIMIT ?2";
+    const CLEAR: &'static str = "DELETE FROM routing_pool_grants WHERE user_id=?1";
+    const INSERT: &'static str = "INSERT INTO routing_pool_grants
+        SELECT ?1, id FROM routing_pools WHERE id=?2 AND state<>'retired'";
+}
+
+fn grants<T: GrantTarget>(db: &Connection, user: &UserId) -> io::Result<Vec<Id<T>>> {
+    let ids = select(db, T::LIST, params![user, model::MAX_GRANTS + 1])?;
+    if ids.len() > model::MAX_GRANTS {
+        return Err(corrupt());
+    }
+    Ok(ids)
+}
+
+fn select<T: DeserializeOwned>(
     connection: &Connection,
     sql: &str,
-    mut read: impl FnMut(&rusqlite::Row<'_>, &[String]) -> Result<T, serde_rusqlite::Error>,
+    parameters: impl Params,
 ) -> io::Result<Vec<T>> {
     let mut statement = connection
         .prepare(sql)
         .map_err(|error| sqlite_error("cannot prepare finite routing inspection", error))?;
-    let columns = serde_rusqlite::columns_from_statement(&statement);
     let rows = statement
-        .query_and_then([], |row| read(row, &columns))
+        .query(parameters)
         .map_err(|error| sqlite_error("cannot query finite routing", error))?;
-    rows.collect::<Result<Vec<_>, _>>()
+    serde_rusqlite::from_rows(rows)
+        .collect::<Result<Vec<_>, _>>()
         .map_err(|error| sqlite_error("cannot read finite routing", error))
 }
 
-/// Change only a typed catalog object; the caller validates and commits the whole policy.
-pub(super) fn mutate(
-    policy: &mut PolicyData,
-    change: PolicyChange,
-) -> io::Result<(RoutingEntity, &'static str)> {
-    let next = policy
-        .revision
-        .checked_add(1)
-        .filter(|next| *next <= i64::MAX as u64)
-        .ok_or_else(corrupt)?;
-    let data = &mut policy.routing;
-    match change {
-        PolicyChange::CreatePrefix { name, cidr } => {
-            name_valid(&name)?;
-            if data.prefixes.len() >= model::MAX_PREFIXES {
-                return Err(capacity());
+#[derive(Clone, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub(in crate::manage) enum RoutingMutation {
+    CreatePrefix {
+        name: Name,
+        #[serde(
+            serialize_with = "serde_with::As::<serde_with::DisplayFromStr>::serialize",
+            deserialize_with = "deserialize_cidr"
+        )]
+        #[schema(schema_with = contract::routing_cidr)]
+        cidr: cidr::IpCidr,
+    },
+    RetirePrefix {
+        id: PrefixId,
+    },
+    CreateAddress {
+        name: Name,
+        #[schema(schema_with = contract::routing_ip)]
+        ip: IpAddr,
+        prefix_id: Option<PrefixId>,
+    },
+    SetAddressState {
+        id: AddressId,
+        state: ResourceState,
+    },
+    CreatePool {
+        name: Name,
+        family: AddressFamily,
+    },
+    SetPoolState {
+        id: PoolId,
+        state: ResourceState,
+    },
+    AddPoolMember {
+        pool_id: PoolId,
+        address_id: AddressId,
+    },
+    RemovePoolMember {
+        pool_id: PoolId,
+        address_id: AddressId,
+    },
+    SetRoutePermission {
+        #[serde(deserialize_with = "crate::manage::views::object")]
+        permission: RoutePermission,
+    },
+}
+fn deserialize_cidr<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<cidr::IpCidr, D::Error> {
+    let text = String::deserialize(deserializer)?;
+    text.parse::<cidr::IpCidr>()
+        .ok()
+        // Accept explicit host masks as well as Display’s bare host form.
+        .filter(|value| value.to_string() == text || format!("{value:#}") == text)
+        .ok_or_else(|| serde::de::Error::custom("canonical IP prefix required"))
+}
+
+impl PolicyEdit for RoutingMutation {
+    type Output = Entity;
+
+    fn apply(self, edit: Edit<'_>) -> io::Result<Recorded<Self::Output>> {
+        let db = edit.connection;
+        let revision = edit.revision;
+        let (entity, action) = match self {
+            Self::CreatePrefix { name, cidr } => {
+                require_capacity(
+                    db,
+                    "SELECT count(*) FROM routing_prefixes",
+                    model::MAX_PREFIXES,
+                )?;
+                require_unused(
+                    db,
+                    "SELECT EXISTS(SELECT 1 FROM routing_prefixes WHERE cidr=?1)",
+                    &cidr.to_string(),
+                )?;
+                let prefix = PrefixRecord {
+                    id: Id::random()?,
+                    name,
+                    cidr,
+                    retired: false,
+                    revision,
+                };
+                prefix.save(db)?;
+                (Entity::Prefix(prefix.into()), "create_prefix")
             }
-            if data.prefixes.iter().any(|entry| entry.cidr == cidr) {
-                return Err(conflict());
-            }
-            let entry = PrefixRecord {
-                id: random_id()?,
-                name,
-                cidr,
-                retired: false,
-                revision: next,
-            };
-            data.prefixes.push(entry.clone());
-            Ok((RoutingEntity::Prefix(entry), "create_prefix"))
-        }
-        PolicyChange::RetirePrefix { id } => {
-            id_valid(&id)?;
-            if data.addresses.iter().any(|entry| {
-                entry.prefix_id.as_deref() == Some(&id) && entry.state != ResourceState::Retired
-            }) {
-                return Err(conflict());
-            }
-            let entry = data
-                .prefixes
-                .iter_mut()
-                .find(|entry| entry.id == id)
-                .ok_or_else(missing)?;
-            if entry.retired {
-                return Err(conflict());
-            }
-            entry.retired = true;
-            entry.revision = next;
-            Ok((RoutingEntity::Prefix(entry.clone()), "retire_prefix"))
-        }
-        PolicyChange::CreateAddress {
-            name,
-            ip,
-            prefix_id,
-        } => {
-            name_valid(&name)?;
-            if !model::valid_ip(ip) {
-                return Err(input());
-            }
-            if data.addresses.len() >= model::MAX_ADDRESSES {
-                return Err(capacity());
-            }
-            if data.addresses.iter().any(|entry| entry.ip == ip) {
-                return Err(conflict());
-            }
-            if let Some(id) = &prefix_id {
-                id_valid(id)?;
-                let prefix = data
-                    .prefixes
-                    .iter()
-                    .find(|entry| &entry.id == id)
-                    .ok_or_else(missing)?;
-                if prefix.retired || !prefix.cidr.contains(&ip) {
-                    return Err(input());
+            Self::RetirePrefix { id } => {
+                let mut prefix = resource(db, &id)?;
+                if prefix.retired {
+                    return Err(conflict());
                 }
+                require_unused(
+                    db,
+                    "SELECT EXISTS(SELECT 1 FROM routing_addresses WHERE prefix_id=?1 AND state <> 'retired')",
+                    &id,
+                )?;
+                prefix.retired = true;
+                prefix.revision = revision;
+                prefix.save(db)?;
+                (Entity::Prefix(prefix.into()), "retire_prefix")
             }
-            let entry = AddressRecord {
-                id: random_id()?,
+            Self::CreateAddress {
                 name,
                 ip,
                 prefix_id,
-                state: ResourceState::Active,
-                revision: next,
-            };
-            data.addresses.push(entry.clone());
-            Ok((RoutingEntity::Address(entry), "create_address"))
-        }
-        PolicyChange::SetAddressState { id, state } => {
-            id_valid(&id)?;
-            let entry = data
-                .addresses
-                .iter_mut()
-                .find(|entry| entry.id == id)
-                .ok_or_else(missing)?;
-            if entry.state == ResourceState::Retired {
-                return Err(conflict());
+            } => {
+                if !model::valid_ip(ip) {
+                    return Err(input());
+                }
+                require_capacity(
+                    db,
+                    "SELECT count(*) FROM routing_addresses",
+                    model::MAX_ADDRESSES,
+                )?;
+                require_unused(
+                    db,
+                    "SELECT EXISTS(SELECT 1 FROM routing_addresses WHERE address=?1)",
+                    &ip.to_string(),
+                )?;
+                if let Some(id) = &prefix_id {
+                    let prefix = resource(db, id)?;
+                    if prefix.retired || !prefix.cidr.contains(&ip) {
+                        return Err(input());
+                    }
+                }
+                let address = AddressRecord {
+                    id: Id::random()?,
+                    name,
+                    ip,
+                    prefix_id,
+                    state: ResourceState::Active,
+                    revision,
+                };
+                address.save(db)?;
+                (Entity::Address(address.into()), "create_address")
             }
-            entry.state = state;
-            entry.revision = next;
-            Ok((RoutingEntity::Address(entry.clone()), "set_address_state"))
-        }
-        PolicyChange::CreatePool { name, family } => {
-            name_valid(&name)?;
-            if data.pools.len() >= model::MAX_POOLS {
-                return Err(capacity());
+            Self::SetAddressState { id, state } => {
+                let mut address = resource(db, &id)?;
+                if address.state == ResourceState::Retired {
+                    return Err(conflict());
+                }
+                address.state = state;
+                address.revision = revision;
+                address.save(db)?;
+                (Entity::Address(address.into()), "set_address_state")
             }
-            let entry = PoolRecord {
-                id: random_id()?,
-                name,
-                family,
-                members: Vec::new(),
-                state: ResourceState::Active,
-                revision: next,
-            };
-            data.pools.push(entry.clone());
-            Ok((RoutingEntity::Pool(entry), "create_pool"))
-        }
-        PolicyChange::SetPoolState { id, state } => {
-            id_valid(&id)?;
-            let entry = data
-                .pools
-                .iter_mut()
-                .find(|entry| entry.id == id)
-                .ok_or_else(missing)?;
-            if entry.state == ResourceState::Retired {
-                return Err(conflict());
+            Self::CreatePool { name, family } => {
+                require_capacity(db, "SELECT count(*) FROM routing_pools", model::MAX_POOLS)?;
+                let pool = PoolRecord {
+                    id: Id::random()?,
+                    name,
+                    family,
+                    members: Vec::new(),
+                    state: ResourceState::Active,
+                    revision,
+                };
+                pool.insert(db)?;
+                (Entity::Pool(pool.into()), "create_pool")
             }
-            entry.state = state;
-            entry.revision = next;
-            Ok((RoutingEntity::Pool(entry.clone()), "set_pool_state"))
-        }
-        PolicyChange::AddPoolMember {
-            pool_id,
-            address_id,
-        } => {
-            id_valid(&pool_id)?;
-            id_valid(&address_id)?;
-            if data
-                .pools
-                .iter()
-                .map(|entry| entry.members.len())
-                .sum::<usize>()
-                >= model::MAX_MEMBERS
-            {
-                return Err(capacity());
+            Self::SetPoolState { id, state } => {
+                let mut pool = editable_pool(db, &id)?;
+                pool.state = state;
+                (save_pool(db, pool, revision)?, "set_pool_state")
             }
-            let address = data
-                .addresses
-                .iter()
-                .find(|entry| entry.id == address_id)
-                .ok_or_else(missing)?;
-            let pool = data
-                .pools
-                .iter_mut()
-                .find(|entry| entry.id == pool_id)
-                .ok_or_else(missing)?;
-            if pool.state == ResourceState::Retired
-                || address.state == ResourceState::Retired
-                || pool.family != AddressFamily::of(address.ip)
-            {
-                return Err(input());
+            Self::AddPoolMember {
+                pool_id,
+                address_id,
+            } => {
+                require_capacity(
+                    db,
+                    "SELECT count(*) FROM routing_pool_members",
+                    model::MAX_MEMBERS,
+                )?;
+                let address = resource(db, &address_id)?;
+                let pool = resource(db, &pool_id)?;
+                if pool.state == ResourceState::Retired
+                    || address.state == ResourceState::Retired
+                    || pool.family != AddressFamily::of(address.ip)
+                {
+                    return Err(input());
+                }
+                insert_member(db, &pool_id, &address_id)?;
+                (save_pool(db, pool, revision)?, "add_pool_member")
             }
-            if pool.members.contains(&address_id) {
-                return Err(conflict());
+            Self::RemovePoolMember {
+                pool_id,
+                address_id,
+            } => {
+                let pool = editable_pool(db, &pool_id)?;
+                let removed = db
+                    .execute(
+                        "DELETE FROM routing_pool_members WHERE pool_id=?1 AND address_id=?2",
+                        params![pool_id, address_id],
+                    )
+                    .map_err(|error| sqlite_error("cannot remove pool member", error))?;
+                if removed == 0 {
+                    return Err(missing());
+                }
+                (save_pool(db, pool, revision)?, "remove_pool_member")
             }
-            pool.members.push(address_id);
-            pool.revision = next;
-            Ok((RoutingEntity::Pool(pool.clone()), "add_pool_member"))
-        }
-        PolicyChange::RemovePoolMember {
-            pool_id,
-            address_id,
-        } => {
-            id_valid(&pool_id)?;
-            id_valid(&address_id)?;
-            let pool = data
-                .pools
-                .iter_mut()
-                .find(|entry| entry.id == pool_id)
-                .ok_or_else(missing)?;
-            if pool.state == ResourceState::Retired {
-                return Err(conflict());
+            Self::SetRoutePermission { permission } => {
+                write_permission(db, &permission)?;
+                (Entity::Permission(permission), "set_route_permission")
             }
-            let index = pool
-                .members
-                .iter()
-                .position(|id| id == &address_id)
-                .ok_or_else(missing)?;
-            pool.members.remove(index);
-            pool.revision = next;
-            Ok((RoutingEntity::Pool(pool.clone()), "remove_pool_member"))
-        }
-        PolicyChange::SetRoutePermission(permission) => {
-            id_valid(&permission.user_id)?;
-            if !policy
-                .users
-                .iter()
-                .any(|user| user.id == permission.user_id && !user.deleted)
-            {
-                return Err(missing());
-            }
-            if permission.exits.len() > model::MAX_GRANTS
-                || permission.pools.len() > model::MAX_GRANTS
-                || permission.exits.iter().collect::<HashSet<_>>().len() != permission.exits.len()
-                || permission.pools.iter().collect::<HashSet<_>>().len() != permission.pools.len()
-            {
-                return Err(input());
-            }
-            if permission.exits.iter().any(|id| {
-                !data
-                    .addresses
-                    .iter()
-                    .any(|entry| &entry.id == id && entry.state != ResourceState::Retired)
-            }) || permission.pools.iter().any(|id| {
-                !data
-                    .pools
-                    .iter()
-                    .any(|entry| &entry.id == id && entry.state != ResourceState::Retired)
-            }) {
-                return Err(input());
-            }
-            let entry = data
-                .permissions
-                .iter_mut()
-                .find(|entry| entry.user_id == permission.user_id)
-                .ok_or_else(corrupt)?;
-            *entry = permission.clone();
-            Ok((
-                RoutingEntity::Permission(permission),
-                "set_route_permission",
-            ))
-        }
-        _ => Err(input()),
+        };
+        let resource: &str = match &entity {
+            Entity::Prefix(entry) => &entry.id,
+            Entity::Address(entry) => &entry.id,
+            Entity::Pool(entry) => &entry.id,
+            Entity::Permission(entry) => &entry.user_id,
+        };
+        Ok(edit.record(action, Some(resource))?.with(entity))
     }
 }
 
-/// Persist only the changed metadata, never deleting resource tombstones.
-pub(super) fn write_entity(connection: &Connection, entity: &RoutingEntity) -> io::Result<()> {
-    match entity {
-        RoutingEntity::Prefix(entry) => {
-            connection.execute("INSERT INTO routing_prefixes VALUES(?1,?2,?3,?4,?5) ON CONFLICT(id) DO UPDATE SET retired=excluded.retired,revision=excluded.revision",params![entry.id,entry.name,entry.cidr.to_string(),entry.retired,number(entry.revision)?]).map_err(|error|sqlite_error("cannot save prefix asset",error))?;
-        }
-        RoutingEntity::Address(entry) => {
-            connection.execute("INSERT INTO routing_addresses VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(id) DO UPDATE SET state=excluded.state,revision=excluded.revision",params![entry.id,entry.name,entry.ip.to_string(),entry.prefix_id,entry.state.as_str(),number(entry.revision)?]).map_err(|error|sqlite_error("cannot save concrete address asset",error))?;
-        }
-        RoutingEntity::Pool(entry) => {
-            connection.execute("INSERT INTO routing_pools VALUES(?1,?2,?3,?4,?5) ON CONFLICT(id) DO UPDATE SET state=excluded.state,revision=excluded.revision",params![entry.id,entry.name,entry.family.as_str(),entry.state.as_str(),number(entry.revision)?]).map_err(|error|sqlite_error("cannot save finite pool",error))?;
-            connection
-                .execute(
-                    "DELETE FROM routing_pool_members WHERE pool_id=?1",
-                    [&entry.id],
-                )
-                .map_err(|error| sqlite_error("cannot replace finite pool members", error))?;
-            for id in &entry.members {
-                connection
-                    .execute(
-                        "INSERT INTO routing_pool_members VALUES(?1,?2)",
-                        params![entry.id, id],
-                    )
-                    .map_err(|error| sqlite_error("cannot save finite pool member", error))?;
-            }
-        }
-        RoutingEntity::Permission(entry) => write_permission(connection, entry)?,
+fn require_unused(db: &Connection, sql: &str, key: &impl ToSql) -> io::Result<()> {
+    let used: bool = db
+        .query_row(sql, [key], |row| row.get(0))
+        .map_err(|error| sqlite_error("cannot check routing asset", error))?;
+    if used { Err(conflict()) } else { Ok(()) }
+}
+
+/// The record selected by an ID fixes the lookup, including its table.
+trait Resource: DeserializeOwned {
+    const FIND: &'static str;
+}
+
+impl Resource for PrefixRecord {
+    const FIND: &'static str = "SELECT * FROM routing_prefixes WHERE id=?1";
+}
+
+impl Resource for AddressRecord {
+    const FIND: &'static str = "SELECT * FROM routing_addresses WHERE id=?1";
+}
+
+impl Resource for PoolRecord {
+    const FIND: &'static str = "SELECT * FROM routing_pools WHERE id=?1";
+}
+
+fn resource<T: Resource>(db: &Connection, id: &Id<T>) -> io::Result<T> {
+    let mut statement = db
+        .prepare(T::FIND)
+        .map_err(|error| sqlite_error("cannot prepare routing lookup", error))?;
+    let rows = statement
+        .query([id])
+        .map_err(|error| sqlite_error("cannot query routing asset", error))?;
+    serde_rusqlite::from_rows::<T>(rows)
+        .next()
+        .ok_or_else(missing)?
+        .map_err(|error| sqlite_error("cannot read routing asset", error))
+}
+
+pub(super) fn editable_pool(db: &Connection, id: &PoolId) -> io::Result<PoolRecord> {
+    let pool = resource(db, id)?;
+    if pool.state == ResourceState::Retired {
+        return Err(conflict());
+    }
+    Ok(pool)
+}
+
+fn insert_member(db: &Connection, pool: &PoolId, address: &AddressId) -> io::Result<()> {
+    let added = db
+        .execute(
+            "INSERT INTO routing_pool_members VALUES(?1,?2)
+             ON CONFLICT(pool_id,address_id) DO NOTHING",
+            params![pool, address],
+        )
+        .map_err(|error| sqlite_error("cannot save finite pool member", error))?;
+    if added == 0 {
+        return Err(conflict());
     }
     Ok(())
 }
-/// Every user, including deleted history, retains an explicit permission record.
-pub(super) fn write_permission(
-    connection: &Connection,
-    permission: &RoutePermission,
-) -> io::Result<()> {
-    connection.execute("INSERT INTO routing_permissions VALUES(?1,?2) ON CONFLICT(user_id) DO UPDATE SET legacy_allowed=excluded.legacy_allowed",params![permission.user_id,permission.legacy_allowed]).map_err(|error|sqlite_error("cannot save route permission",error))?;
-    for table in ["routing_exit_grants", "routing_pool_grants"] {
-        connection
-            .execute(
-                &format!("DELETE FROM {table} WHERE user_id=?1"),
-                [&permission.user_id],
-            )
-            .map_err(|error| sqlite_error("cannot replace finite route grants", error))?;
-    }
-    for (table, ids) in [
-        ("routing_exit_grants", &permission.exits),
-        ("routing_pool_grants", &permission.pools),
-    ] {
-        for id in ids {
-            connection
-                .execute(
-                    &format!("INSERT INTO {table} VALUES(?1,?2)"),
-                    params![permission.user_id, id],
-                )
-                .map_err(|error| sqlite_error("cannot save finite route grant", error))?;
-        }
-    }
-    Ok(())
-}
-/// Real local/remote actor identity; resource changes never invent a proxy user.
-pub(super) fn audit(
-    connection: &Connection,
-    actor: Actor<'_>,
-    action: &str,
-    entity: &RoutingEntity,
-    revision: u64,
-) -> io::Result<()> {
-    let id = match entity {
-        RoutingEntity::Prefix(entry) => &entry.id,
-        RoutingEntity::Address(entry) => &entry.id,
-        RoutingEntity::Pool(entry) => &entry.id,
-        RoutingEntity::Permission(entry) => &entry.user_id,
-    };
-    match actor {
-        Actor::Automation { .. } => return Err(io::Error::new(io::ErrorKind::PermissionDenied, "automation routing changes are not authorized")),
-        Actor::Local(administrator)=>connection.execute("INSERT INTO routing_audit(entry,administrator_id,action,resource_id,policy_revision) VALUES('local_management',?1,?2,?3,?4)",params![administrator,action,id,number(revision)?]),
-        Actor::Remote{node_id,epoch,command_id,source_administrator_id}=>connection.execute("INSERT INTO routing_audit(entry,controller_node_id,controller_epoch,command_id,source_administrator_id,action,resource_id,policy_revision) VALUES('node_management',?1,?2,?3,?4,?5,?6,?7)",params![node_id,number(epoch)?,number(command_id)?,source_administrator_id,action,id,number(revision)?]),
-    }.map_err(|error|sqlite_error("cannot audit finite routing change",error))?;
-    connection.execute("DELETE FROM routing_audit WHERE sequence IN(SELECT sequence FROM routing_audit ORDER BY sequence DESC LIMIT -1 OFFSET 16384)",[]).map_err(|error|sqlite_error("cannot retain bounded routing audit",error))?;
-    Ok(())
-}
-fn name_valid(name: &str) -> io::Result<()> {
-    if name.is_empty()
-        || name.len() > 128
-        || name.trim() != name
-        || name.chars().any(char::is_control)
-    {
-        Err(input())
-    } else {
+
+// Only state and revision can change after registration.
+impl PrefixRecord {
+    pub(super) fn save(&self, db: &Connection) -> io::Result<()> {
+        db.execute(
+            "INSERT INTO routing_prefixes VALUES(?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(id) DO UPDATE SET retired=excluded.retired, revision=excluded.revision",
+            params![
+                self.id,
+                self.name,
+                self.cidr.to_string(),
+                self.retired,
+                self.revision
+            ],
+        )
+        .map_err(|error| sqlite_error("cannot save prefix asset", error))?;
         Ok(())
     }
 }
-fn id_valid(id: &str) -> io::Result<()> {
-    if valid_id(id) { Ok(()) } else { Err(input()) }
+
+impl AddressRecord {
+    pub(super) fn save(&self, db: &Connection) -> io::Result<()> {
+        db.execute(
+            "INSERT INTO routing_addresses VALUES(?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(id) DO UPDATE SET state=excluded.state, revision=excluded.revision",
+            params![
+                self.id,
+                self.name,
+                self.ip.to_string(),
+                self.prefix_id,
+                self.state.as_str(),
+                self.revision
+            ],
+        )
+        .map_err(|error| sqlite_error("cannot save concrete address asset", error))?;
+        Ok(())
+    }
 }
-fn number(value: u64) -> io::Result<i64> {
-    i64::try_from(value)
-        .ok()
-        .filter(|value| *value > 0)
-        .ok_or_else(corrupt)
+
+impl PoolRecord {
+    /// New and recovered pools both start with a native preset. Only recovery
+    /// supplies members, already remapped to the destination address IDs.
+    pub(super) fn insert(&self, db: &Connection) -> io::Result<()> {
+        db.execute(
+            "INSERT INTO routing_pools VALUES(?1, ?2, ?3, ?4, ?5)",
+            params![
+                self.id,
+                self.name,
+                self.family.as_str(),
+                self.state.as_str(),
+                self.revision
+            ],
+        )
+        .map_err(|error| sqlite_error("cannot save finite pool", error))?;
+        for address in &self.members {
+            insert_member(db, &self.id, address)?;
+        }
+        super::presets::write_pool(db, &PoolPreset::native(self.id.clone()))
+    }
 }
+
+/// Membership lives in SQLite. Return its size after the edit without loading
+/// a second member list alongside the candidate compiled before commit.
+fn save_pool(db: &Connection, mut pool: PoolRecord, revision: Revision) -> io::Result<Entity> {
+    pool.revision = revision;
+    let member_count = db
+        .query_row(
+            "UPDATE routing_pools SET state=?1,revision=?2 WHERE id=?3
+             RETURNING (SELECT count(*) FROM routing_pool_members WHERE pool_id=?3)",
+            params![pool.state.as_str(), revision, pool.id],
+            |row| row.get(0),
+        )
+        .map_err(|error| sqlite_error("cannot update finite pool", error))?;
+    Ok(Entity::Pool(PoolSummary { pool, member_count }.into()))
+}
+
+/// Check the owner first. A rejected grant rolls back the whole replacement
+/// with the policy revision, including any earlier inserts in this edit.
+fn write_permission(db: &Connection, permission: &RoutePermission) -> io::Result<()> {
+    let changed = db
+        .execute(
+            "INSERT INTO routing_permissions
+             SELECT id, ?2 FROM proxy_users WHERE id=?1 AND deleted=0
+             ON CONFLICT(user_id) DO UPDATE SET legacy_allowed=excluded.legacy_allowed",
+            params![permission.user_id, permission.legacy_allowed],
+        )
+        .map_err(|error| sqlite_error("cannot save route permission", error))?;
+    if changed == 0 {
+        return Err(missing());
+    }
+    permission.validate_grants().map_err(|_| input())?;
+    write_grants(db, &permission.user_id, &permission.exits)?;
+    write_grants(db, &permission.user_id, &permission.pools)
+}
+
+fn write_grants<T: GrantTarget>(
+    connection: &Connection,
+    user: &UserId,
+    ids: &[Id<T>],
+) -> io::Result<()> {
+    connection
+        .execute(T::CLEAR, [user])
+        .map_err(|error| sqlite_error("cannot replace finite route grants", error))?;
+    if !ids.is_empty() {
+        let mut insert = connection
+            .prepare(T::INSERT)
+            .map_err(|error| sqlite_error("cannot prepare finite route grant", error))?;
+        for id in ids {
+            let granted = insert
+                .execute(params![user, id])
+                .map_err(|error| sqlite_error("cannot save finite route grant", error))?;
+            if granted == 0 {
+                return Err(input());
+            }
+        }
+    }
+    Ok(())
+}
+
 fn input() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, "invalid finite routing change")
 }
@@ -551,6 +747,33 @@ fn missing() -> io::Error {
         "finite routing identity is not registered",
     )
 }
-fn capacity() -> io::Error {
-    super::ControlError::PolicyCapacity.error()
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::manage::store;
+
+    #[test]
+    fn invalid_pool_grant_rolls_back_permission_and_revision() -> io::Result<()> {
+        let node = store::TestNode::new()?;
+        let gate = store::update_lock(&node.directory)?;
+        let writer = node.writer();
+        let user = store::users::fixture_identity(&gate, &writer)?.user.id;
+        let change = RoutingMutation::SetRoutePermission {
+            permission: RoutePermission {
+                user_id: user.clone(),
+                legacy_allowed: false,
+                exits: Vec::new(),
+                pools: vec![PoolId::random()?],
+            },
+        };
+        let error = store::apply_policy(&gate, &writer, Revision::new(3)?, change)
+            .err()
+            .unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        let (revision, permission) = Catalog::local(&node.directory).route_permission(&user)?;
+        assert_eq!(revision.get(), 3);
+        assert!(permission.legacy_allowed && permission.pools.is_empty());
+        Ok(())
+    }
 }

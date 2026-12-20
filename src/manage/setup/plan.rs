@@ -8,17 +8,7 @@ pub(super) fn render(
     check_arguments: &[String],
     serve_arguments: &[String],
 ) -> io::Result<(String, String)> {
-    let executable_text = executable.to_str().ok_or_else(invalid_value)?;
-    if executable_text.is_empty()
-        || !executable.is_absolute()
-        || std::iter::once(executable_text)
-            .chain(check_arguments.iter().map(String::as_str))
-            .chain(serve_arguments.iter().map(String::as_str))
-            .any(|value| value.chars().any(char::is_control))
-    {
-        return Err(invalid_value());
-    }
-
+    let executable_text = checked_executable(executable, check_arguments, serve_arguments)?;
     let posix_check = command(executable_text, check_arguments, posix_quote);
     let posix_serve = command(executable_text, serve_arguments, posix_quote);
     let powershell_check = command(executable_text, check_arguments, powershell_quote);
@@ -33,22 +23,29 @@ pub(super) fn render(
     ))
 }
 
-fn invalid_value() -> io::Error {
-    io::Error::new(
-        io::ErrorKind::InvalidInput,
-        "setup script values require an absolute UTF-8 executable and no control characters",
-    )
+pub(super) fn checked_executable<'a>(
+    executable: &'a Path,
+    check: &[String],
+    serve: &[String],
+) -> io::Result<&'a str> {
+    let invalid = || {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "setup requires an absolute UTF-8 executable and no control characters",
+        )
+    };
+    let path = executable.to_str().ok_or_else(invalid)?;
+    if !executable.is_absolute()
+        || std::iter::once(path)
+            .chain(check.iter().chain(serve).map(String::as_str))
+            .any(|value| value.chars().any(char::is_control))
+    {
+        return Err(invalid());
+    }
+    Ok(path)
 }
 
-/// Read compatibility for the two exact generated templates. Inputs cannot
-/// contain line breaks, so removing sentinel lines cannot alter quoted argv.
-/// New plans always use the guarded template; existing files are never repaired.
-pub(super) fn powershell_matches(actual: &[u8], expected: &str) -> bool {
-    actual == expected.as_bytes()
-        || actual == expected.replace("$LASTEXITCODE = 1\n", "").as_bytes()
-}
-
-fn command(executable: &str, arguments: &[String], quote: fn(&str) -> String) -> String {
+pub(super) fn command(executable: &str, arguments: &[String], quote: fn(&str) -> String) -> String {
     let mut command = quote(executable);
     for argument in arguments {
         command.push(' ');

@@ -3,138 +3,112 @@
 //! reported as proof that forwarding or an external connection succeeded.
 
 use super::*;
-use crate::manage::{proxy, store};
+use crate::access::revision::Counter;
+use crate::manage::{
+    ServiceRequestId,
+    proxy::{self, service::Phase},
+    store,
+};
 use axum::extract::{
     Path, Query,
     rejection::{PathRejection, QueryRejection},
 };
 
-pub(super) fn routes(state: Arc<AppState>) -> Router<Arc<AppState>> {
-    Router::new()
-        .route("/api/v1/proxy/service", get(status).put(change))
-        .route(
-            "/api/v1/proxy/service/operations/{revision}/{request_id}",
-            get(exact),
-        )
-        .route_layer(middleware::from_fn_with_state(state, users::authenticated))
+const MAX_CHANGE_BYTES: usize = 10 * 1024;
+
+pub(super) fn definition() -> OpenApiRouter<Arc<AppState>> {
+    OpenApiRouter::new()
+        .routes(routes!(proxy_service, configure_proxy_service))
+        .routes(routes!(get_service_operation))
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "snake_case")]
+enum ServiceFailure {
+    AddressInUse,
+    AddressUnavailable,
+    PermissionDenied,
+    TimedOut,
+    NotReady,
+    ServiceFailed,
+}
+
+#[derive(Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "snake_case")]
+#[schema(as = ProxyServiceMode)]
 enum Mode {
     Web,
     Startup,
-    UpgradeRequired,
 }
 
-#[derive(Serialize)]
-struct Saved {
-    revision: String,
-    enabled: bool,
-    configuration: Option<proxy::settings::Configuration>,
-}
-impl From<store::proxy_service::State> for Saved {
-    fn from(value: store::proxy_service::State) -> Self {
-        Self {
-            revision: value.revision.to_string(),
-            enabled: value.enabled,
-            configuration: value.configuration,
-        }
-    }
-}
-
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
+#[schema(as = ProxyServiceRuntime)]
 struct Runtime {
-    generation: Option<String>,
-    configuration_revision: Option<String>,
-    state: &'static str,
-    error: Option<&'static str>,
+    #[schema(required)]
+    generation: Option<Counter>,
+    #[schema(required)]
+    configuration_revision: Option<Revision>,
+    #[schema(inline)]
+    state: Phase,
+    #[schema(inline, required)]
+    error: Option<ServiceFailure>,
+    #[schema(schema_with = contract::items::<proxy::ListenerView, { proxy::MAX_LISTENERS }>)]
     listeners: Vec<proxy::ListenerView>,
 }
 impl From<proxy::service::View> for Runtime {
     fn from(value: proxy::service::View) -> Self {
-        use proxy::service::Phase;
         Self {
-            generation: Some(value.generation.to_string()),
-            configuration_revision: value
-                .configuration_revision
-                .map(|revision| revision.to_string()),
-            state: match value.phase {
-                Phase::Stopped => "stopped",
-                Phase::Starting => "starting",
-                Phase::Running => "running",
-                Phase::Stopping => "stopping",
-                Phase::Failed => "failed",
-            },
+            generation: Some(Counter(value.generation)),
+            configuration_revision: value.configuration_revision,
+            state: value.phase,
             error: value.failure.map(|kind| match kind {
-                io::ErrorKind::AddrInUse => "address_in_use",
-                io::ErrorKind::AddrNotAvailable => "address_unavailable",
-                io::ErrorKind::PermissionDenied => "permission_denied",
-                io::ErrorKind::TimedOut => "timed_out",
-                io::ErrorKind::WouldBlock => "not_ready",
-                _ => "service_failed",
+                io::ErrorKind::AddrInUse => ServiceFailure::AddressInUse,
+                io::ErrorKind::AddrNotAvailable => ServiceFailure::AddressUnavailable,
+                io::ErrorKind::PermissionDenied => ServiceFailure::PermissionDenied,
+                io::ErrorKind::TimedOut => ServiceFailure::TimedOut,
+                io::ErrorKind::WouldBlock => ServiceFailure::NotReady,
+                _ => ServiceFailure::ServiceFailed,
             }),
             listeners: value.endpoints,
         }
     }
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
+#[schema(as = ProxyServiceStatus)]
 struct Status {
-    node_id: String,
+    node_id: NodeId,
+    #[schema(inline)]
     mode: Mode,
-    saved: Option<Saved>,
+    saved: store::proxy_service::State,
     runtime: Runtime,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
+#[schema(as = ProxyServiceReceipt)]
 struct Receipt {
-    node_id: String,
-    revision: String,
-    request_id: String,
-    controller_epoch: String,
+    node_id: NodeId,
+    revision: Revision,
+    request_id: ServiceRequestId,
+    controller_epoch: Revision,
     enabled: bool,
-    state: &'static str,
+    #[schema(inline)]
+    state: store::proxy_service::Outcome,
 }
-fn receipt(node_id: &str, value: store::proxy_service::Receipt) -> Receipt {
-    use store::proxy_service::Outcome;
+fn receipt(node_id: &NodeId, value: store::proxy_service::Receipt) -> Receipt {
     Receipt {
-        node_id: node_id.into(),
-        revision: value.state.revision.to_string(),
+        node_id: node_id.clone(),
+        revision: value.state.revision,
         request_id: value.request_id,
-        controller_epoch: value.owner_epoch.to_string(),
+        controller_epoch: value.owner_epoch,
         enabled: value.state.enabled,
-        state: match value.outcome {
-            Outcome::Pending => "pending",
-            Outcome::Applied => "applied",
-            Outcome::Failed => "failed",
-            Outcome::Interrupted => "interrupted",
-        },
+        state: value.outcome,
     }
 }
 
-fn policy(state: &AppState) -> Result<Arc<super::super::policy::Coordinator>, ApiError> {
-    state.policy.clone().ok_or_else(|| {
-        ApiError::new(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "management_upgrade_required",
-        )
-    })
-}
-fn control(
-    policy: &super::super::policy::Coordinator,
-) -> Result<proxy::service::Control, ApiError> {
-    policy
-        .service()
-        .cloned()
-        .ok_or_else(|| ApiError::new(StatusCode::CONFLICT, "service_startup_managed"))
-}
-fn no_query(uri: &Uri) -> Result<(), ApiError> {
-    if uri.query().is_some() {
-        return Err(ApiError::new(StatusCode::BAD_REQUEST, "invalid_query"));
-    }
-    Ok(())
-}
 fn storage_error(error: io::Error) -> ApiError {
     if let Some(cause) = error
         .get_ref()
@@ -142,10 +116,6 @@ fn storage_error(error: io::Error) -> ApiError {
     {
         use store::proxy_service::Error;
         return match cause {
-            Error::UpgradeRequired => ApiError::new(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "management_upgrade_required",
-            ),
             Error::RevisionConflict => {
                 ApiError::new(StatusCode::CONFLICT, "service_configuration_changed")
             }
@@ -162,37 +132,34 @@ fn storage_error(error: io::Error) -> ApiError {
         use proxy::service::Error;
         return match cause {
             Error::Busy => ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "service_busy"),
-            Error::GenerationConflict => {
-                ApiError::new(StatusCode::CONFLICT, "service_runtime_changed")
-            }
             _ => ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "service_unavailable"),
         };
     }
-    super::runtime::storage_error(error)
+    policy_error(error)
 }
 
-async fn status(
+/// Read desired settings and current listeners
+///
+/// Only Web-managed services accept writes. A process generation is local to
+/// one run. Its configuration revision can lag the saved, desired revision.
+#[utoipa::path(
+    get, path = "/api/v1/proxy/service", tag = "Service",
+    extensions(("x-vproxy-max-query-bytes" = json!(0))),
+    responses(
+        (status = 200, description = "Saved state and runtime observation.", body = Status),
+    )
+)]
+async fn proxy_service(
     State(state): State<Arc<AppState>>,
-    Extension(users::Administrator(actor)): Extension<users::Administrator>,
-    uri: Uri,
-) -> Result<Response, ApiError> {
-    no_query(&uri)?;
-    let policy = policy(&state)?;
-    let supported = state.schema_version >= 27;
+    Extension(actor): Extension<AdminId>,
+    _: NoQuery,
+) -> Result<Json<Status>, ApiError> {
+    let policy = &state.policy;
     let saved = policy
-        .read(move |directory| {
-            store::admission::local_runtime_snapshot(directory, &actor, None)?;
-            if supported {
-                store::proxy_service::read(directory).map(Some)
-            } else {
-                Ok(None)
-            }
-        })
+        .read(move |directory| store::proxy_service::read(directory, &actor))
         .await
         .map_err(storage_error)?;
-    let mode = if !supported {
-        Mode::UpgradeRequired
-    } else if policy.service().is_some() {
+    let mode = if policy.service().is_some() {
         Mode::Web
     } else {
         Mode::Startup
@@ -203,138 +170,153 @@ async fn status(
             .map(Runtime::from)
             .map_err(storage_error)?
     } else {
-        let catalog = policy
-            .endpoints(&state.node.node_id)
-            .map_err(storage_error)?;
         Runtime {
             generation: None,
             configuration_revision: None,
-            state: if catalog.proxy_running {
-                "running"
+            state: if policy.is_running() {
+                Phase::Running
             } else {
-                "stopped"
+                Phase::Stopped
             },
             error: None,
-            listeners: catalog.listeners,
+            listeners: policy.startup_listeners(),
         }
     };
     Ok(Json(Status {
         node_id: state.node.node_id.clone(),
         mode,
-        saved: saved.map(Saved::from),
+        saved,
         runtime,
-    })
-    .into_response())
+    }))
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
+#[schema(as = ProxyServiceInput)]
 struct Change {
-    expected_node_id: String,
-    controller_epoch: String,
-    expected_revision: String,
-    request_id: String,
+    expected_node_id: NodeId,
+    controller_epoch: Revision,
+    expected_revision: Revision,
+    request_id: ServiceRequestId,
     enabled: bool,
     configuration: proxy::settings::Configuration,
 }
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
+#[schema(as = ProxyServiceSubmission)]
 struct Submission {
     operation: Receipt,
     runtime: Runtime,
 }
 
-async fn change(
+/// Save the desired service configuration
+///
+/// Requires local ownership, the current controller epoch and the expected
+/// configuration revision. Listeners drain before replacement. TLS listeners
+/// use the normal node identity. A timeout does not cancel admitted work.
+/// After response loss query the original request ID at expected_revision + 1
+/// and the same controller epoch. Never automatically submit a replacement.
+/// Restart interrupts pending receipts and restores desired state separately.
+/// A malformed ID or revision returns 400 invalid_json. An expected revision
+/// with no representable successor returns 400 invalid_revision.
+#[utoipa::path(
+    put, path = "/api/v1/proxy/service", tag = "Service",
+    extensions(("x-vproxy-max-body-bytes" = json!(MAX_CHANGE_BYTES)), ("x-vproxy-max-query-bytes" = json!(0))),
+    responses(
+        (status = 202, description = "Inspect the operation state. Acceptance alone does not confirm application.", body = Submission),
+    )
+)]
+async fn configure_proxy_service(
     State(state): State<Arc<AppState>>,
-    Extension(users::Administrator(actor)): Extension<users::Administrator>,
-    request: Request,
-) -> Result<Response, ApiError> {
-    no_query(request.uri())?;
-    if state.schema_version < 27 {
-        return Err(ApiError::new(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "management_upgrade_required",
-        ));
-    }
-    let input: Change = json_with_limit(request, 10 * 1024).await?;
+    Extension(actor): Extension<AdminId>,
+    _: NoQuery,
+    body::Json(input): body::Json<Change, MAX_CHANGE_BYTES>,
+) -> Result<(StatusCode, Json<Submission>), ApiError> {
     if input.expected_node_id != state.node.node_id {
         return Err(ApiError::new(StatusCode::CONFLICT, "target_mismatch"));
     }
-    if !store::valid_id(&input.request_id) {
-        return Err(ApiError::new(StatusCode::BAD_REQUEST, "invalid_request_id"));
-    }
-    input
-        .configuration
-        .encode()
-        .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "invalid_service_configuration"))?;
     let assertion = store::admission::Assertion {
         node_id: input.expected_node_id,
-        epoch: users::revision(&input.controller_epoch)?,
+        epoch: input.controller_epoch,
     };
-    let expected = users::revision(&input.expected_revision)?;
-    let revision = expected
-        .checked_add(1)
-        .filter(|r| *r <= i64::MAX as u64)
-        .ok_or_else(|| ApiError::new(StatusCode::BAD_REQUEST, "invalid_revision"))?;
-    let request_id = input.request_id;
-    let policy = policy(&state)?;
-    let runtime = control(&policy)?
-        .configure(
-            actor.clone(),
-            store::proxy_service::Request {
-                assertion: assertion.clone(),
-                expected_revision: expected,
-                request_id: request_id.clone(),
-                enabled: input.enabled,
-                configuration: input.configuration,
-            },
-        )
-        .await
-        .map_err(storage_error)?;
-    // This exact query cannot adopt another administrator's/latest operation.
-    let original = policy
-        .read(move |directory| {
-            store::proxy_service::exact(directory, &actor, &assertion, revision, &request_id)
-        })
+    let revision = input
+        .expected_revision
+        .next()
+        .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "invalid_revision"))?;
+    let request = store::proxy_service::Request::new(
+        assertion,
+        revision,
+        input.request_id,
+        input.enabled,
+        input.configuration,
+    )
+    .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "invalid_service_configuration"))?;
+    let control = state
+        .policy
+        .service()
+        .ok_or_else(|| ApiError::new(StatusCode::CONFLICT, "service_startup_managed"))?;
+    let submission = control
+        .configure(actor, request)
         .await
         .map_err(storage_error)?;
     Ok((
         StatusCode::ACCEPTED,
         Json(Submission {
-            operation: receipt(&state.node.node_id, original),
-            runtime: runtime.into(),
+            operation: receipt(&state.node.node_id, submission.operation),
+            runtime: submission.runtime.into(),
         }),
-    )
-        .into_response())
+    ))
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ExactQuery {
-    controller_epoch: String,
+#[derive(Deserialize, utoipa::IntoParams)]
+struct Original {
+    revision: Revision,
+    request_id: ServiceRequestId,
 }
-async fn exact(
+
+#[derive(Deserialize, utoipa::IntoParams)]
+#[serde(deny_unknown_fields)]
+#[into_params(parameter_in = Query)]
+struct ExactQuery {
+    controller_epoch: Revision,
+}
+
+/// Read an original service receipt
+///
+/// The administrator, owner epoch, revision and request ID must still match.
+/// Only the last 256 receipts are retained. Missing or denied results do not
+/// rule out a previous change. This read never resumes interrupted work.
+/// A malformed path returns 400 invalid_request. An invalid or missing
+/// controller_epoch returns 400 invalid_query.
+#[utoipa::path(
+    get, path = "/api/v1/proxy/service/operations/{revision}/{request_id}", tag = "Service",
+    params(Original, ExactQuery),
+    responses(
+        (status = 200, description = "Original receipt. This does not test connectivity.", body = Receipt),
+    )
+)]
+async fn get_service_operation(
     State(state): State<Arc<AppState>>,
-    Extension(users::Administrator(actor)): Extension<users::Administrator>,
-    path: Result<Path<(String, String)>, PathRejection>,
+    Extension(actor): Extension<AdminId>,
+    path: Result<Path<Original>, PathRejection>,
     query: Result<Query<ExactQuery>, QueryRejection>,
-) -> Result<Response, ApiError> {
-    let Path((revision, request_id)) =
-        path.map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "invalid_request"))?;
+) -> Result<Json<Receipt>, ApiError> {
+    let Path(Original {
+        revision,
+        request_id,
+    }) = path.map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "invalid_request"))?;
     let Query(query) =
         query.map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "invalid_query"))?;
-    if !store::valid_id(&request_id) {
-        return Err(ApiError::new(StatusCode::BAD_REQUEST, "invalid_request_id"));
-    }
-    let revision = users::revision(&revision)?;
     let assertion = store::admission::Assertion {
         node_id: state.node.node_id.clone(),
-        epoch: users::revision(&query.controller_epoch)?,
+        epoch: query.controller_epoch,
     };
-    let original = policy(&state)?
+    let original = state
+        .policy
         .read(move |directory| {
             store::proxy_service::exact(directory, &actor, &assertion, revision, &request_id)
         })
         .await
         .map_err(storage_error)?;
-    Ok(Json(receipt(&state.node.node_id, original)).into_response())
+    Ok(Json(receipt(&state.node.node_id, original)))
 }

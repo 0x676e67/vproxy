@@ -2,6 +2,8 @@
 //! HTTP begins only after both PKIX/SAN and the current local exact-DER binding
 //! succeed. There is no redirect, environment proxy or system-root fallback.
 
+use crate::access::{CredentialId, Id, Revision, UserId};
+use crate::manage::{AdminId, NodeId};
 use http_body_util::{BodyExt as _, Full};
 use hyper_util::rt::TokioIo;
 use rustls::{ClientConfig, ProtocolVersion};
@@ -10,6 +12,7 @@ use serde::de::DeserializeOwned;
 use tokio_rustls::TlsConnector;
 
 use super::*;
+use store::targets::Position;
 
 mod offline;
 pub(in crate::manage) use offline::Offline;
@@ -17,7 +20,7 @@ pub(in crate::manage) use offline::Offline;
 /// Select only the local read-admission owner. Both variants share identical
 /// DNS/TLS/HTTP code, response limits and before/after authorization fencing.
 enum Authorization<'a> {
-    Coordinator(&'a Arc<policy::Coordinator>, policy::ReadAdmission),
+    Coordinator(&'a Arc<policy::Coordinator>),
     Offline(&'a Arc<Offline>),
 }
 
@@ -51,44 +54,199 @@ fn transport(error: io::Error, stage: &'static str) -> io::Error {
     io::Error::new(kind, failure)
 }
 
+/// Only this module tree can assemble a node operation. Each public
+/// constructor couples a fixed route with the decoder for exactly that result.
+/// The controller accepts Query<T> without a write or secret-read authority.
+pub(in crate::manage) struct Query<T>(Rpc<T>);
+
+pub(in crate::manage) struct Rpc<T> {
+    message: Message,
+    decode: Decoder<T>,
+    pub(in crate::manage) position: Observer<T>,
+}
+
+// Decoders capture different selectors (an ID, a cursor, a change, ...).
+// Erase only that callback so the HTTP/TLS future stays independent of T.
+type Decoder<T> = Box<dyn FnOnce(Received) -> io::Result<T> + Send>;
+type Observer<T> = fn(&T, &NodeId) -> io::Result<Option<Position>>;
+
+struct Message {
+    method: Method,
+    path: String,
+    body: Vec<u8>,
+    limit: usize,
+    effect: Effect,
+}
+
+struct Received {
+    bytes: Zeroizing<Vec<u8>>,
+    authorization: store::RemoteAuthorization,
+}
+
+#[derive(Clone, Copy)]
+enum Effect {
+    Read,
+    Secret {
+        epoch: Revision,
+    },
+    Change {
+        epoch: Revision,
+        policy: Option<Revision>,
+    },
+    Drain {
+        epoch: Revision,
+    },
+}
+
+impl Effect {
+    fn writes(self) -> bool {
+        matches!(self, Self::Change { .. } | Self::Drain { .. })
+    }
+}
+
+impl<T> Query<T> {
+    pub(in crate::manage) fn into_rpc(self) -> Rpc<T> {
+        self.0
+    }
+
+    /// Imported observations retain the authenticated TLS identity for commit-time checks.
+    pub(super) fn verified<W: DeserializeOwned>(
+        path: String,
+        resource: Resource,
+        decode: impl FnOnce(W, store::RemoteAuthorization) -> io::Result<T> + Send + 'static,
+    ) -> Self {
+        Self(Rpc::new(
+            (Method::GET, path, Vec::new()),
+            resource.limit,
+            Effect::Read,
+            move |reply| {
+                let value = resource.decode(&reply.bytes, &reply.authorization.node_id)?;
+                decode(value, reply.authorization)
+            },
+        ))
+    }
+
+    pub(super) fn observed(mut self, position: Observer<T>) -> Self {
+        self.0.position = position;
+        self
+    }
+}
+
+impl<T: DeserializeOwned> Query<T> {
+    /// Check selectors on the typed result after verifying the mTLS peer and envelope.
+    pub(super) fn get(
+        path: String,
+        resource: Resource,
+        check: impl FnOnce(&T, &NodeId) -> io::Result<()> + Send + 'static,
+    ) -> Self {
+        Self::verified(path, resource, move |value, peer| {
+            check(&value, &peer.node_id)?;
+            Ok(value)
+        })
+    }
+}
+
+impl<T> Rpc<T> {
+    fn new(
+        (method, path, body): (Method, String, Vec<u8>),
+        limit: usize,
+        effect: Effect,
+        decode: impl FnOnce(Received) -> io::Result<T> + Send + 'static,
+    ) -> Self {
+        Self {
+            message: Message {
+                method,
+                path,
+                body,
+                limit,
+                effect,
+            },
+            decode: Box::new(decode),
+            position: |_, _| Ok(None),
+        }
+    }
+
+    /// Each POST retains its own input until the corresponding reply is checked.
+    fn post<R: Serialize + Send + 'static>(
+        path: String,
+        resource: Resource,
+        effect: Effect,
+        input: R,
+        check: impl FnOnce(&R, &T) -> io::Result<()> + Send + 'static,
+    ) -> io::Result<Self>
+    where
+        T: DeserializeOwned,
+    {
+        let body = serde_json::to_vec(&input).map_err(|_| invalid("cannot encode node request"))?;
+        if body.len() > api::MAX_JSON_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "node request exceeds input limit",
+            ));
+        }
+        Ok(Self::new(
+            (Method::POST, path, body),
+            resource.limit,
+            effect,
+            move |reply| {
+                let value = resource.decode(&reply.bytes, &reply.authorization.node_id)?;
+                check(&input, &value)?;
+                Ok(value)
+            },
+        ))
+    }
+
+    /// All selected commands bind the owner. Endpoint and password versions
+    /// are independent. A repeated drain can refer to an earlier policy.
+    pub(in crate::manage) fn stale_for(&self, target: &store::targets::Target) -> bool {
+        let (epoch, policy) = match self.message.effect {
+            Effect::Read => return false,
+            Effect::Secret { epoch } | Effect::Drain { epoch } => (epoch, None),
+            Effect::Change { epoch, policy } => (epoch, policy),
+        };
+        target.observed.is_some_and(|floor| {
+            epoch < floor.epoch || policy.is_some_and(|revision| revision < floor.policy_revision)
+        })
+    }
+
+    pub(in crate::manage) fn is_write(&self) -> bool {
+        self.message.effect.writes()
+    }
+}
+
+pub(super) fn observed_position(
+    controller: Option<&NodeId>,
+    epoch: Revision,
+    revision: Revision,
+    local: &NodeId,
+) -> io::Result<Option<Position>> {
+    if controller != Some(local) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "target is no longer assigned to this controller",
+        ));
+    }
+    Ok(Some(Position {
+        epoch,
+        policy_revision: revision,
+    }))
+}
+
 /// Perform one fixed operation against a locally registered canonical origin.
 ///
 /// All DNS/connect/TLS/authorization/body waits share ten seconds. Cancellation
-/// drops the owned HTTP driver; it cannot cancel a command already accepted by
-/// the target. Such a caller must recover with the same command/receipt ID.
-pub(in crate::manage) async fn request(
+/// drops the HTTP driver and cannot undo an accepted request. No store
+/// permit spans a network wait. Both peer authorization checks share this
+/// deadline. The controller holds the network permit for the exchange.
+pub(in crate::manage) async fn request<T>(
     coordinator: &Arc<policy::Coordinator>,
     tls: Arc<ClientConfig>,
     endpoint: &str,
-    expected_peer: &str,
-    operation: Request,
-) -> io::Result<Reply> {
-    request_with_admission(
-        coordinator,
-        tls,
-        endpoint,
-        expected_peer,
-        operation,
-        policy::ReadAdmission::Immediate,
-    )
-    .await
-}
-
-/// Use the caller's bounded store admission within the same network deadline.
-/// An admitted command may wait briefly for authorization reads so a transient
-/// read overlap does not discard its first response. Both exact-DER checks and
-/// the authorization revision fence remain mandatory. No read permit spans a
-/// network await; ordinary remote reads keep `Immediate` admission.
-pub(in crate::manage) async fn request_with_admission(
-    coordinator: &Arc<policy::Coordinator>,
-    tls: Arc<ClientConfig>,
-    endpoint: &str,
-    expected_peer: &str,
-    operation: Request,
-    admission: policy::ReadAdmission,
-) -> io::Result<Reply> {
+    expected_peer: &NodeId,
+    operation: Rpc<T>,
+) -> io::Result<T> {
     request_as(
-        Authorization::Coordinator(coordinator, admission),
+        Authorization::Coordinator(coordinator),
         tls,
         endpoint,
         expected_peer,
@@ -97,106 +255,109 @@ pub(in crate::manage) async fn request_with_admission(
     .await
 }
 
-async fn request_as(
+async fn request_as<T>(
     authorization: Authorization<'_>,
     tls: Arc<ClientConfig>,
     endpoint: &str,
-    expected_peer: &str,
-    operation: Request,
-) -> io::Result<Reply> {
+    expected_peer: &NodeId,
+    operation: Rpc<T>,
+) -> io::Result<T> {
     let origin = PublicOrigin::parse(endpoint)?;
-    if !valid_id(expected_peer) {
-        return Err(invalid("invalid target node identity"));
-    }
-    if let Request::Witness(operation) = &operation {
-        operation.validate(expected_peer)?;
-    }
-    if let Authorization::Offline(source) = &authorization {
-        match &operation {
-            Request::Witness(operation) if operation.enrollment.peer_node_id == source.node_id => {}
-            _ => {
-                return Err(invalid(
-                    "offline operation differs from the local source identity",
-                ));
-            }
-        }
-    }
-    if matches!(&operation,Request::Command(command) if command.target_node_id!=expected_peer) {
-        return Err(invalid(
-            "command target differs from the registered endpoint",
-        ));
-    }
-    if matches!(&operation,Request::RoutingCommand(command) if command.target_node_id!=expected_peer)
-    {
-        return Err(invalid(
-            "command target differs from the registered endpoint",
-        ));
-    }
-    if matches!(&operation,Request::PresetCommand(command) if command.target_node_id!=expected_peer)
-    {
-        return Err(invalid(
-            "command target differs from the registered endpoint",
-        ));
-    }
-    if matches!(&operation,Request::EndpointCommand(command) if command.target_node_id!=expected_peer)
-    {
-        return Err(invalid(
-            "endpoint command target differs from registered endpoint",
-        ));
-    }
-    if matches!(&operation,Request::MaintenanceCommand(command) if command.target_node_id!=expected_peer)
-    {
-        return Err(invalid(
-            "maintenance command target differs from registered endpoint",
-        ));
-    }
-    if matches!(&operation, Request::RuntimeDrain(command) if command.request.expected_node_id != expected_peer)
-    {
-        return Err(invalid(
-            "runtime drain target differs from registered endpoint",
-        ));
-    }
-    if matches!(&operation, Request::CredentialSecret(input) if input.target_node_id != expected_peer)
-    {
-        return Err(invalid(
-            "proxy secret target differs from registered endpoint",
-        ));
-    }
+    let effect = operation.message.effect;
+    let mut sent = false;
     let result = timeout(
-        Duration::from_secs(10),
-        once(&authorization, tls, origin, expected_peer, operation),
+        REQUEST_TIMEOUT,
+        once(
+            &authorization,
+            tls,
+            origin,
+            expected_peer,
+            operation.message,
+            &mut sent,
+        ),
     )
-    .await;
-    result.map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "node control request timed out"))?
+    .await
+    .unwrap_or_else(|_| {
+        Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "node control request timed out",
+        ))
+    });
+    result.and_then(operation.decode).map_err(|error| {
+        if sent
+            && effect.writes()
+            && !error
+                .get_ref()
+                .and_then(|cause| cause.downcast_ref::<RemoteError>())
+                .is_some_and(|reply| reply.refused(effect))
+        {
+            OutcomeUnknown::error()
+        } else {
+            error
+        }
+    })
 }
 
-async fn once(
-    authorization: &Authorization<'_>,
-    tls: Arc<ClientConfig>,
-    origin: PublicOrigin,
-    expected_peer: &str,
-    operation: Request,
-) -> io::Result<Reply> {
-    let (method, path, body) = encode(&operation)?;
+impl RemoteError {
+    /// The decoder has already matched the exact HTTP status and code. Only
+    /// failures before this write's commit or runtime transition prove refusal.
+    fn refused(&self, effect: Effect) -> bool {
+        match self.code {
+            "node_protocol_unsupported"
+            | "peer_not_authorized"
+            | "peer_authorization_changed"
+            | "authorization_busy"
+            | "authorization_unavailable"
+            | "policy_denied"
+            | "policy_busy"
+            | "invalid_policy"
+            | "target_mismatch"
+            | "controller_epoch_changed"
+            | "policy_conflict" => true,
+            "resource_not_found"
+            | "policy_capacity"
+            | "proxy_restart_required"
+            | "invalid_endpoint"
+            | "endpoint_revision_changed"
+            | "endpoint_configuration_changed"
+            | "endpoint_capacity"
+            | "credential_secret_key_unavailable"
+            | "credential_secret_invalid" => matches!(effect, Effect::Change { .. }),
+            "proxy_runtime_changed"
+            | "proxy_already_draining"
+            | "proxy_runtime_stopping"
+            | "proxy_runtime_unavailable"
+            | "proxy_admission_not_paused"
+            | "proxy_policy_unavailable" => matches!(effect, Effect::Drain { .. }),
+            _ => false,
+        }
+    }
+}
+
+pub(in crate::manage::node) fn destination(
+    origin: &PublicOrigin,
+) -> io::Result<(ServerName<'static>, u16)> {
     let url =
         url::Url::parse(origin.value()).map_err(|_| invalid("invalid node control endpoint"))?;
-    let (host, server_name) = match url.host() {
-        Some(url::Host::Domain(host)) => (
-            host.to_owned(),
-            ServerName::try_from(host.to_owned()).map_err(|_| invalid("invalid node hostname"))?,
-        ),
-        Some(url::Host::Ipv4(address)) => {
-            (address.to_string(), ServerName::IpAddress(address.into()))
+    let server_name = match url.host() {
+        Some(url::Host::Domain(host)) => {
+            ServerName::try_from(host.to_owned()).map_err(|_| invalid("invalid node hostname"))?
         }
-        Some(url::Host::Ipv6(address)) => {
-            (address.to_string(), ServerName::IpAddress(address.into()))
-        }
-        None => return Err(invalid("node control endpoint has no host")),
+        Some(url::Host::Ipv4(address)) => ServerName::IpAddress(address.into()),
+        Some(url::Host::Ipv6(address)) => ServerName::IpAddress(address.into()),
+        None => return Err(invalid("node endpoint has no host")),
     };
     let port = url
         .port_or_known_default()
         .ok_or_else(|| invalid("node endpoint has no port"))?;
-    let stream = TcpStream::connect((host.as_str(), port))
+    Ok((server_name, port))
+}
+
+pub(in crate::manage::node) async fn connect(
+    tls: Arc<ClientConfig>,
+    (server_name, port): (ServerName<'static>, u16),
+) -> io::Result<(tokio_rustls::client::TlsStream<TcpStream>, Arc<[u8]>)> {
+    let stream = TcpStream::connect((server_name.to_str().as_ref(), port))
         .await
         .map_err(|error| transport(error, "connect"))?;
     // Short TLS/control records should not wait for a preceding record's ACK.
@@ -215,70 +376,21 @@ async fn once(
     }
     let leaf: Arc<[u8]> =
         super::super::super::tls::checked_leaf(stream.get_ref().1.peer_certificates())?.into();
-    let revision = authorize(authorization, leaf.clone(), expected_peer.to_owned()).await?;
-    let mut builder = hyper::client::conn::http1::Builder::new();
-    builder.max_buf_size(16 * 1024).max_headers(64);
-    let (mut sender, connection) = builder
-        .handshake(TokioIo::new(stream))
-        .await
-        .map_err(|error| transport(io::Error::other(error), "http"))?;
-    let mut drivers = JoinSet::new();
-    drivers.spawn(connection);
-    let mut request = http::Request::builder()
-        .method(method)
-        .uri(path)
-        .header(header::HOST, origin.authority())
-        .header(header::ACCEPT, "application/json");
-    if matches!(
-        operation,
-        Request::Command(_)
-            | Request::RoutingCommand(_)
-            | Request::PresetCommand(_)
-            | Request::EndpointCommand(_)
-            | Request::MaintenanceCommand(_)
-            | Request::RuntimeDrain(_)
-            | Request::CredentialSecret(_)
-            | Request::Witness(witness::Operation {
-                action: witness::Action::Reserve(_) | witness::Action::Confirm(_),
-                ..
-            })
-    ) {
-        request = request.header(header::CONTENT_TYPE, "application/json");
-    }
-    let request = request
-        .body(Full::new(bytes::Bytes::from(body)))
-        .map_err(|_| invalid("cannot construct node control request"))?;
-    let response = sender
-        .send_request(request)
-        .await
-        .map_err(|error| transport(io::Error::other(error), "http"))?;
-    let status = response.status();
-    let mut types = response.headers().get_all(header::CONTENT_TYPE).iter();
-    let json = types
-        .next()
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.split(';').next())
-        .is_some_and(|value| value.trim().eq_ignore_ascii_case("application/json"));
-    if !json || types.next().is_some() || response.headers().contains_key(header::CONTENT_ENCODING)
+    Ok((stream, leaf))
+}
+
+pub(in crate::manage::node) async fn receive(
+    response: http::Response<hyper::body::Incoming>,
+    response_limit: usize,
+) -> io::Result<Zeroizing<Vec<u8>>> {
+    if api::require_json(response.headers()).is_err()
+        || response.headers().contains_key(header::CONTENT_ENCODING)
     {
         return Err(invalid("invalid node control response representation"));
     }
     let mut body = response.into_body();
     // Reserve the whole cap once: old allocations must not retain a secret
     // during Vec growth. JSON's temporary owned String moves into Zeroizing.
-    let response_limit = if matches!(operation, Request::CredentialSecret(_)) {
-        secrets::RESPONSE_BYTES
-    } else if matches!(operation, Request::OperationsSnapshot) {
-        alerts::SNAPSHOT_RESPONSE_BYTES
-    } else if matches!(operation, Request::EndpointSettings) {
-        endpoints::SETTINGS_RESPONSE_BYTES
-    } else if matches!(operation, Request::Witness(_)) {
-        witness::MAX_RESPONSE_BYTES
-    } else if traffic::is_split(&operation) {
-        traffic::SPLIT_RESPONSE_BYTES
-    } else {
-        MAX_RESPONSE_BYTES
-    };
     let mut bytes = Zeroizing::new(Vec::with_capacity(response_limit));
     while let Some(frame) = body.frame().await {
         let frame = frame.map_err(|error| transport(io::Error::other(error), "body"))?;
@@ -292,797 +404,364 @@ async fn once(
             .ok_or_else(|| invalid("node control response exceeds its size limit"))?;
         bytes.extend_from_slice(&data);
     }
-    if authorize(authorization, leaf.clone(), expected_peer.to_owned()).await? != revision {
+    Ok(bytes)
+}
+
+async fn once(
+    authorization: &Authorization<'_>,
+    tls: Arc<ClientConfig>,
+    origin: PublicOrigin,
+    expected_peer: &NodeId,
+    message: Message,
+    sent: &mut bool,
+) -> io::Result<Received> {
+    let Message {
+        method,
+        path,
+        body,
+        limit: response_limit,
+        effect,
+    } = message;
+    // The node's handshake budget expires before the browser request
+    // deadline. No change can have reached the target at this point.
+    let (stream, leaf) = timeout(HANDSHAKE_TIMEOUT, connect(tls, destination(&origin)?))
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "node connection timed out"))??;
+    let initial = authorize(authorization, leaf, expected_peer.to_owned()).await?;
+    let mut builder = hyper::client::conn::http1::Builder::new();
+    builder.max_buf_size(16 * 1024).max_headers(64);
+    let (mut sender, connection) = builder
+        .handshake(TokioIo::new(stream))
+        .await
+        .map_err(|error| transport(io::Error::other(error), "http"))?;
+    let mut drivers = JoinSet::new();
+    drivers.spawn(connection);
+    let mut request = http::Request::builder()
+        .method(method)
+        .uri(path)
+        .header(header::HOST, origin.authority())
+        .header(header::ACCEPT, "application/json");
+    if !body.is_empty() {
+        request = request.header(header::CONTENT_TYPE, "application/json");
+    }
+    let request = request
+        .body(Full::new(bytes::Bytes::from(body)))
+        .map_err(|_| invalid("cannot construct node control request"))?;
+    *sent = true;
+    let response = sender
+        .send_request(request)
+        .await
+        .map_err(|error| transport(io::Error::other(error), "http"))?;
+    let status = response.status();
+    let bytes = receive(response, response_limit).await?;
+    let current = authorize(authorization, initial.leaf, initial.node_id).await?;
+    if current.authorization_revision != initial.authorization_revision {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "node authorization changed during request",
         ));
     }
-    if status != StatusCode::OK
-        && !(status == StatusCode::ACCEPTED
-            && matches!(
-                operation,
-                Request::Command(_)
-                    | Request::RoutingCommand(_)
-                    | Request::PresetCommand(_)
-                    | Request::MaintenanceCommand(_)
-                    | Request::RuntimeDrain(_)
-            ))
-    {
-        let version = match &operation {
-            Request::CredentialSecret(_) => 7,
-            Request::Runtime | Request::RuntimeDrain(_) | Request::RuntimeDrainStatus { .. } => 6,
-            Request::Maintenance | Request::MaintenanceCommand(_) => 5,
-            Request::PresetCommand(_)
-            | Request::UserPresets { .. }
-            | Request::PoolPreset { .. }
-            | Request::PresetCatalog => 3,
-            Request::RoutingCommand(_)
-            | Request::PrefixesPage { .. }
-            | Request::AddressesPage { .. }
-            | Request::Address { .. }
-            | Request::PoolsPage { .. }
-            | Request::PoolMembersPage { .. }
-            | Request::UserRouting { .. }
-            | Request::HealthPage { .. } => 2,
-            Request::Receipt { version, .. } => *version,
-            Request::EndpointSettings
-            | Request::EndpointCommand(_)
-            | Request::EndpointReceipt { .. } => 4,
-            _ => 1,
-        };
-        return Err(if matches!(operation, Request::OperationsSnapshot) {
-            remote_error_with_snapshot(status, &bytes, true, true)
-        } else if traffic::is_request(&operation)
-            || matches!(
-                operation,
-                Request::Endpoints
-                    | Request::EndpointSettings
-                    | Request::UsersSearch(_)
-                    | Request::EgressAlerts(_)
-                    | Request::OperationsAlerts(_)
-            )
-        {
-            remote_error_with_negotiation(status, &bytes, true)
-        } else {
-            remote_error(status, &bytes, version)
-        });
-    }
-    // Construct evidence only for replies that retain it. Ordinary control
-    // reads need neither another node-ID allocation nor an authorization owner.
-    let proof = || store::RemoteAuthorization {
-        node_id: expected_peer.to_owned(),
-        authorization_revision: revision,
-        leaf,
-    };
-    let reply = if let Request::Witness(operation) = &operation {
-        let value = witness::decode(operation, &bytes, expected_peer)?;
-        Reply::Witness(Box::new(Fetched {
-            authorization: proof(),
-            value,
-        }))
-    } else if matches!(operation, Request::OperationsSnapshot) {
-        alerts::decode_snapshot(&bytes, expected_peer, proof())?
-    } else if traffic::is_request(&operation) {
-        traffic::decode(&operation, &bytes, expected_peer, proof())?
+    let success = if matches!(effect, Effect::Drain { .. }) {
+        StatusCode::ACCEPTED
     } else {
-        decode(&operation, &bytes, expected_peer, status)?
+        StatusCode::OK
     };
+    if status != success {
+        return Err(remote_error(status, &bytes));
+    }
     drop(sender);
     drivers.shutdown().await;
-    Ok(reply)
+    Ok(Received {
+        bytes,
+        authorization: current,
+    })
 }
 
 async fn authorize(
     authorization: &Authorization<'_>,
     leaf: Arc<[u8]>,
-    expected: String,
-) -> io::Result<u64> {
+    expected: NodeId,
+) -> io::Result<store::RemoteAuthorization> {
     match authorization {
         Authorization::Offline(source) => source.authorize(leaf, expected).await,
-        Authorization::Coordinator(coordinator, admission) => {
-            let revision = coordinator
-                .read_with_admission(*admission, move |directory| {
-                    authorize_in(directory, &leaf, &expected)
-                })
-                .await?;
-            Ok(revision)
+        Authorization::Coordinator(coordinator) => {
+            coordinator
+                .read_admitted(move |directory| authorize_in(directory, leaf, &expected))
+                .await
         }
     }
 }
 
-fn authorize_in(directory: &std::path::Path, leaf: &[u8], expected: &str) -> io::Result<u64> {
-    let peer = store::authorize_peer(directory, leaf)?
-        .filter(|peer| peer.node_id == expected)
+pub(in crate::manage::node) fn authorize_in(
+    directory: &std::path::Path,
+    leaf: Arc<[u8]>,
+    expected: &NodeId,
+) -> io::Result<store::RemoteAuthorization> {
+    let peer = store::authorize_peer(directory, &leaf)?
+        .filter(|peer| peer.node_id == *expected)
         .ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "node TLS leaf is not registered for the selected peer",
             )
         })?;
-    super::super::super::tls::verify_peer_name(leaf, &peer.expected_san)?;
-    Ok(peer.authorization_revision)
+    peer.verify(leaf)
 }
 
-pub(super) fn encode(operation: &Request) -> io::Result<(Method, String, Vec<u8>)> {
-    let convert = |_: ApiError| invalid("invalid node control operation");
-    let path = match operation {
-        Request::Witness(operation) => return witness::encode(operation),
-        Request::Policy => format!("{PREFIX}/policy"),
-        Request::Endpoints => format!("{PREFIX}/endpoints"),
-        Request::EndpointSettings => "/node/v4/proxy/endpoints".into(),
-        Request::EndpointReceipt {
-            controller_epoch,
-            command_id,
-        } => {
-            number(&controller_epoch.to_string(), false)?;
-            number(&command_id.to_string(), false)?;
-            format!("/node/v4/proxy/receipts/{controller_epoch}/{command_id}")
-        }
-        Request::EndpointCommand(command) => {
-            command.clone().into_store().map_err(convert)?;
-            let bytes = serde_json::to_vec(command)
-                .map_err(|_| invalid("cannot encode endpoint command"))?;
-            if bytes.len() > 4096 {
-                return Err(invalid("endpoint command exceeds size limit"));
-            }
-            return Ok((Method::POST, "/node/v4/proxy/commands".into(), bytes));
-        }
-        Request::UsersPage {
-            after,
-            limit,
-            include_deleted,
-        } => {
-            page_input(after, *limit, None)?;
-            let mut query = url::form_urlencoded::Serializer::new(String::new());
-            query.append_pair("limit", &limit.to_string()).append_pair(
-                "include_deleted",
-                if *include_deleted { "true" } else { "false" },
-            );
-            if let Some(after) = after {
-                query.append_pair("after", after);
-            }
-            format!("{PREFIX}/users?{}", query.finish())
-        }
-        Request::UsersSearch(query) => {
-            let mut encoded = url::form_urlencoded::Serializer::new(String::new());
-            encoded.append_pair("mode", query.mode().as_str());
-            encoded.append_pair("q", query.q());
-            encoded.append_pair("limit", &query.limit().to_string());
-            encoded.append_pair(
-                "include_deleted",
-                if query.include_deleted() {
-                    "true"
-                } else {
-                    "false"
-                },
-            );
-            if let Some(after) = query.after() {
-                encoded.append_pair("after", after);
-            }
-            format!("{PREFIX}/users/search?{}", encoded.finish())
-        }
-        Request::EgressAlerts(query) => return alerts::encode(query),
-        Request::OperationsAlerts(query) => return alerts::encode_operations(query),
-        Request::OperationsSnapshot => format!("{PREFIX}/operations-snapshot"),
-        Request::CredentialsPage {
-            after,
-            limit,
-            user_id,
-        } => {
-            page_input(after, *limit, user_id.as_deref())?;
-            let mut query = url::form_urlencoded::Serializer::new(String::new());
-            query.append_pair("limit", &limit.to_string());
-            if let Some(after) = after {
-                query.append_pair("after", after);
-            }
-            if let Some(user_id) = user_id {
-                query.append_pair("user_id", user_id);
-            }
-            format!("{PREFIX}/credentials?{}", query.finish())
-        }
-        Request::Receipt {
-            version,
-            controller_epoch,
-            command_id,
-        } => {
-            if !matches!(version, 1..=3 | 5) {
-                return Err(invalid("invalid receipt protocol version"));
-            }
-            decimal(&controller_epoch.to_string(), false).map_err(convert)?;
-            decimal(&command_id.to_string(), false).map_err(convert)?;
-            format!("/node/v{version}/proxy/receipts/{controller_epoch}/{command_id}")
-        }
-        Request::CredentialSecret(input) => return secrets::encode(input),
-        Request::Command(command) => {
-            command.clone().into_store().map_err(convert)?;
-            let bytes =
-                serde_json::to_vec(command).map_err(|_| invalid("cannot encode node command"))?;
-            if bytes.len() > 4096 {
-                return Err(invalid("node command exceeds its size limit"));
-            }
-            return Ok((Method::POST, format!("{PREFIX}/commands"), bytes));
-        }
-        Request::Maintenance | Request::MaintenanceCommand(_) => {
-            return maintenance::encode(operation);
-        }
-        Request::Runtime | Request::RuntimeDrain(_) | Request::RuntimeDrainStatus { .. } => {
-            return runtime::encode(operation);
-        }
-        Request::RoutingCommand(_)
-        | Request::PrefixesPage { .. }
-        | Request::AddressesPage { .. }
-        | Request::Address { .. }
-        | Request::PoolsPage { .. }
-        | Request::PoolMembersPage { .. }
-        | Request::UserRouting { .. }
-        | Request::HealthPage { .. } => return routing::encode(operation),
-        Request::PresetCommand(_)
-        | Request::UserPresets { .. }
-        | Request::PoolPreset { .. }
-        | Request::PresetCatalog => return presets::encode(operation),
-        Request::TrafficSnapshot
-        | Request::TrafficSnapshotV2
-        | Request::TrafficTotalsV2 { .. }
-        | Request::TrafficBucketsV2 { .. }
-        | Request::TrafficTotals { .. }
-        | Request::TrafficBuckets { .. } => {
-            return traffic::encode(operation);
-        }
-    };
-    Ok((Method::GET, path, Vec::new()))
-}
-
-fn page_input(after: &Option<String>, limit: u32, user: Option<&str>) -> io::Result<()> {
-    if !(1..=50).contains(&limit)
-        || after.as_deref().is_some_and(|id| !valid_id(id))
-        || user.is_some_and(|id| !valid_id(id))
-    {
-        return Err(invalid("invalid node page input"));
-    }
-    Ok(())
-}
-
-pub(super) fn envelope<T: DeserializeOwned>(
-    bytes: &[u8],
-    expected: &str,
-    version: u8,
-) -> io::Result<T> {
-    let value: Envelope<T> =
-        serde_json::from_slice(bytes).map_err(|_| invalid("invalid node control response"))?;
-    if value.version != version || value.node_id != expected || value.resource != RESOURCE {
-        return Err(invalid(
-            "node response does not match the selected identity and protocol",
-        ));
-    }
-    Ok(value.data)
-}
-
-pub(super) fn decode(
-    operation: &Request,
-    bytes: &[u8],
-    expected: &str,
-    status: StatusCode,
-) -> io::Result<Reply> {
-    match operation {
-        Request::CredentialSecret(input) => secrets::decode(input, bytes, expected),
-        Request::Witness(_) => Err(invalid(
-            "witness reply requires verified TLS authorization proof",
-        )),
-        Request::Runtime | Request::RuntimeDrain(_) | Request::RuntimeDrainStatus { .. } => {
-            runtime::decode(operation, bytes, expected, status)
-        }
-        Request::Maintenance | Request::MaintenanceCommand(_) => {
-            maintenance::decode(operation, bytes, expected, status)
-        }
-        Request::UsersSearch(query) => search::decode(query, bytes, expected),
-        Request::EgressAlerts(query) => alerts::decode(query, bytes, expected),
-        Request::OperationsAlerts(query) => alerts::decode_operations(query, bytes, expected),
-        Request::EndpointSettings
-        | Request::EndpointCommand(_)
-        | Request::EndpointReceipt { .. } => endpoints::decode(operation, bytes, expected),
-        Request::Endpoints => {
-            let value: crate::manage::proxy::EndpointCatalog = envelope(bytes, expected, VERSION)?;
-            value.validate(expected)?;
-            Ok(Reply::Endpoints(value))
-        }
-        Request::Policy => {
-            let value: Policy = envelope(bytes, expected, VERSION)?;
-            let saved = number(&value.saved_revision, false)?;
-            number(&value.controller_epoch, false)?;
-            number(&value.last_terminal_command, true)?;
-            if value
-                .controller_node_id
-                .as_deref()
-                .is_some_and(|id| !valid_id(id))
-                || !optional_revision(&value.applied_revision, saved)
-                || !optional_revision(&value.durable_applied_revision, saved)
+impl Query<Policy> {
+    pub(in crate::manage) fn policy() -> Self {
+        Self::get(format!("{PREFIX}/policy"), POLICY, |value, expected| {
+            if value.node_id != *expected
+                || value
+                    .applied_revision
+                    .is_some_and(|revision| revision > value.saved_revision)
+                || value
+                    .durable_applied_revision
+                    .is_some_and(|revision| revision > value.saved_revision)
                 || (!value.proxy_running && value.applied_revision.is_some())
                 || value.user_count as usize > crate::access::MAX_USERS
                 || value.credential_count as usize > crate::access::MAX_CREDENTIALS
             {
                 return Err(invalid("invalid node policy metadata"));
             }
-            Ok(Reply::Policy(value))
-        }
-        Request::UsersPage {
-            after,
-            limit,
-            include_deleted,
-        } => {
-            let value: Page<User> = envelope(bytes, expected, VERSION)?;
-            validate_page(&value, *limit)?;
-            let revision = number(&value.revision, false)?;
-            let mut previous = after.as_deref();
-            for user in &value.items {
-                validate_user(user)?;
-                if number(&user.revision, false)? > revision
-                    || (!include_deleted && user.deleted)
-                    || previous.is_some_and(|id| user.id.as_str() <= id)
-                {
-                    return Err(invalid("inconsistent node user page"));
-                }
-                previous = Some(&user.id);
-            }
-            if value
-                .next_cursor
-                .as_deref()
-                .is_some_and(|cursor| Some(cursor) != previous)
-                || value.items.is_empty() && value.next_cursor.is_some()
-            {
-                return Err(invalid("invalid node user cursor"));
-            }
-            Ok(Reply::UsersPage(value))
-        }
-        Request::CredentialsPage {
-            after,
-            limit,
-            user_id,
-        } => {
-            let value: Page<Credential> = envelope(bytes, expected, VERSION)?;
-            validate_page(&value, *limit)?;
-            let revision = number(&value.revision, false)?;
-            let mut previous = after.as_deref();
-            for credential in &value.items {
-                validate_credential(credential)?;
-                if number(&credential.verifier_revision, false)? > revision
-                    || previous.is_some_and(|id| credential.id.as_str() <= id)
-                    || user_id.as_ref().is_some_and(|id| id != &credential.user_id)
-                {
-                    return Err(invalid("node credential page changed its selected user"));
-                }
-                previous = Some(&credential.id);
-            }
-            if value
-                .next_cursor
-                .as_deref()
-                .is_some_and(|cursor| Some(cursor) != previous)
-                || value.items.is_empty() && value.next_cursor.is_some()
-            {
-                return Err(invalid("invalid node credential cursor"));
-            }
-            Ok(Reply::CredentialsPage(value))
-        }
-        Request::Receipt {
-            version,
-            controller_epoch,
-            command_id,
-        } => {
-            let mut value: Receipt = envelope(bytes, expected, *version)?;
-            value.version = *version;
-            validate_receipt(&value)?;
-            if number(&value.controller_epoch, false)? != *controller_epoch
-                || number(&value.command_id, false)? != *command_id
-            {
-                return Err(invalid("node receipt does not match the selected command"));
-            }
-            Ok(Reply::Receipt(value))
-        }
-        Request::Command(command) => {
-            let mut value: CommandReply = envelope(bytes, expected, VERSION)?;
-            value.receipt.version = VERSION;
-            validate_receipt(&value.receipt)?;
-            if value.receipt.controller_epoch != command.controller_epoch
-                || value.receipt.command_id != command.command_id
-                || (status == StatusCode::ACCEPTED)
-                    != (value.receipt.status == ReceiptStatus::Saved)
-                || value.secret_available != value.secret.is_some()
-                || value.routing.is_some()
-                || value.presets.is_some()
-                || value.secret.as_deref().is_some_and(|value| {
-                    value.len() != 43
-                        || !value.bytes().all(|byte| {
-                            byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_'
-                        })
-                })
-                || ((value.replayed || value.receipt.status == ReceiptStatus::Rejected)
-                    && (value.secret.is_some()
-                        || value.user.is_some()
-                        || value.credential.is_some()))
-            {
-                return Err(invalid("invalid node command result"));
-            }
-            if let Some(user) = &value.user {
-                validate_user(user)?;
-                let revision = number(
-                    value
-                        .receipt
-                        .policy_revision
-                        .as_deref()
-                        .ok_or_else(|| invalid("missing command revision"))?,
-                    false,
-                )?;
-                if number(&user.revision, false)? > revision
-                    || value.receipt.user_id.as_ref() != Some(&user.id)
-                {
-                    return Err(invalid("node command user does not match its receipt"));
-                }
-            }
-            if let Some(credential) = &value.credential {
-                validate_credential(credential)?;
-                if value.receipt.credential_id.as_ref() != Some(&credential.id)
-                    || value.receipt.user_id.as_ref() != Some(&credential.user_id)
-                {
-                    return Err(invalid(
-                        "node command credential does not match its receipt",
-                    ));
-                }
-            }
-            if value.secret.is_some()
-                && (!matches!(
-                    command.mutation,
-                    Mutation::CreateCredential { .. } | Mutation::RotateCredential { .. }
-                ) || value.credential.is_none())
-            {
-                return Err(invalid("unexpected node command secret"));
-            }
-            validate_command_result(command, &value)?;
-            Ok(Reply::Command(Box::new(value)))
-        }
-        Request::RoutingCommand(_)
-        | Request::PrefixesPage { .. }
-        | Request::AddressesPage { .. }
-        | Request::Address { .. }
-        | Request::PoolsPage { .. }
-        | Request::PoolMembersPage { .. }
-        | Request::UserRouting { .. }
-        | Request::HealthPage { .. } => routing::decode(operation, bytes, expected, status),
-        Request::PresetCommand(_)
-        | Request::UserPresets { .. }
-        | Request::PoolPreset { .. }
-        | Request::PresetCatalog => presets::decode(operation, bytes, expected, status),
-        Request::OperationsSnapshot
-        | Request::TrafficSnapshot
-        | Request::TrafficSnapshotV2
-        | Request::TrafficTotalsV2 { .. }
-        | Request::TrafficBucketsV2 { .. }
-        | Request::TrafficTotals { .. }
-        | Request::TrafficBuckets { .. } => Err(invalid(
-            "snapshot reply requires the verified TLS authorization proof",
-        )),
-    }
-}
-
-/// A syntactically valid reply can still belong to a different operation.
-/// Correlate immutable command facts before exposing metadata or a secret to
-/// the controller's outbox/browser bridge.
-fn validate_command_result(command: &Command, value: &CommandReply) -> io::Result<()> {
-    if value.receipt.status == ReceiptStatus::Rejected {
-        return Ok(());
-    }
-    let expected = number(&command.expected_policy_revision, false)?
-        .checked_add(1)
-        .filter(|value| *value <= i64::MAX as u64)
-        .ok_or_else(|| invalid("command revision is exhausted"))?;
-    if value
-        .receipt
-        .policy_revision
-        .as_deref()
-        .map(|value| number(value, false))
-        .transpose()?
-        != Some(expected)
-    {
-        return Err(invalid(
-            "node command revision does not match its policy CAS",
-        ));
-    }
-    let user = value.receipt.user_id.as_deref();
-    let credential = value.receipt.credential_id.as_deref();
-    let (user_operation, secret_operation) = match &command.mutation {
-        Mutation::CreateUser { .. } => (true, false),
-        Mutation::UpdateUser { id, .. }
-        | Mutation::SetUserActive { id, .. }
-        | Mutation::DeleteUser { id } => {
-            if user != Some(id.as_str()) {
-                return Err(invalid("node command changed a different user"));
-            }
-            (true, false)
-        }
-        Mutation::CreateCredential { user_id } => {
-            if user != Some(user_id.as_str()) {
-                return Err(invalid("node credential changed its owning user"));
-            }
-            (false, true)
-        }
-        Mutation::SetCredentialActive { id, .. } | Mutation::RevokeCredential { id } => {
-            if credential != Some(id.as_str()) {
-                return Err(invalid("node command changed a different credential"));
-            }
-            (false, false)
-        }
-        Mutation::RotateCredential { id } => {
-            if credential != Some(id.as_str()) {
-                return Err(invalid("node command rotated a different credential"));
-            }
-            (false, true)
-        }
-    };
-    if user_operation && credential.is_some() || !user_operation && credential.is_none() {
-        return Err(invalid("node receipt shape differs from its mutation"));
-    }
-    if !value.replayed
-        && (value.user.is_none()
-            || value.credential.is_some() == user_operation
-            || value.secret.is_some() != secret_operation)
-    {
-        return Err(invalid("node command omitted or added result material"));
-    }
-    if let Some(secret) = &value.secret {
-        let mut decoded = Zeroizing::new([0; 32]);
-        if !matches!(
-            URL_SAFE_NO_PAD.decode_slice(secret.as_bytes(), &mut *decoded),
-            Ok(32)
-        ) {
-            return Err(invalid("invalid generated node credential secret"));
-        }
-    }
-    Ok(())
-}
-
-pub(super) fn number(value: &str, zero: bool) -> io::Result<u64> {
-    decimal(value, zero).map_err(|_| invalid("invalid decimal in node control response"))
-}
-fn optional_revision(value: &Option<String>, maximum: u64) -> bool {
-    value
-        .as_deref()
-        .is_none_or(|value| number(value, false).is_ok_and(|value| value <= maximum))
-}
-fn validate_page<T>(page: &Page<T>, limit: u32) -> io::Result<()> {
-    number(&page.revision, false)?;
-    if page.items.len() > limit as usize
-        || page
-            .next_cursor
-            .as_deref()
-            .is_some_and(|value| !valid_id(value))
-    {
-        return Err(invalid("invalid node control page"));
-    }
-    Ok(())
-}
-pub(super) fn validate_user(user: &User) -> io::Result<()> {
-    crate::manage::views::validate_user(user)
-}
-fn validate_credential(credential: &Credential) -> io::Result<()> {
-    number(&credential.verifier_revision, false)?;
-    let mut id = [0; 16];
-    if credential.id.len() != 22
-        || !matches!(
-            URL_SAFE_NO_PAD.decode_slice(&credential.id, &mut id),
-            Ok(16)
-        )
-        || !valid_id(&credential.user_id)
-        || credential.syntax_version != 2
-        || credential.login.len() != 36
-        || !credential.login.starts_with("vp2_")
-        || (credential.revoked && credential.active)
-    {
-        return Err(invalid("invalid node credential metadata"));
-    }
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    for (index, byte) in id.into_iter().enumerate() {
-        if credential.login.as_bytes()[4 + index * 2] != HEX[usize::from(byte >> 4)]
-            || credential.login.as_bytes()[5 + index * 2] != HEX[usize::from(byte & 15)]
-        {
-            return Err(invalid("node login does not match its credential identity"));
-        }
-    }
-    Ok(())
-}
-pub(super) fn validate_receipt(receipt: &Receipt) -> io::Result<()> {
-    number(&receipt.controller_epoch, false)?;
-    number(&receipt.command_id, false)?;
-    if let Some(revision) = &receipt.policy_revision {
-        number(revision, false)?;
-    }
-    let rejected = receipt.status == ReceiptStatus::Rejected;
-    if !matches!(receipt.version, 1..=3 | 5)
-        || receipt
-            .routing
-            .as_ref()
-            .is_some_and(|reference| !valid_id(&reference.id))
-        || receipt
-            .preset
-            .as_ref()
-            .is_some_and(|reference| !valid_id(&reference.id))
-        || (receipt.version != 2 && receipt.routing.is_some())
-        || (receipt.version != 3 && receipt.preset.is_some())
-        || (receipt.version != 1 && (receipt.user_id.is_some() || receipt.credential_id.is_some()))
-        || (rejected && receipt.routing.is_some())
-        || (rejected && receipt.preset.is_some())
-        || (!rejected && receipt.version == 2 && receipt.routing.is_none())
-        || (!rejected && receipt.version == 3 && receipt.preset.is_none())
-    {
-        return Err(invalid("invalid versioned node receipt metadata"));
-    }
-    if receipt
-        .user_id
-        .as_deref()
-        .is_some_and(|value| !valid_id(value))
-        || receipt
-            .credential_id
-            .as_deref()
-            .is_some_and(|value| !valid_id(value))
-        || rejected != receipt.rejection.is_some()
-        || rejected
-            && (receipt.policy_revision.is_some()
-                || receipt.user_id.is_some()
-                || receipt.credential_id.is_some())
-        || !rejected
-            && (receipt.policy_revision.is_none()
-                || (receipt.version == 1 && receipt.user_id.is_none()))
-        || receipt.rejection.as_deref().is_some_and(|code| {
-            !matches!(
-                code,
-                "invalid_policy" | "policy_conflict" | "resource_not_found" | "policy_capacity"
+            Ok(())
+        })
+        .observed(|value, local| {
+            observed_position(
+                value.controller_node_id.as_ref(),
+                value.controller_epoch,
+                value.saved_revision,
+                local,
             )
         })
-    {
-        return Err(invalid("invalid node receipt metadata"));
     }
-    Ok(())
 }
 
-pub(super) fn remote_error(status: StatusCode, bytes: &[u8], version: u8) -> io::Error {
-    if version == 7
-        && let Some(code) = secrets::rejection_code(status, bytes)
-    {
-        return io::Error::other(RemoteError {
-            status: status.as_u16(),
-            code,
-        });
+impl Query<SettingsCatalog> {
+    pub(in crate::manage) fn endpoint_settings() -> Self {
+        Self::get(
+            format!("{PREFIX}/endpoint-settings"),
+            ENDPOINT_SETTINGS,
+            SettingsCatalog::validate,
+        )
     }
-    if version == 6
-        && let Some(code) = runtime::rejection_code(status, bytes)
-    {
-        return io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            RemoteError {
-                status: status.as_u16(),
-                code,
-            },
+}
+
+impl Query<Page<User>> {
+    pub(in crate::manage) fn users(request: PageRequest<UserId>, include_deleted: bool) -> Self {
+        let mut query = pagination(&request);
+        query.append_pair(
+            "include_deleted",
+            if include_deleted { "true" } else { "false" },
         );
+        Self::get(
+            format!("{PREFIX}/users?{}", query.finish()),
+            POLICY,
+            move |page, _| page.check_users(&request, include_deleted),
+        )
     }
-    remote_error_with_negotiation(status, bytes, matches!(version, 2 | 3 | 5 | 6 | 7))
 }
 
-fn remote_error_with_negotiation(
-    status: StatusCode,
-    bytes: &[u8],
-    allow_unsupported: bool,
-) -> io::Error {
-    remote_error_with_snapshot(status, bytes, allow_unsupported, false)
+impl Query<Page<User, user_search::UserSearchCursor>> {
+    pub(in crate::manage) fn search_users(query: user_search::Query) -> Self {
+        Self::get(
+            format!("{PREFIX}/users/search?{}", query.encode()),
+            POLICY,
+            move |page, peer| query.check_page(page, Some(peer)),
+        )
+    }
 }
 
-fn remote_error_with_snapshot(
-    status: StatusCode,
-    bytes: &[u8],
-    allow_unsupported: bool,
-    snapshot: bool,
-) -> io::Error {
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Detail {
-        code: String,
+impl Query<Page<Credential>> {
+    pub(in crate::manage) fn credentials(
+        request: PageRequest<CredentialId>,
+        user_id: Option<UserId>,
+    ) -> Self {
+        let mut query = pagination(&request);
+        if let Some(id) = &user_id {
+            query.append_pair("user_id", id);
+        }
+        Self::get(
+            format!("{PREFIX}/credentials?{}", query.finish()),
+            POLICY,
+            move |page, _| {
+                page.check(&request, |credential| {
+                    credential.validate(page.revision)?;
+                    if user_id.as_ref().is_some_and(|id| id != &credential.user_id) {
+                        return Err(invalid("node credential page changed its selected user"));
+                    }
+                    Ok(&credential.id)
+                })
+            },
+        )
     }
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct ErrorBody {
-        error: Detail,
+}
+
+pub(super) fn pagination<T>(
+    request: &PageRequest<Id<T>>,
+) -> url::form_urlencoded::Serializer<'static, String> {
+    let mut query = url::form_urlencoded::Serializer::new(String::new());
+    query.append_pair("limit", &request.limit.to_string());
+    if let Some(after) = &request.after {
+        query.append_pair("after", after);
     }
-    let code = serde_json::from_slice::<ErrorBody>(bytes)
-        .ok()
-        .and_then(|body| match body.error.code.as_str() {
-            "not_found" if allow_unsupported && status == StatusCode::NOT_FOUND => {
-                Some("node_protocol_unsupported")
-            }
-            "resource_managed" => Some("resource_managed"),
-            "witness_invalid" if status == StatusCode::BAD_REQUEST => Some("witness_invalid"),
-            "witness_conflict" if status == StatusCode::CONFLICT => Some("witness_conflict"),
-            "witness_capacity" if status == StatusCode::CONFLICT => Some("witness_capacity"),
-            "witness_denied" if status == StatusCode::FORBIDDEN => Some("witness_denied"),
-            "witness_upgrade_required" if status == StatusCode::SERVICE_UNAVAILABLE => {
-                Some("witness_upgrade_required")
-            }
-            "witness_busy" if status == StatusCode::SERVICE_UNAVAILABLE => Some("witness_busy"),
-            "witness_unavailable" if status == StatusCode::SERVICE_UNAVAILABLE => {
-                Some("witness_unavailable")
-            }
-            "owner_conflict" => Some("owner_conflict"),
-            "peer_not_authorized" => Some("peer_not_authorized"),
-            "peer_authorization_changed" => Some("peer_authorization_changed"),
-            "target_mismatch" => Some("target_mismatch"),
-            "controller_epoch_changed" => Some("controller_epoch_changed"),
-            "command_conflict" => Some("command_conflict"),
-            "command_out_of_order" => Some("command_out_of_order"),
-            "receipt_expired" => Some("receipt_expired"),
-            "resource_not_found" => Some("resource_not_found"),
-            "policy_busy" => Some("policy_busy"),
-            "policy_unavailable" => Some("policy_unavailable"),
-            "policy_publication_failed" => Some("policy_publication_failed"),
-            "authorization_busy" => Some("authorization_busy"),
-            "authorization_unavailable" => Some("authorization_unavailable"),
-            "request_timeout" => Some("request_timeout"),
-            "management_upgrade_required" => Some("management_upgrade_required"),
-            "health_unavailable" => Some("health_unavailable"),
-            "alerts_unavailable" if status == StatusCode::SERVICE_UNAVAILABLE => {
-                Some("alerts_unavailable")
-            }
-            "operations_alerts_capacity"
-                if snapshot && status == StatusCode::SERVICE_UNAVAILABLE =>
-            {
-                Some("operations_alerts_capacity")
-            }
-            "invalid_alert_query" if status == StatusCode::BAD_REQUEST => {
-                Some("invalid_alert_query")
-            }
-            "alerts_changed" if status == StatusCode::CONFLICT => Some("alerts_changed"),
-            "traffic_busy" => Some("traffic_busy"),
-            "traffic_unavailable" => Some("traffic_unavailable"),
-            "traffic_protocols_unsupported"
-                if allow_unsupported && status == StatusCode::SERVICE_UNAVAILABLE =>
-            {
-                Some("traffic_protocols_unsupported")
-            }
-            "proxy_unavailable" => Some("proxy_unavailable"),
-            "invalid_endpoint" => Some("invalid_endpoint"),
-            "endpoint_revision_changed" => Some("endpoint_revision_changed"),
-            "endpoint_configuration_changed" => Some("endpoint_configuration_changed"),
-            "endpoint_capacity" => Some("endpoint_capacity"),
-            "invalid_user_search" if status == StatusCode::BAD_REQUEST => {
-                Some("invalid_user_search")
-            }
-            "invalid_user_search_cursor" if status == StatusCode::BAD_REQUEST => {
-                Some("invalid_user_search_cursor")
-            }
-            "user_search_changed" if status == StatusCode::CONFLICT => Some("user_search_changed"),
-            _ => None,
-        })
-        .unwrap_or("node_request_rejected");
+    query
+}
+
+impl Rpc<changes::Saved> {
+    pub(in crate::manage) fn change(
+        administrator: AdminId,
+        request: changes::Input,
+    ) -> io::Result<Self> {
+        let mut rpc = Self::post(
+            changes::PATH.into(),
+            POLICY,
+            Effect::Change {
+                epoch: request.expected_epoch,
+                policy: request.expected_policy_revision(),
+            },
+            Delegated {
+                source_administrator_id: administrator,
+                request,
+            },
+            changes::check,
+        )?;
+        rpc.position = |value, _| {
+            Ok(value.applied.map(|_| Position {
+                epoch: value.controller_epoch,
+                policy_revision: value.revision,
+            }))
+        };
+        Ok(rpc)
+    }
+}
+
+impl Rpc<crate::manage::drain::Status> {
+    pub(in crate::manage) fn drain(
+        administrator: AdminId,
+        request: crate::manage::drain::Request,
+    ) -> io::Result<Self> {
+        let command = Delegated {
+            source_administrator_id: administrator,
+            request,
+        };
+        let mut rpc = Self::post(
+            runtime::DRAIN_PATH.into(),
+            runtime::RUNTIME,
+            Effect::Drain {
+                epoch: command.request.expected_epoch,
+            },
+            command,
+            runtime::check,
+        )?;
+        rpc.position = runtime::position;
+        Ok(rpc)
+    }
+}
+
+impl Rpc<CredentialSecret> {
+    pub(in crate::manage) fn credential_secret(
+        id: CredentialId,
+        input: views::SecretRequest,
+    ) -> io::Result<Self> {
+        Self::post(
+            format!("{PREFIX}/credentials/{id}/secret"),
+            secrets::SECRET,
+            Effect::Secret {
+                epoch: input.controller_epoch,
+            },
+            input,
+            move |input, value| secrets::check(&id, input, value),
+        )
+    }
+}
+
+fn remote_error(status: StatusCode, bytes: &[u8]) -> io::Error {
+    // Match exact status/code pairs. A peer controls its error body, so only
+    // local constants may escape as browser diagnostics or known refusals.
+    let codes: &[&str] = match status {
+        StatusCode::BAD_REQUEST => &[
+            "witness_invalid",
+            "invalid_policy",
+            "invalid_alert_query",
+            "invalid_endpoint",
+            "invalid_user_search",
+            "invalid_user_search_cursor",
+        ],
+        StatusCode::FORBIDDEN => &[
+            "peer_not_authorized",
+            "peer_authorization_changed",
+            "policy_denied",
+            "witness_denied",
+        ],
+        StatusCode::NOT_FOUND => &["resource_not_found"],
+        StatusCode::CONFLICT => &[
+            "target_mismatch",
+            "controller_epoch_changed",
+            "policy_conflict",
+            "policy_capacity",
+            "proxy_restart_required",
+            "proxy_runtime_changed",
+            "proxy_already_draining",
+            "proxy_runtime_stopping",
+            "proxy_runtime_unavailable",
+            "proxy_admission_not_paused",
+            "proxy_policy_unavailable",
+            "credential_secret_not_saved",
+            "credential_secret_changed",
+            "alerts_changed",
+            "endpoint_revision_changed",
+            "endpoint_configuration_changed",
+            "endpoint_capacity",
+            "user_search_changed",
+            "witness_conflict",
+            "witness_capacity",
+        ],
+        StatusCode::SERVICE_UNAVAILABLE => &[
+            "policy_busy",
+            "policy_unavailable",
+            "policy_publication_failed",
+            "authorization_busy",
+            "authorization_unavailable",
+            "request_timeout",
+            "health_unavailable",
+            "alerts_unavailable",
+            "operations_alerts_capacity",
+            "traffic_busy",
+            "traffic_unavailable",
+            "credential_secret_key_unavailable",
+            "credential_secret_invalid",
+            "witness_busy",
+            "witness_unavailable",
+        ],
+        _ => &[],
+    };
+    let code = match (status, api::error_code(bytes)) {
+        (StatusCode::NOT_FOUND, Some("not_found")) => "node_protocol_unsupported",
+        (_, code) => codes
+            .iter()
+            .copied()
+            .find(|&known| Some(known) == code)
+            .unwrap_or("node_request_rejected"),
+    };
+    let kind = match status {
+        StatusCode::FORBIDDEN => io::ErrorKind::PermissionDenied,
+        StatusCode::CONFLICT => io::ErrorKind::AlreadyExists,
+        _ => io::ErrorKind::Other,
+    };
     io::Error::new(
-        if status == StatusCode::FORBIDDEN {
-            io::ErrorKind::PermissionDenied
-        } else if status == StatusCode::CONFLICT {
-            io::ErrorKind::AlreadyExists
-        } else {
-            io::ErrorKind::Other
-        },
+        kind,
         RemoteError {
             status: status.as_u16(),
             code,
         },
     )
 }
-fn invalid(message: &'static str) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, message)
-}
 
 #[cfg(test)]
 mod tests {
-    fn command() -> serde_json::Value {
-        serde_json::json!({"version":1,"target_node_id":"AAAAAAAAAAAAAAAAAAAAAA","resource":"proxy_policy","controller_epoch":"2","command_id":"1","expected_policy_revision":"1","source_administrator_id":"AQEBAQEBAQEBAQEBAQEBAQ","mutation":{"action":"create_user","name":"remote user","protocols":["http"],"concurrent_limit":2}})
-    }
-
     use super::*;
+    use crate::manage::{remote_traffic::classify, store::remote_traffic::Failure};
 
     #[test]
     fn transport_permission_denied_is_not_a_peer_authorization_error() {
@@ -1093,12 +772,7 @@ mod tests {
             ),
             "connect",
         );
-        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
-        assert!(
-            error
-                .get_ref()
-                .is_some_and(|error| error.is::<TransportError>())
-        );
+        assert!(matches!(classify(&error), Failure::Unavailable));
         assert!(!format!("{error:?}").contains("operating-system detail"));
         // A synthetic native code proves preservation on every platform; it
         // does not claim to reproduce a Windows socket failure on this host.
@@ -1112,67 +786,58 @@ mod tests {
             .unwrap();
         assert_eq!(detail.os_error, Some(10013));
         assert!(format!("{error:?}").contains("10013"));
-        assert_eq!(error.to_string(), "node control transport failed (connect)");
 
         let error = remote_error(
             StatusCode::FORBIDDEN,
             br#"{"error":{"code":"peer_not_authorized"}}"#,
-            1,
         );
-        assert!(
-            error
-                .get_ref()
-                .is_some_and(|error| error.is::<RemoteError>())
-        );
-    }
-
-    fn receipt(status: &str) -> serde_json::Value {
-        serde_json::json!({"controller_epoch":"2","command_id":"1","status":status,"policy_revision":"2","rejection":null,"user_id":"AAAAAAAAAAAAAAAAAAAAAA","credential_id":null})
-    }
-    fn envelope(data: serde_json::Value) -> Vec<u8> {
-        serde_json::to_vec(&serde_json::json!({"version":1,"node_id":"AAAAAAAAAAAAAAAAAAAAAA","resource":"proxy_policy","data":data})).unwrap()
+        assert!(matches!(classify(&error), Failure::NotAuthorized));
     }
 
     #[test]
-    fn client_checks_target_identity_receipt_namespace_and_saved_http_semantics() {
-        let operation = Request::Receipt {
-            version: 1,
-            controller_epoch: 2,
-            command_id: 1,
+    fn changed_identity_is_bound_to_target_owner_revision_and_operation() {
+        let id = "AAAAAAAAAAAAAAAAAAAAAA";
+        let peer = "AQEBAQEBAQEBAQEBAQEBAQ";
+        let call = Delegated {
+            source_administrator_id: id.parse().unwrap(),
+            request: changes::Input {
+                expected_node_id: peer.parse().unwrap(),
+                expected_epoch: Revision::new(2).unwrap(),
+                expected_revision: Revision::new(4).unwrap(),
+                change: changes::Edit::User(store::UserChange::SetUserActive {
+                    id: id.parse().unwrap(),
+                    active: false,
+                }),
+            },
         };
-        let bytes = envelope(receipt("applied"));
-        assert!(decode(&operation, &bytes, "AAAAAAAAAAAAAAAAAAAAAA", StatusCode::OK).is_ok());
-        assert!(decode(&operation, &bytes, "AQEBAQEBAQEBAQEBAQEBAQ", StatusCode::OK).is_err());
-        let mut wrong = receipt("applied");
-        wrong["command_id"] = "2".into();
-        assert!(
-            decode(
-                &operation,
-                &envelope(wrong),
-                "AAAAAAAAAAAAAAAAAAAAAA",
-                StatusCode::OK
-            )
-            .is_err()
-        );
-        let command: Command = serde_json::from_value(command()).unwrap();
-        let data = serde_json::json!({"receipt":receipt("saved"),"replayed":true,"user":null,"credential":null,"secret":null,"secret_available":false});
-        assert!(
-            decode(
-                &Request::Command(command.clone()),
-                &envelope(data.clone()),
-                "AAAAAAAAAAAAAAAAAAAAAA",
-                StatusCode::ACCEPTED
-            )
-            .is_ok()
-        );
-        assert!(
-            decode(
-                &Request::Command(command),
-                &envelope(data),
-                "AAAAAAAAAAAAAAAAAAAAAA",
-                StatusCode::OK
-            )
-            .is_err()
-        );
+        let saved = serde_json::json!({
+            "version":1, "node_id":peer, "resource":"proxy_policy",
+            "data":{"controller_epoch":"2", "revision":"5", "applied":false,
+                "result":{"kind":"identity","data":{"user":{
+                    "id":id,"name":"user","deleted":false,"active":false,"protocols":[],"concurrent_limit":1,"revision":"3"
+                },"credential":null,"secret":null}}}
+        });
+        let check = |value: &serde_json::Value| {
+            let saved = POLICY.decode(
+                &serde_json::to_vec(value).unwrap(),
+                &call.request.expected_node_id,
+            )?;
+            changes::check(&call, &saved)
+        };
+        assert!(check(&saved).is_ok());
+        let mut unchanged = saved.clone();
+        unchanged["data"]["result"]["data"]["user"]["active"] = true.into();
+        assert!(check(&unchanged).is_err());
+        for (field, changed) in [
+            ("/node_id", id),
+            ("/data/controller_epoch", "1"),
+            ("/data/revision", "6"),
+            ("/data/result/data/user/id", peer),
+            ("/data/result/data/secret", "unexpected"),
+        ] {
+            let mut other = saved.clone();
+            *other.pointer_mut(field).unwrap() = changed.into();
+            assert!(check(&other).is_err(), "{field}");
+        }
     }
 }

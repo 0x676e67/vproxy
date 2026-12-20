@@ -4,32 +4,33 @@ import {
   Checkbox,
   Collapse,
   Form,
-  Input,
   Modal,
-  Select,
   Space,
   Tag,
   Typography,
 } from "antd";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type SetStateAction } from "react";
 import Table from "../../components/DataTable";
-import {
-  ApiError,
-  apiError,
-  type ManagementClient,
-  type SessionView,
-} from "../../api/client";
+import { ApiError, apiError } from "../../api/client";
+import { queries } from "../../api/contract";
 import { errorMessage } from "../../api/messages";
 import {
-  userSearchQuery,
+  trimSearch,
   type Page,
   type ProxyUser,
   type UserSearchInput,
   type UserSearchOptions,
 } from "../../api/proxy";
-import type { Target, TargetPage } from "../../api/targets";
+import {
+  MAX_TARGETS,
+  TARGET_PAGE_SIZE,
+  type Target,
+  type TargetPage,
+} from "../../api/targets";
 import { useManagement } from "../../auth/context";
+import type { SessionWork } from "../../auth/session";
 import { useMessages, type MessageKey } from "../../hooks/useMessages";
+import { UserSearchFields } from "./UserSearch";
 
 export type UserLocation = {
   targetId: string | null;
@@ -37,32 +38,21 @@ export type UserLocation = {
   includeDeleted: boolean;
 };
 
-// This matches the existing managed-target capacity; local is a separate scope.
-const MAX_TARGETS = 128;
 const LOCAL = "local";
-type Scope = { targetId: string | null; name: string };
+type ReadKind = "directory" | "search";
 type Group = {
-  scope: Scope;
-  status:
-    "unread" | "reading" | "ready" | "cancelled" | "failed" | "unsupported";
+  target: Target | null;
+  status: "unread" | "reading" | "ready" | "cancelled" | "failed";
   cursors: (string | undefined)[];
   page: Page<ProxyUser> | null;
   error: ApiError | null;
 };
-type Read = {
-  abort: AbortController;
-  serial: number;
-  generation: number;
-  session: SessionView;
-};
-const keyOf = (scope: Scope) => scope.targetId ?? LOCAL;
 const statusKeys = {
   unread: "users.crossUnread",
   reading: "users.crossReading",
   ready: "users.crossReady",
   cancelled: "users.crossCancelled",
   failed: "users.crossFailed",
-  unsupported: "users.searchUnsupported",
 } as const satisfies Record<Group["status"], MessageKey>;
 
 /** Explicit, read-only searches. Each group owns its cursor and observation;
@@ -75,98 +65,67 @@ export default function CrossNodeSearch({
   onLocate: (location: UserLocation) => void;
 }) {
   const { t } = useMessages();
+  const caption = (target: Target | null) =>
+    target ? `${target.name} · ${target.node_id}` : t("control.localScope");
   const { controller, state } = useManagement();
-  const [form] = Form.useForm<UserSearchInput>();
-  const generation = useRef(controller.generation());
-  const session = useRef(state.session);
+  const [generation] = useState(controller.generation);
+  const [session] = useState(state.session);
   const mounted = useRef(true);
-  const active = useRef<Read | null>(null);
+  const active = useRef<AbortController | null>(null);
   const serial = useRef(0);
   const submittedSerial = useRef<number | null>(null);
-  const known = useRef(new Map<string, Target>());
+  const [known, setKnown] = useState(() => new Map<string, Target>());
   const applied = useRef<UserSearchOptions | null>(null);
-  const groupsRef = useRef<Group[]>([]);
   const [groups, setGroups] = useState<Group[]>([]);
-  const [working, setWorking] = useState(false);
+  const [working, setWorking] = useState<ReadKind | null>(null);
   const [directory, setDirectory] = useState<TargetPage | null>(null);
   const [directoryCursors, setDirectoryCursors] = useState<
     (string | undefined)[]
   >([undefined]);
   const [directoryError, setDirectoryError] = useState<ApiError | null>(null);
-  const [loaded, setLoaded] = useState<Target[]>([]);
   const [selected, setSelected] = useState<string[]>([]);
-  const selectedRef = useRef<string[]>([]);
   const [includeDeleted, setIncludeDeleted] = useState(false);
   const [searchError, setSearchError] = useState<ApiError | null>(null);
-  const available =
-    state.phase === "authenticated" &&
-    !state.busy &&
-    state.session === session.current &&
-    controller.generation() === generation.current;
-
-  const usable = () => {
-    const current = controller.snapshot();
-    return (
-      mounted.current &&
-      current.phase === "authenticated" &&
-      !current.busy &&
-      current.session === session.current &&
-      controller.generation() === generation.current
-    );
-  };
-  const current = (read: Read) =>
-    usable() &&
-    active.current === read &&
-    !read.abort.signal.aborted &&
-    read.serial === serial.current &&
-    read.generation === controller.generation();
-  const publish = (change: (previous: Group[]) => Group[]) => {
-    const next = change(groupsRef.current);
-    groupsRef.current = next;
-    setGroups(next);
-  };
-  const begin = (): Read | null => {
-    if (!usable() || !session.current || active.current) return null;
-    const read = {
-      abort: new AbortController(),
-      serial: ++serial.current,
-      generation: controller.generation(),
-      session: session.current,
-    };
+  const sameSession = (snapshot: typeof state) =>
+    session !== null &&
+    snapshot.session === session &&
+    !snapshot.busy &&
+    controller.generation() === generation;
+  const available = sameSession(state);
+  const usable = () => mounted.current && sameSession(controller.snapshot());
+  const current = (read: AbortController) =>
+    usable() && active.current === read && !read.signal.aborted;
+  const begin = (kind: ReadKind) => {
+    if (!usable() || active.current) return null;
+    ++serial.current;
+    const read = new AbortController();
     active.current = read;
-    setWorking(true);
+    setWorking(kind);
     return read;
   };
-  const finish = (read: Read) => {
+  const finish = (read: AbortController) => {
     if (active.current === read) {
       active.current = null;
-      if (mounted.current) setWorking(false);
+      if (mounted.current) setWorking(null);
     }
   };
-  const one = async <T,>(
-    read: Read,
-    work: (client: ManagementClient, signal: AbortSignal) => Promise<T>,
-  ) => {
-    if (!current(read)) throw new DOMException("Aborted", "AbortError");
-    // Each GET passes through the session fence independently, including its
-    // authentication-loss handling, before any partial result is published.
-    return controller.resource(
-      read.session,
-      (client, _csrf, signal) => work(client, signal),
-      read.abort.signal,
-    );
+  const one = <T,>(read: AbortController, work: SessionWork<T>) => {
+    if (!session || !current(read))
+      throw new DOMException("Aborted", "AbortError");
+    return controller.resource(session, work, read.signal);
   };
-  const invalidate = () => {
+  // Editing the search criteria cannot invalidate the node directory.
+  const reset = (scope: "search" | "all") => {
     ++serial.current;
-    active.current?.abort.abort();
+    if (scope === "all" || working === "search") active.current?.abort();
     applied.current = null;
-    publish(() => []);
+    setGroups([]);
     setSearchError(null);
   };
   const cancel = () => {
     ++serial.current;
-    active.current?.abort.abort();
-    publish((previous) =>
+    active.current?.abort();
+    setGroups((previous) =>
       previous.map((group) =>
         group.status === "reading" || group.status === "unread"
           ? { ...group, status: "cancelled", page: null, error: null }
@@ -175,37 +134,30 @@ export default function CrossNodeSearch({
     );
   };
   const close = () => {
-    invalidate();
+    reset("all");
     onClose();
   };
 
   const readDirectory = async (
     cursors: (string | undefined)[],
   ): Promise<void> => {
-    const read = begin();
+    const read = begin("directory");
     if (!read) return;
     setDirectory(null);
     setDirectoryCursors(cursors);
     setDirectoryError(null);
     try {
-      const page = await one(read, (client, signal) =>
-        client.targets({ after: cursors.at(-1), limit: 25 }, signal),
+      const page = await one(read, (client, _csrf, signal) =>
+        client.targets(
+          { after: cursors.at(-1), limit: TARGET_PAGE_SIZE },
+          signal,
+        ),
       );
       if (!current(read)) return;
-      const after = cursors.at(-1);
-      // The decoder bounds each page; a directory continuation must also move
-      // past its requested ID instead of allowing an explicit Next cycle.
-      if (
-        (after !== undefined &&
-          page.items.some((target) => target.node_id <= after)) ||
-        (page.next_cursor !== null && cursors.includes(page.next_cursor))
-      )
-        throw new ApiError("format");
-      const next = new Map(known.current);
+      const next = new Map(known);
       for (const target of page.items) next.set(target.node_id, target);
       if (next.size > MAX_TARGETS) throw new ApiError("format");
-      known.current = next;
-      setLoaded([...next.values()]);
+      setKnown(next);
       setDirectory(page);
     } catch (failure) {
       if (current(read)) setDirectoryError(apiError(failure));
@@ -215,27 +167,24 @@ export default function CrossNodeSearch({
   };
 
   const readGroup = async (
-    read: Read,
+    read: AbortController,
     group: Group,
     options: UserSearchOptions,
     cursors: (string | undefined)[],
     expectedRevision?: string,
   ): Promise<boolean> => {
     if (!current(read)) return false;
-    const key = keyOf(group.scope);
-    publish((previous) =>
-      previous.map((entry) =>
-        keyOf(entry.scope) === key
-          ? { ...entry, status: "reading", page: null, error: null }
-          : entry,
-      ),
-    );
+    const update = (next: Group) =>
+      setGroups((previous) =>
+        previous.map((entry) =>
+          entry.target?.node_id === next.target?.node_id ? next : entry,
+        ),
+      );
+    update({ ...group, status: "reading", page: null, error: null });
     try {
       const query = { ...options, after: cursors.at(-1) };
-      const page = await one(read, (client, signal) =>
-        group.scope.targetId === null
-          ? client.userSearch(query, signal)
-          : client.targetUserSearch(group.scope.targetId, query, signal),
+      const page = await one(read, (client, _csrf, signal) =>
+        client.userSearch(group.target?.node_id ?? null, query, signal),
       );
       if (!current(read)) return false;
       // Returning to page one is still part of this observation. Only an
@@ -244,56 +193,37 @@ export default function CrossNodeSearch({
         throw new ApiError("server", "user_search_changed", 409);
       if (page.next_cursor !== null && cursors.includes(page.next_cursor))
         throw new ApiError("format");
-      publish((previous) =>
-        previous.map((entry) =>
-          keyOf(entry.scope) === key
-            ? { ...entry, status: "ready", page, cursors, error: null }
-            : entry,
-        ),
-      );
+      update({ ...group, status: "ready", page, cursors, error: null });
     } catch (failure) {
       // resource already invalidates the session for authentication_required.
       // Peer denial and busy remain failures of this group, never local fallback.
       if (!current(read)) return false;
-      const error = apiError(failure);
-      const unsupported =
-        error.status === 502 && error.code === "user_search_unsupported";
-      publish((previous) =>
-        previous.map((entry) =>
-          keyOf(entry.scope) === key
-            ? {
-                ...entry,
-                status: unsupported ? "unsupported" : "failed",
-                page: null,
-                cursors: [undefined],
-                error,
-              }
-            : entry,
-        ),
-      );
+      update({
+        ...group,
+        status: "failed",
+        page: null,
+        cursors: [undefined],
+        error: apiError(failure),
+      });
     }
     return current(read);
   };
 
   const search = async (fields: UserSearchInput): Promise<void> => {
-    if (!usable() || active.current || selectedRef.current.length === 0) return;
+    if (!usable() || active.current || selected.length === 0) return;
     const options: UserSearchOptions = {
       mode: fields.mode,
-      q: fields.q.trim(),
-      limit: 25,
+      q: trimSearch(fields.q),
+      limit: queries["/proxy/users/search"].limit.default,
       include_deleted: includeDeleted,
     };
     let initial: Group[];
     try {
-      userSearchQuery(options);
-      initial = selectedRef.current.map((key): Group => {
-        const target = known.current.get(key);
+      initial = selected.map((key): Group => {
+        const target = known.get(key);
         if (key !== LOCAL && !target) throw new ApiError("format");
         return {
-          scope: {
-            targetId: target?.node_id ?? null,
-            name: target?.name ?? t("control.localScope"),
-          },
+          target: target ?? null,
           status: "unread",
           cursors: [undefined],
           page: null,
@@ -304,11 +234,11 @@ export default function CrossNodeSearch({
       setSearchError(apiError(failure));
       return;
     }
-    const read = begin();
+    const read = begin("search");
     if (!read) return;
     applied.current = options;
     setSearchError(null);
-    publish(() => initial);
+    setGroups(initial);
     try {
       for (const group of initial) {
         if (!(await readGroup(read, group, options, [undefined]))) break;
@@ -322,7 +252,7 @@ export default function CrossNodeSearch({
     direction: "restart" | "previous" | "next",
   ): Promise<void> => {
     const options = applied.current;
-    if (!options || !groupsRef.current.includes(group)) return;
+    if (!options) return;
     const expectedRevision =
       direction === "restart" ? undefined : group.page?.revision;
     if (direction !== "restart" && expectedRevision === undefined) return;
@@ -333,7 +263,7 @@ export default function CrossNodeSearch({
     else if (direction === "next" && group.page?.next_cursor)
       cursors = [...group.cursors, group.page.next_cursor];
     else return;
-    const read = begin();
+    const read = begin("search");
     if (!read) return;
     try {
       await readGroup(read, group, options, cursors, expectedRevision);
@@ -341,33 +271,21 @@ export default function CrossNodeSearch({
       finish(read);
     }
   };
-  const choose = (values: string[]) => {
+  const choose = (values: SetStateAction<string[]>) => {
     if (!usable()) return;
-    invalidate();
-    selectedRef.current = values;
+    reset("search");
     setSelected(values);
   };
   const toggle = (key: string) =>
-    choose(
-      selectedRef.current.includes(key)
-        ? selectedRef.current.filter((value) => value !== key)
-        : [...selectedRef.current, key],
+    choose((previous) =>
+      previous.includes(key)
+        ? previous.filter((value) => value !== key)
+        : [...previous, key],
     );
   const locate = (group: Group, user: ProxyUser) => {
-    const latest = groupsRef.current.find(
-      (entry) => keyOf(entry.scope) === keyOf(group.scope),
-    );
-    if (
-      !usable() ||
-      active.current ||
-      !applied.current ||
-      latest !== group ||
-      latest.status !== "ready" ||
-      !latest.page?.items.includes(user)
-    )
-      return;
+    if (!usable() || active.current || !applied.current) return;
     onLocate({
-      targetId: group.scope.targetId,
+      targetId: group.target?.node_id ?? null,
       userId: user.id,
       includeDeleted: applied.current.include_deleted === true,
     });
@@ -379,14 +297,13 @@ export default function CrossNodeSearch({
     return () => {
       mounted.current = false;
       ++serial.current;
-      active.current?.abort.abort();
+      active.current?.abort();
       active.current = null;
     };
   }, [controller]);
   useEffect(() => {
     if (!available) {
-      invalidate();
-      selectedRef.current = [];
+      reset("all");
       setSelected([]);
       setDirectory(null);
       setDirectoryError(null);
@@ -394,9 +311,9 @@ export default function CrossNodeSearch({
   }, [available]);
 
   const completed = groups.filter((group) =>
-    ["ready", "failed", "unsupported"].includes(group.status),
+    ["ready", "failed"].includes(group.status),
   ).length;
-  const blocked = working || !available;
+  const blocked = working !== null || !available;
   return (
     <Modal
       open={available}
@@ -420,13 +337,13 @@ export default function CrossNodeSearch({
             <Typography.Text type="secondary">
               {t("users.crossSelected", {
                 count: selected.length,
-                loaded: loaded.length,
+                loaded: known.size,
               })}
             </Typography.Text>
             <Space wrap>
               <Button
                 disabled={!available}
-                onClick={() => choose([LOCAL, ...known.current.keys()])}
+                onClick={() => choose([LOCAL, ...known.keys()])}
               >
                 {t("users.crossSelectLoaded")}
               </Button>
@@ -444,7 +361,7 @@ export default function CrossNodeSearch({
                   disabled={!available}
                   onChange={() => toggle(LOCAL)}
                 >
-                  {t("control.localScope")}
+                  {caption(null)}
                 </Checkbox>
                 {directory?.items.map((target) => (
                   <Checkbox
@@ -454,7 +371,7 @@ export default function CrossNodeSearch({
                     onChange={() => toggle(target.node_id)}
                   >
                     <span className="managed-identifier">
-                      {target.name} · {target.node_id}
+                      {caption(target)}
                     </span>
                   </Checkbox>
                 ))}
@@ -514,7 +431,7 @@ export default function CrossNodeSearch({
         </section>
         <Form<UserSearchInput>
           name="cross-node-user-search"
-          form={form}
+          disabled={!available}
           layout="vertical"
           initialValues={{ mode: "name", q: "" }}
           aria-label={t("users.crossSearchForm")}
@@ -536,48 +453,17 @@ export default function CrossNodeSearch({
           onFinishFailed={() => {
             submittedSerial.current = null;
           }}
-          onValuesChange={invalidate}
+          onValuesChange={() => reset("search")}
         >
           <div style={{ display: "flex", flexWrap: "wrap", gap: 16 }}>
-            <Form.Item name="mode" label={t("users.searchMode")}>
-              <Select
-                disabled={!available}
-                style={{ width: 140 }}
-                options={[
-                  { value: "name", label: t("users.searchName") },
-                  { value: "id", label: t("users.searchId") },
-                ]}
-              />
-            </Form.Item>
-            <Form.Item
-              name="q"
-              label={t("users.searchQuery")}
-              dependencies={["mode"]}
-              style={{ flex: "1 1 240px", minWidth: 0 }}
-              rules={[
-                {
-                  validator: async (_, value: unknown) => {
-                    try {
-                      userSearchQuery({
-                        mode: form.getFieldValue("mode"),
-                        q: typeof value === "string" ? value.trim() : "",
-                      });
-                    } catch {
-                      throw new Error(t("users.searchInvalid"));
-                    }
-                  },
-                },
-              ]}
-            >
-              <Input disabled={!available} autoComplete="off" />
-            </Form.Item>
+            <UserSearchFields crossNode />
           </div>
           <Space orientation="vertical" className="full-width">
             <Checkbox
               disabled={!available}
               checked={includeDeleted}
               onChange={(event) => {
-                invalidate();
+                reset("search");
                 setIncludeDeleted(event.target.checked);
               }}
             >
@@ -591,7 +477,7 @@ export default function CrossNodeSearch({
               >
                 {t("users.searchSubmit")}
               </Button>
-              <Button disabled={!working} onClick={cancel}>
+              <Button disabled={working !== "search"} onClick={cancel}>
                 {t("users.crossCancel")}
               </Button>
               <Button onClick={close}>{t("users.crossClose")}</Button>
@@ -608,30 +494,23 @@ export default function CrossNodeSearch({
             </Typography.Text>
             <Collapse
               items={groups.map((group) => ({
-                key: keyOf(group.scope),
+                key: group.target?.node_id ?? LOCAL,
                 label: (
                   <Space wrap>
                     <span className="managed-identifier">
-                      {group.scope.name} ·{" "}
-                      {group.scope.targetId ?? t("control.localScope")}
+                      {caption(group.target)}
                     </span>
                     <Tag>{t(statusKeys[group.status])}</Tag>
                   </Space>
                 ),
                 children: (
-                  <section
-                    aria-label={`${group.scope.name} · ${group.scope.targetId ?? t("control.localScope")}`}
-                  >
+                  <section aria-label={caption(group.target)}>
                     <Space orientation="vertical" className="full-width">
                       {group.error && (
                         <Alert
                           type="warning"
                           showIcon
-                          title={t(
-                            group.status === "unsupported"
-                              ? "users.searchUnsupported"
-                              : errorMessage(group.error),
-                          )}
+                          title={t(errorMessage(group.error))}
                           description={
                             group.error.status === 409 &&
                             group.error.code === "user_search_changed"
@@ -640,9 +519,6 @@ export default function CrossNodeSearch({
                           }
                         />
                       )}
-                      <Typography.Text>
-                        {t(statusKeys[group.status])}
-                      </Typography.Text>
                       {group.page && (
                         <>
                           <Typography.Text>

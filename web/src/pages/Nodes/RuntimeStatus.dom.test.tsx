@@ -10,95 +10,61 @@ import {
 } from "@testing-library/react";
 import { ConfigProvider } from "antd";
 import { StrictMode, useState } from "react";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { ManagementClient } from "../../api/client";
-import { jsonResponse, sessionFixture } from "../../api/client.fixtures";
 import {
+  jsonResponse,
+  sessionFixture,
   LOCAL,
   PEER,
   JOB,
   targetFixture,
-} from "../../api/maintenance.fixtures";
+} from "../../api/client.fixtures";
 import { runtimeFixture, RUNTIME } from "../../api/runtime.fixtures";
 import type { DrainRequest, RuntimeStatus as Status } from "../../api/runtime";
 import { ManagementProvider, useManagement } from "../../auth/context";
 import type { SessionController } from "../../auth/session";
 import ManagementGate from "../../components/ManagementGate";
-import en from "../../locales/en-US";
-import zh from "../../locales/zh-CN";
+import messages from "../../locales/en-US";
+import MaintenanceStatus from "./MaintenanceStatus";
 import RuntimeStatus from "./RuntimeStatus";
 
-vi.mock("../../hooks/useMessages", async () => {
-  const en = (await import("../../locales/en-US")).default;
-  const zh = (await import("../../locales/zh-CN")).default;
-  return {
-    useMessages: () => ({
-      intl: { locale },
-      t: (id: keyof typeof en) => (locale === "zh-CN" ? zh : en)[id],
-    }),
-  };
-});
-let locale: "en-US" | "zh-CN";
+vi.mock("@umijs/max", () => import("../../test/umi"));
+
 let controller: SessionController, remote: boolean, snapshot: Status;
 let readStatus: () => Promise<Response>, exactStatus: () => Promise<Response>;
-let mutate: (body: unknown) => Promise<Response>;
+let drain: (body: unknown) => Promise<Response>;
+let admission: Response | undefined;
 let requests: {
   path: string;
   method: string;
   body: unknown;
   signal: AbortSignal | null;
 }[];
-const path = () => `/api/v1${remote ? `/targets/${PEER}` : ""}/proxy/runtime`;
+const proxyPath = () => `/api/v1${remote ? `/targets/${PEER}` : ""}/proxy`;
+const runtimePath = () => `${proxyPath()}/runtime`;
+const reads = () =>
+  requests.filter(
+    (request) => request.path === runtimePath() && request.method === "GET",
+  );
 const writes = () => requests.filter((request) => request.method === "POST");
-function deferred<T>() {
-  let resolve!: (value: T) => void;
-  const promise = new Promise<T>((accept) => {
-    resolve = accept;
-  });
-  return { promise, resolve };
-}
 beforeEach(() => {
-  locale = "en-US";
   remote = false;
+  admission = undefined;
   snapshot = runtimeFixture();
   requests = [];
   readStatus = async () => jsonResponse(snapshot);
   exactStatus = async () => jsonResponse(snapshot);
-  mutate = async (body) => {
+  drain = async (body) => {
     const request = (
       remote ? (body as { request: DrainRequest }).request : body
     ) as DrainRequest;
-    snapshot = {
-      ...runtimeFixture(remote, "draining"),
-      runtime: { ...runtimeFixture(remote, "draining").runtime!, request },
-    };
+    snapshot = runtimeFixture(remote, "draining", { request });
     return jsonResponse(snapshot, 202);
   };
   vi.stubGlobal(
-    "ResizeObserver",
-    class {
-      observe() {}
-      unobserve() {}
-      disconnect() {}
-    },
-  );
-  vi.stubGlobal("matchMedia", (media: string) => ({
-    matches: false,
-    media,
-    onchange: null,
-    addListener() {},
-    removeListener() {},
-    addEventListener() {},
-    removeEventListener() {},
-    dispatchEvent: () => false,
-  }));
-  const computed = window.getComputedStyle.bind(window);
-  vi.spyOn(window, "getComputedStyle").mockImplementation((element) =>
-    computed(element),
-  );
-  vi.stubGlobal(
     "fetch",
-    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    async (input: RequestInfo | URL, init?: RequestInit) => {
       const endpoint = String(input),
         method = init?.method ?? "GET",
         body = init?.body ? JSON.parse(init.body as string) : null;
@@ -109,47 +75,44 @@ beforeEach(() => {
         signal: init?.signal ?? null,
       });
       if (endpoint === "/api/v1/auth/session")
-        return jsonResponse({
-          ...sessionFixture(),
-          expires_at: Math.floor(Date.now() / 1000) + 3600,
-        });
+        return jsonResponse(sessionFixture());
       if (endpoint === `/api/v1/targets/${PEER}`)
-        return jsonResponse(targetFixture());
-      if (endpoint === path() && method === "GET") return readStatus();
-      if (endpoint === `${path()}/drain` && method === "POST")
-        return mutate(body);
-      if (endpoint.startsWith(`${path()}/drains/`) && method === "GET")
+        return jsonResponse(targetFixture({ revision: "5" }));
+      if (endpoint === runtimePath() && method === "GET") return readStatus();
+      if (
+        endpoint === `${proxyPath()}/changes` &&
+        method === "POST" &&
+        admission
+      )
+        return admission;
+      if (endpoint === `${runtimePath()}/drain` && method === "POST")
+        return drain(body);
+      if (endpoint.startsWith(`${runtimePath()}/drains/`) && method === "GET")
         return exactStatus();
       throw new Error("Unexpected runtime fixture endpoint");
-    }),
+    },
   );
-});
-afterEach(() => {
-  cleanup();
-  vi.restoreAllMocks();
-  vi.unstubAllGlobals();
 });
 function Host() {
   controller = useManagement().controller;
-  const [shown, setShown] = useState(true),
-    [node, setNode] = useState(LOCAL);
+  const [shown, setShown] = useState(true);
+  const [node, setNode] = useState(LOCAL);
+  const props = {
+    localNodeId: node,
+    target: remote ? targetFixture() : null,
+    unavailable: false,
+  };
   return (
     <>
       <button onClick={() => setShown((value) => !value)}>test.toggle</button>
       <button onClick={() => setNode(PEER)}>test.node</button>
       <ManagementGate>
-        {shown && (
-          <RuntimeStatus
-            localNodeId={node}
-            target={remote ? targetFixture() : null}
-            unavailable={false}
-          />
-        )}
+        <MaintenanceStatus {...props} />
+        {shown && <RuntimeStatus {...props} />}
       </ManagementGate>
     </>
   );
 }
-const messages = () => (locale === "zh-CN" ? zh : en);
 async function mount() {
   render(
     <StrictMode>
@@ -160,100 +123,28 @@ async function mount() {
       </ConfigProvider>
     </StrictMode>,
   );
-  await screen.findByRole("button", { name: messages()["runtime.title"] });
+  await screen.findByRole("button", { name: messages["runtime.title"] });
 }
-const click = (key: keyof typeof en) =>
-  fireEvent.click(screen.getByRole("button", { name: messages()[key] }));
+const click = (key: keyof typeof messages) =>
+  fireEvent.click(screen.getByRole("button", { name: messages[key] }));
 async function open() {
   click("runtime.title");
-  await screen.findByText(messages()["runtime.serving"]);
+  await screen.findByText(messages["runtime.serving"]);
 }
 async function submit() {
   click("runtime.start");
-  await screen.findByRole("button", { name: messages()["runtime.confirm"] });
-  click("runtime.confirm");
+  fireEvent.click(
+    await screen.findByRole("button", { name: messages["runtime.confirm"] }),
+  );
 }
 
 describe("explicit runtime drain workflow", () => {
-  it.each(["en-US", "zh-CN"] as const)(
-    "keeps the read button name stable while loading and after completion in %s",
-    async (language) => {
-      locale = language;
-      await mount();
-      await open();
-      const pending = deferred<Response>();
-      readStatus = () => pending.promise;
-      click("runtime.read");
-      const button = screen.getByRole("button", {
-        name: messages()["runtime.read"],
-      }) as HTMLButtonElement;
-      expect(button.disabled).toBe(true);
-      await act(async () => pending.resolve(jsonResponse(snapshot)));
-      await waitFor(() =>
-        expect(
-          (
-            screen.getByRole("button", {
-              name: messages()["runtime.read"],
-            }) as HTMLButtonElement
-          ).disabled,
-        ).toBe(false),
-      );
-      expect(writes()).toHaveLength(0);
-    },
-  );
-
-  it("distinguishes planned drain progress from driver failure without resolving an unknown original request", async () => {
+  it("keeps progress and failures separate from the original drain until an exact lookup", async () => {
     await mount();
+    expect(reads()).toHaveLength(0);
     await open();
     await submit();
-    await screen.findByText(en["runtime.unknown"]);
-    for (const [phase, severity] of [
-      ["draining", "info"],
-      ["drained", "success"],
-      ["interrupted", "error"],
-      ["failed", "error"],
-    ] as const) {
-      snapshot = {
-        ...snapshot,
-        runtime: {
-          ...snapshot.runtime!,
-          phase,
-          active_operations: "0",
-        },
-      };
-      click("runtime.read");
-      const status = await screen.findByText(en[`runtime.${phase}`]);
-      await waitFor(() =>
-        expect(
-          (
-            screen.getByRole("button", {
-              name: en["runtime.read"],
-            }) as HTMLButtonElement
-          ).disabled,
-        ).toBe(false),
-      );
-      expect(status.closest(".ant-alert")?.classList).toContain(
-        `ant-alert-${severity}`,
-      );
-      expect(screen.getByText(en["runtime.current"])).toBeTruthy();
-      expect(screen.getByText(en["runtime.unknown"])).toBeTruthy();
-      expect(screen.getByText(en["runtime.restart"])).toBeTruthy();
-      expect(screen.getByText(en["runtime.boundary"])).toBeTruthy();
-    }
-    expect(writes()).toHaveLength(1);
-    expect(
-      requests.filter((request) => request.path.includes("/drains/")),
-    ).toHaveLength(0);
-  });
-  it("reads on expansion, confirms once, retains 202 and obtains progress by the exact original pair", async () => {
-    await mount();
-    expect(requests.filter((request) => request.path === path())).toHaveLength(
-      0,
-    );
-    await open();
-    await submit();
-    await screen.findByText(en["runtime.unknown"]);
-    expect(writes()).toHaveLength(1);
+    await screen.findByText(messages["runtime.unknown"]);
     const request = writes()[0].body as DrainRequest;
     expect(request).toMatchObject({
       expected_node_id: LOCAL,
@@ -262,109 +153,143 @@ describe("explicit runtime drain workflow", () => {
       runtime_id: RUNTIME,
     });
     expect(request.request_id).toMatch(/^[A-Za-z0-9_-]{21}[AQgw]$/);
-    expect(screen.queryByText(en["runtime.drained"])).toBeNull();
-    snapshot = {
-      ...snapshot,
-      runtime: {
-        ...snapshot.runtime!,
-        phase: "drained",
-        active_operations: "8",
-      },
-    };
+    expect(screen.queryByText(messages["runtime.drained"])).toBeNull();
+    for (const [phase, severity] of [
+      ["draining", "info"],
+      ["drained", "success"],
+      ["interrupted", "error"],
+      ["failed", "error"],
+    ] as const) {
+      snapshot = runtimeFixture(false, phase, {
+        request,
+        active_operations: "0",
+      });
+      click("runtime.read");
+      const status = await screen.findByText(messages[`runtime.${phase}`]);
+      await waitFor(() =>
+        expect(
+          screen.getByRole("button", { name: messages["runtime.read"] }),
+        ).toHaveProperty("disabled", false),
+      );
+      expect(status.closest(".ant-alert")?.classList).toContain(
+        `ant-alert-${severity}`,
+      );
+      expect(screen.getByText(messages["runtime.current"])).toBeTruthy();
+      expect(screen.getByText(messages["runtime.unknown"])).toBeTruthy();
+      expect(screen.getByText(messages["runtime.restart"])).toBeTruthy();
+      expect(screen.getByText(messages["runtime.boundary"])).toBeTruthy();
+    }
+    expect(writes()).toHaveLength(1);
+    expect(
+      requests.filter((request) => request.path.includes("/drains/")),
+    ).toHaveLength(0);
+    snapshot = runtimeFixture(false, "drained", {
+      request,
+      active_operations: "8",
+    });
     click("runtime.lookup");
-    await screen.findByText(en["runtime.drained"]);
-    expect(requests.at(-1)?.path).toBe(
-      `${path()}/drains/${RUNTIME}/${request.request_id}`,
-    );
-    expect(screen.getByText(en["runtime.original"])).toBeTruthy();
+    await screen.findByText(messages["runtime.original"]);
+    expect(screen.getByText(messages["runtime.drained"])).toBeTruthy();
     expect(screen.getByText("8")).toBeTruthy();
+    expect(requests.at(-1)?.path).toBe(
+      `${runtimePath()}/drains/${RUNTIME}/${request.request_id}`,
+    );
     expect(writes()).toHaveLength(1);
   });
-  it("binds remote target CAS and fresh controller ownership without allocating a durable command", async () => {
+  it("drops a refused remote drain but keeps a lost reply for exact lookup", async () => {
+    remote = true;
+    snapshot = runtimeFixture(true);
+    drain = async () =>
+      jsonResponse({ error: { code: "node_unavailable" } }, 502);
+    await mount();
+    await open();
+    await submit();
+    await screen.findByText(messages["control.unavailable"]);
+    expect(screen.queryByText(messages["runtime.unknown"])).toBeNull();
+    expect(
+      screen.queryByRole("button", { name: messages["runtime.lookup"] }),
+    ).toBeNull();
+    expect(controller.nodeChanges.snapshot()).toHaveLength(0);
+    drain = async () =>
+      jsonResponse({ error: { code: "node_change_unknown" } }, 502);
+    click("runtime.read");
+    await screen.findByText(messages["runtime.serving"]);
+    await submit();
+    await screen.findByText(messages["runtime.unknown"]);
+    expect(
+      screen.getByRole("button", { name: messages["runtime.lookup"] }),
+    ).toBeTruthy();
+    expect(writes()).toHaveLength(2);
+  });
+  it("requires saved pause and serving state even when the lease count is zero", async () => {
+    snapshot = {
+      ...runtimeFixture(false, "serving", { active_operations: "0" }),
+      saved_accepting: true,
+      can_resume: false,
+    };
+    await mount();
+    await open();
+    await screen.findByText(messages["runtime.pausedRequired"]);
+    expect(
+      screen.getByRole("button", { name: messages["runtime.start"] }),
+    ).toHaveProperty("disabled", true);
+
+    const pending = Promise.withResolvers<Response>();
+    readStatus = () => pending.promise;
+    click("runtime.read");
+    expect(
+      screen.getByRole("button", { name: messages["runtime.read"] }),
+    ).toHaveProperty("disabled", true);
+    await act(async () =>
+      pending.resolve(jsonResponse(runtimeFixture(false, "drained"))),
+    );
+    await screen.findByText(messages["runtime.restart"]);
+    expect(
+      screen.getByRole("button", { name: messages["runtime.read"] }),
+    ).toHaveProperty("disabled", false);
+    expect(
+      screen.getByRole("button", { name: messages["runtime.start"] }),
+    ).toHaveProperty("disabled", true);
+    expect(writes()).toHaveLength(0);
+  });
+  it("drains the freshly read target, restores its request after remount and never binds an unknown result to a replacement runtime", async () => {
     remote = true;
     snapshot = runtimeFixture(true);
     await mount();
     await open();
     await submit();
-    await screen.findByText(en["runtime.unknown"]);
+    await screen.findByText(messages["runtime.unknown"]);
+    // The card was rendered at revision 4. The explicit read returned 5.
+    expect(writes()[0].body).toMatchObject({ expected_target_revision: "5" });
+    const original = (writes()[0].body as { request: DrainRequest }).request;
+    cleanup();
+    await mount();
+    await screen.findByText(messages["runtime.unknown"]);
+    exactStatus = async () =>
+      jsonResponse({ error: { code: "resource_not_found" } }, 404);
+    click("runtime.lookup");
+    await screen.findByText(messages["runtime.originalUnknown"]);
+    expect(requests.at(-1)?.path).toBe(
+      `${runtimePath()}/drains/${RUNTIME}/${original.request_id}`,
+    );
+    snapshot = runtimeFixture(true);
+    snapshot.runtime!.runtime_id = JOB;
+    click("runtime.read");
+    await screen.findByText(messages["runtime.serving"]);
+    expect(screen.getByText(messages["runtime.current"])).toBeTruthy();
+    expect(screen.getByText(messages["runtime.unknown"])).toBeTruthy();
+    click("runtime.lookup");
+    await screen.findByText(messages["runtime.originalUnknown"]);
+    expect(requests.at(-1)?.path).toBe(
+      `${runtimePath()}/drains/${RUNTIME}/${original.request_id}`,
+    );
     expect(writes()).toHaveLength(1);
-    expect(writes()[0]).toMatchObject({
-      path: `${path()}/drain`,
-      body: {
-        expected_target_revision: "4",
-        request: {
-          expected_node_id: PEER,
-          expected_epoch: "2",
-          expected_revision: "9",
-          runtime_id: RUNTIME,
-        },
-      },
-    });
     expect(requests.some((request) => request.path.includes("commands"))).toBe(
       false,
     );
   });
-  it("requires saved pause and serving state even when the lease count is zero", async () => {
-    snapshot = {
-      ...runtimeFixture(),
-      saved_accepting: true,
-      runtime: { ...runtimeFixture().runtime!, active_operations: "0" },
-    };
-    await mount();
-    await open();
-    await screen.findByText(en["runtime.pausedRequired"]);
-    expect(
-      (
-        screen.getByRole("button", {
-          name: en["runtime.start"],
-        }) as HTMLButtonElement
-      ).disabled,
-    ).toBe(true);
-    snapshot = runtimeFixture(false, "drained");
-    click("runtime.read");
-    await screen.findByText(en["runtime.restart"]);
-    expect(
-      (
-        screen.getByRole("button", {
-          name: en["runtime.start"],
-        }) as HTMLButtonElement
-      ).disabled,
-    ).toBe(true);
-    expect(writes()).toHaveLength(0);
-  });
-  it("restores the original non-secret request after remount and never binds an unknown result to a replacement runtime", async () => {
-    await mount();
-    await open();
-    await submit();
-    await screen.findByText(en["runtime.unknown"]);
-    const original = writes()[0].body as DrainRequest;
-    cleanup();
-    await mount();
-    await screen.findByText(en["runtime.unknown"]);
-    exactStatus = async () =>
-      jsonResponse({ error: { code: "resource_not_found" } }, 404);
-    click("runtime.lookup");
-    await screen.findByText(en["runtime.originalUnknown"]);
-    expect(requests.at(-1)?.path).toBe(
-      `${path()}/drains/${RUNTIME}/${original.request_id}`,
-    );
-    snapshot = {
-      ...runtimeFixture(),
-      runtime: { ...runtimeFixture().runtime!, runtime_id: JOB },
-    };
-    click("runtime.read");
-    await screen.findByText(en["runtime.serving"]);
-    expect(screen.getByText(en["runtime.current"])).toBeTruthy();
-    expect(screen.getByText(en["runtime.unknown"])).toBeTruthy();
-    click("runtime.lookup");
-    await screen.findByText(en["runtime.originalUnknown"]);
-    expect(requests.at(-1)?.path).toBe(
-      `${path()}/drains/${RUNTIME}/${original.request_id}`,
-    );
-    expect(writes()).toHaveLength(1);
-  });
   it("keeps an aborted POST unknown, holds its lease until the callback settles and discards a late success", async () => {
-    const late = deferred<Status>();
+    const late = Promise.withResolvers<Status>();
     const operation = vi
       .spyOn(ManagementClient.prototype, "drainRuntime")
       .mockImplementation(() => late.promise);
@@ -373,30 +298,24 @@ describe("explicit runtime drain workflow", () => {
     await submit();
     await waitFor(() => expect(operation).toHaveBeenCalledTimes(1));
     const original = operation.mock.calls[0][1];
-    const response: Status = {
-      ...runtimeFixture(false, "drained"),
-      runtime: {
-        ...runtimeFixture(false, "drained").runtime!,
-        request: original,
-      },
-    };
+    const response = runtimeFixture(false, "drained", { request: original });
     try {
       // Ant Design ignores Modal cancel while confirmLoading. Unmount is the
       // actual cancellation boundary, as it is for navigation away from Nodes.
       fireEvent.click(screen.getByRole("button", { name: "test.toggle" }));
-      expect(operation.mock.calls[0][4].aborted).toBe(true);
+      expect(operation.mock.calls[0][3].aborted).toBe(true);
       fireEvent.click(screen.getByRole("button", { name: "test.toggle" }));
-      await screen.findByText(en["runtime.unknown"]);
+      await screen.findByText(messages["runtime.unknown"]);
       click("runtime.read");
-      await screen.findByText(en["runtime.serving"]);
+      await screen.findByText(messages["runtime.serving"]);
       click("maintenance.acknowledge");
       await act(async () => {});
-      expect(screen.getByText(en["runtime.unknown"])).toBeTruthy();
+      expect(screen.getByText(messages["runtime.unknown"])).toBeTruthy();
       await act(async () => {
         late.resolve(response);
       });
-      expect(screen.queryByText(en["runtime.drained"])).toBeNull();
-      expect(screen.getByText(en["runtime.unknown"])).toBeTruthy();
+      expect(screen.queryByText(messages["runtime.drained"])).toBeNull();
+      expect(screen.getByText(messages["runtime.unknown"])).toBeTruthy();
       expect(operation).toHaveBeenCalledTimes(1);
     } finally {
       // Even a failing assertion must release the real browser scope lease.
@@ -405,44 +324,196 @@ describe("explicit runtime drain workflow", () => {
       });
     }
   });
-  it("aborts session/identity reads and ignores a late result, while older-node 404 stays local", async () => {
-    const late = deferred<Response>();
+  it("ignores a late response and limits a missing resource to its selected node", async () => {
+    const late = Promise.withResolvers<Response>();
     readStatus = () => late.promise;
     await mount();
     click("runtime.title");
-    await waitFor(() =>
-      expect(
-        requests.filter((request) => request.path === path()),
-      ).toHaveLength(1),
-    );
-    const request = requests.find((request) => request.path === path())!;
-    await act(async () => {
-      await controller.check();
-    });
+    await waitFor(() => expect(reads()).toHaveLength(1));
+    const request = reads()[0];
+    await act(() => controller.check());
     expect(request.signal?.aborted).toBe(true);
     await act(async () => {
       late.resolve(jsonResponse(runtimeFixture(false, "drained")));
     });
-    expect(screen.queryByText(en["runtime.drained"])).toBeNull();
+    expect(screen.queryByText(messages["runtime.drained"])).toBeNull();
     readStatus = async () =>
       jsonResponse({ error: { code: "resource_not_found" } }, 404);
     click("runtime.title");
-    await screen.findByText(en["runtime.unsupported"]);
+    await screen.findByText(messages["users.notFound"]);
     expect(writes()).toHaveLength(0);
     fireEvent.click(screen.getByRole("button", { name: "test.node" }));
     await act(async () => {});
-    expect(screen.queryByText(en["runtime.unsupported"])).toBeNull();
+    expect(screen.queryByText(messages["users.notFound"])).toBeNull();
   });
-  it("keeps the irreversible action and unknown-result warnings in Chinese", async () => {
-    locale = "zh-CN";
+});
+
+describe("explicit node maintenance workflow", () => {
+  const accepting = { saved_accepting: true, can_resume: false };
+  const readButton = () =>
+    screen.getByRole("button", { name: messages["maintenance.read"] });
+  beforeEach(() => {
+    snapshot = { ...snapshot, ...accepting };
+  });
+
+  async function confirmPause() {
     await mount();
-    await open();
-    click("runtime.start");
-    await screen.findByRole("button", { name: zh["runtime.confirm"] });
-    expect(screen.getAllByText(zh["runtime.scope"]).length).toBeGreaterThan(0);
-    expect(screen.getAllByText(zh["runtime.wait"]).length).toBeGreaterThan(0);
-    click("runtime.confirm");
-    await screen.findByText(zh["runtime.unknown"]);
+    expect(reads()).toHaveLength(0);
+    click("maintenance.title");
+    await screen.findByText("3");
+    expect(screen.getByText(messages["maintenance.shutdown"])).toBeTruthy();
+    click("maintenance.pause");
+    fireEvent.click(
+      await screen.findByRole("button", {
+        name: messages["maintenance.confirm"],
+      }),
+    );
+  }
+
+  it("keeps the read control named while loading and blocks resume after draining", async () => {
+    const pending = Promise.withResolvers<Response>();
+    readStatus = () => pending.promise;
+    await mount();
+    click("maintenance.title");
+    await waitFor(() => expect(reads()).toHaveLength(1));
+    expect(readButton()).toHaveProperty("disabled", true);
+    await act(async () =>
+      pending.resolve(jsonResponse(runtimeFixture(false, "drained"))),
+    );
+    await screen.findByText(messages["runtime.resumeBlocked"]);
+    expect(readButton()).toHaveProperty("disabled", false);
+    expect(reads()).toHaveLength(1);
+    expect(screen.queryByText("3")).toBeNull();
+    expect(
+      screen.getByRole("button", { name: messages["maintenance.resume"] }),
+    ).toHaveProperty("disabled", true);
+    expect(writes()).toHaveLength(0);
+  });
+  it("blocks a new write at the signed policy revision limit without throwing or resetting it", async () => {
+    snapshot = {
+      ...snapshot,
+      saved_revision: "9223372036854775807",
+      durable_applied_revision: null,
+    };
+    await mount();
+    click("maintenance.title");
+    await screen.findByText(messages["maintenance.sequenceExhausted"]);
+    expect(
+      screen.getByRole("button", { name: messages["maintenance.pause"] }),
+    ).toHaveProperty("disabled", true);
+    expect(writes()).toHaveLength(0);
+  });
+  it("pauses a live target with the observed target, ownership and policy revisions", async () => {
+    remote = true;
+    snapshot = { ...runtimeFixture(true), ...accepting };
+    admission = jsonResponse({
+      controller_epoch: "2",
+      revision: "10",
+      applied: false,
+      result: { kind: "admission", data: { accepting: false } },
+    });
+    await confirmPause();
+    await screen.findByText(messages["change.saved"]);
+    expect(screen.queryByText(messages["change.applied"])).toBeNull();
+    expect(screen.queryByText(messages["maintenance.zero"])).toBeNull();
+    expect(reads()).toHaveLength(1);
     expect(writes()).toHaveLength(1);
+    expect(writes()[0]).toMatchObject({
+      path: "/api/v1/targets/" + PEER + "/proxy/changes",
+      body: {
+        expected_target_revision: "4",
+        request: {
+          expected_node_id: PEER,
+          expected_epoch: "2",
+          expected_revision: "9",
+          change: { kind: "admission", data: { accepting: false } },
+        },
+      },
+    });
+  });
+  it.each([
+    ["node_change_unknown", "change.unknown"],
+    ["node_unavailable", "control.unavailable"],
+  ] as const)(
+    "distinguishes %s and reads without reissuing the write",
+    async (code, caption) => {
+      remote = true;
+      snapshot = { ...runtimeFixture(true), ...accepting };
+      admission = jsonResponse({ error: { code } }, 502);
+      await confirmPause();
+      await screen.findByText(messages[caption]);
+      expect(
+        screen.queryByRole("button", { name: messages["maintenance.pause"] }),
+      ).toBeNull();
+      if (code === "node_change_unknown") {
+        readStatus = async () =>
+          jsonResponse({ error: { code: "resource_not_found" } }, 404);
+        click("maintenance.read");
+        await screen.findByText(messages["users.notFound"]);
+        expect(screen.getByText(messages["change.unknown"])).toBeTruthy();
+        readStatus = async () => jsonResponse(snapshot);
+      }
+      click("maintenance.read");
+      await screen.findByText("3");
+      expect(screen.queryByText(messages["change.unknown"])).toBeNull();
+      expect(writes()).toHaveLength(1);
+    },
+  );
+  it("refreshes the session after a rejected CSRF check without resubmitting", async () => {
+    admission = jsonResponse({ error: { code: "invalid_csrf" } }, 403);
+    await confirmPause();
+    await screen.findByText(messages["api.csrf"]);
+    const before = requests.length;
+    click("users.checkSession");
+    await screen.findByRole("button", { name: messages["maintenance.title"] });
+    expect(requests.slice(before)).toMatchObject([
+      { method: "GET", path: "/api/v1/auth/session" },
+    ]);
+    expect(writes()).toHaveLength(1);
+  });
+  it("ignores a previous session response and keeps unknown counts distinct from zero", async () => {
+    const late = Promise.withResolvers<Response>();
+    readStatus = () => late.promise;
+    await mount();
+    click("maintenance.title");
+    await waitFor(() => expect(reads()).toHaveLength(1));
+    const signal = reads()[0].signal;
+    await act(() => controller.check());
+    expect(signal?.aborted).toBe(true);
+    expect(
+      screen
+        .getByRole("button", { name: messages["maintenance.title"] })
+        .getAttribute("aria-expanded"),
+    ).toBe("false");
+    readStatus = async () =>
+      jsonResponse({
+        ...snapshot,
+        runtime: { ...snapshot.runtime!, active_operations: null },
+      });
+    click("maintenance.title");
+    await screen.findByText(messages["maintenance.active"]);
+    await act(async () => {
+      late.resolve(
+        jsonResponse({
+          ...snapshot,
+          runtime: { ...snapshot.runtime!, active_operations: "0" },
+        }),
+      );
+    });
+    expect(screen.queryByText(messages["maintenance.zero"])).toBeNull();
+    readStatus = async () =>
+      jsonResponse(
+        {
+          error: {
+            code: "node_protocol_unsupported",
+            message: "private-server-marker",
+          },
+        },
+        502,
+      );
+    click("maintenance.read");
+    await screen.findByText(messages["resources.upgradeTarget"]);
+    expect(screen.queryByText("private-server-marker")).toBeNull();
+    expect(writes()).toHaveLength(0);
   });
 });

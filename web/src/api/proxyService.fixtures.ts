@@ -3,7 +3,7 @@ import type {
   ServiceConfiguration,
   ServiceStatus,
 } from "./proxyService";
-import { JOB, LOCAL } from "./maintenance.fixtures";
+import { JOB, LOCAL } from "./client.fixtures";
 export const serviceConfig = (): ServiceConfiguration => ({
   listeners: [
     {

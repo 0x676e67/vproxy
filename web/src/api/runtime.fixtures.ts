@@ -1,5 +1,5 @@
 import type { DrainRequest, RuntimePhase, RuntimeStatus } from "./runtime";
-import { LOCAL, PEER, JOB } from "./maintenance.fixtures";
+import { LOCAL, PEER, JOB } from "./client.fixtures";
 export const RUNTIME = "MDEyMzQ1Njc4OTo7PD0-Pw";
 export const drainFixture = (remote = false): DrainRequest => ({
   expected_node_id: remote ? PEER : LOCAL,
@@ -11,19 +11,26 @@ export const drainFixture = (remote = false): DrainRequest => ({
 export const runtimeFixture = (
   remote = false,
   phase: RuntimePhase = "serving",
+  {
+    request,
+    active_operations = "3",
+  }: { request?: DrainRequest; active_operations?: string } = {},
 ): RuntimeStatus => ({
   node_id: remote ? PEER : LOCAL,
   ownership: {
     controller_node_id: remote ? LOCAL : null,
     epoch: "2",
-    last_terminal_command: "7",
   },
   saved_revision: "9",
+  durable_applied_revision: "9",
+  running: phase === "serving" || phase === "draining",
+  can_resume: phase === "serving",
   saved_accepting: false,
   runtime: {
     runtime_id: RUNTIME,
-    phase,
-    request: phase === "serving" ? null : drainFixture(remote),
-    active_operations: "3",
+    active_operations,
+    ...(phase === "serving"
+      ? { phase, request: null }
+      : { phase, request: request ?? drainFixture(remote) }),
   },
 });

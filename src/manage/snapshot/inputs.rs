@@ -10,7 +10,7 @@ pub(in crate::manage) struct Prepared {
 }
 
 /// The caller retains its original author/update guards and checks the node ID
-/// and recovery pin in that same scope. Capture validates pure configuration,
+/// and recovery pin in that same scope. Given a validated plan, capture checks
 /// actual node roots/EKUs/name, manual management name/key and normal proxy/
 /// health rules, without binding sockets, attaching BPF or contacting a CA.
 pub(in crate::manage) fn capture(
@@ -20,7 +20,6 @@ pub(in crate::manage) fn capture(
     mut configuration: Configuration,
 ) -> io::Result<Prepared> {
     author.ensure(source)?;
-    configuration.validate()?;
     let mut capture = Capture::default();
     configuration.node.ca = capture.file(
         "node-ca.pem",
@@ -64,12 +63,8 @@ pub(in crate::manage) fn capture(
             None
         }
         Tls::Acme { options } => {
-            let cache = acme::backup::capture(
-                source,
-                author.clone(),
-                &configuration.management.origin,
-                options,
-            )?;
+            let cache =
+                acme::backup::capture(source, author, &configuration.management.origin, options)?;
             for (name, bytes) in cache.entries {
                 capture.add(&format!("acme-{name}"), bytes)?;
             }

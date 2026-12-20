@@ -1,30 +1,20 @@
 import { Link } from "@umijs/max";
 import { Collapse, Typography } from "antd";
+import { policyState } from "../../api/messages";
 import type { PolicyStatus } from "../../api/proxy";
-import type { Owner } from "../../api/targets";
 import { useMessages } from "../../hooks/useMessages";
 
 /** Guidance uses the card's observation, not a separate readiness check. */
 export default function FirstUse({
   policy,
-  owner,
   unavailable,
 }: {
   policy: PolicyStatus | null;
-  owner: Owner | null;
   unavailable: boolean;
 }) {
   const { t } = useMessages();
   const runtime =
-    unavailable || !policy
-      ? "setup.firstUse.unread"
-      : !policy.proxy_running
-        ? "users.apiOnly"
-        : policy.applied_revision === null
-          ? "users.degraded"
-          : policy.applied_revision !== policy.saved_revision
-            ? "users.pending"
-            : "users.running";
+    unavailable || !policy ? "setup.firstUse.unread" : policyState(policy);
   return (
     <section aria-label={t("setup.firstUse.title")}>
       <Collapse
@@ -42,9 +32,9 @@ export default function FirstUse({
                   </Typography.Text>
                   <Typography.Paragraph type="secondary">
                     {t(
-                      unavailable || !owner
+                      unavailable || !policy
                         ? "setup.firstUse.ownerUnknown"
-                        : owner.controller_node_id === null
+                        : policy.controller_node_id === null
                           ? "setup.firstUse.userHint"
                           : "setup.firstUse.delegated",
                     )}

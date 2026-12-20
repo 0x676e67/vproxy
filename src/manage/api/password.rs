@@ -6,17 +6,19 @@ use crate::manage::store::{self, administrators::PasswordChangeOutcome};
 
 // Each decoded password is still at most 1024 UTF-8 bytes. JSON may spell every
 // ASCII byte as six bytes (\u0061), so two valid fields exceed the usual 4 KiB.
-const MAX_PASSWORD_JSON_BYTES: usize = 16 * 1024;
+pub(super) const MAX_PASSWORD_JSON_BYTES: usize = 16 * 1024;
 
 /// No Debug/Serialize implementations: neither field may enter generic tracing.
 /// Deserializing each field into Zeroizing also clears partially decoded input
 /// when a later field or strict unknown-field check rejects the object.
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct PasswordInput {
+pub(super) struct PasswordInput {
     #[serde(deserialize_with = "secret")]
+    #[schema(schema_with = contract::password_input)]
     current_password: Zeroizing<String>,
     #[serde(deserialize_with = "secret")]
+    #[schema(schema_with = contract::new_password)]
     new_password: Zeroizing<String>,
 }
 
@@ -119,7 +121,7 @@ fn perform(state: &AppState, attempt: Attempt, input: PasswordInput) -> Result<(
         }
     })?;
     let generation = state.security()?.begin_password_change(&attempt)?;
-    let outcome = store::administrators::change_password(&state.directory, &change, &gate);
+    let outcome = store::administrators::change_password(&gate, &change);
     complete(state, generation, outcome)
 }
 
@@ -170,24 +172,25 @@ fn complete(
     }
 }
 
-pub(super) async fn change(
+#[utoipa::path(
+    post, path = "/api/v1/auth/password", tag = "Session",
+    summary = "Change the current administrator password",
+    description = "Rechecks current_password and the request's session. All sessions for this administrator are revoked once the mutation fence is entered, even after a confirmed conflict or rollback; other administrators remain independent. A password_change_outcome_unknown or request timeout must not be blindly retried. No target administrator or node is accepted from JSON.",
+    request_body = PasswordInput,
+    extensions(("x-vproxy-max-body-bytes" = json!(MAX_PASSWORD_JSON_BYTES))),
+    responses(
+        (status = 204, description = "Password changed; session cookie expired; log in again", headers(("Set-Cookie" = String, description = "Expires this session cookie with Max-Age=0"))),
+    )
+)]
+pub(super) async fn change_password(
     State(state): State<Arc<AppState>>,
     Extension(PeerIp(address)): Extension<PeerIp>,
     request: Request,
 ) -> Result<Response, ApiError> {
     let attempt = attempt(&state, request.headers(), address)?;
-    if state.schema_version < 12 {
-        return Err(ApiError::new(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "management_upgrade_required",
-        ));
-    }
-    let input: PasswordInput = json_with_limit(request, MAX_PASSWORD_JSON_BYTES).await?;
-    if input.current_password.len() > super::super::MAX_PASSWORD_BYTES
-        || input.current_password.chars().any(char::is_control)
-        || input.new_password.len() > super::super::MAX_PASSWORD_BYTES
-        || input.new_password.chars().count() < super::super::MIN_PASSWORD_CHARACTERS
-        || input.new_password.chars().any(char::is_control)
+    let input: PasswordInput = body::json_with_limit(request, MAX_PASSWORD_JSON_BYTES).await?;
+    if !super::super::valid_password_input(&input.current_password)
+        || super::super::validate_password(input.new_password.as_bytes()).is_err()
     {
         return Err(ApiError::new(
             StatusCode::BAD_REQUEST,
@@ -218,7 +221,7 @@ pub(super) async fn change(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::manage::api::tests::{call, fixture_session, managed_state, request};
+    use crate::manage::api::tests::{fixture_session, managed_app, request};
     use http_body_util::BodyExt as _;
     use rusqlite::Connection;
 
@@ -250,7 +253,7 @@ mod tests {
         Connection::open(state.directory.join("management.sqlite3")).unwrap()
     }
 
-    fn administrator(state: &AppState) -> String {
+    fn administrator(state: &AppState) -> AdminId {
         database(state)
             .query_row(
                 "SELECT id FROM administrators WHERE username='admin'",
@@ -263,17 +266,17 @@ mod tests {
     #[tokio::test]
     async fn change_revalidates_password_revokes_all_own_sessions_and_preserves_other_administrators()
      {
-        let (_directory, state, cookie) = managed_state();
-        let id = administrator(&state);
-        let other_id = URL_SAFE_NO_PAD.encode([7u8; 16]);
-        database(&state)
+        let app = managed_app();
+        let id = administrator(&app.state);
+        let other_id = AdminId::from_bytes([7; 16]);
+        database(&app.state)
             .execute(
                 "INSERT INTO administrators VALUES (?1,'other',?2)",
-                rusqlite::params![other_id, state.dummy_phc],
+                rusqlite::params![other_id, app.state.dummy_phc],
             )
             .unwrap();
         {
-            let mut security = state.security().unwrap();
+            let mut security = app.state.security().unwrap();
             let mut own = fixture_session(Instant::now());
             own.administrator.id = id.clone();
             security
@@ -285,21 +288,23 @@ mod tests {
                 .insert_session(None, "other-session".into(), other_session)
                 .unwrap();
         }
-        let wrong = call(
-            state.clone(),
-            request_change(&cookie, &input("wrong password", NEW_PASSWORD)),
-        )
-        .await;
+        let wrong = app
+            .call(request_change(
+                &app.cookie,
+                &input("wrong password", NEW_PASSWORD),
+            ))
+            .await;
         assert_eq!(
             code(wrong, StatusCode::FORBIDDEN).await,
             "invalid_credentials"
         );
-        assert_eq!(state.security().unwrap().sessions.len(), 3);
-        let response = call(
-            state.clone(),
-            request_change(&cookie, &input("fixture-password", NEW_PASSWORD)),
-        )
-        .await;
+        assert_eq!(app.state.security().unwrap().sessions.len(), 3);
+        let response = app
+            .call(request_change(
+                &app.cookie,
+                &input("fixture-password", NEW_PASSWORD),
+            ))
+            .await;
         assert_eq!(response.status(), StatusCode::NO_CONTENT);
         assert!(
             response.headers()[header::SET_COOKIE]
@@ -308,46 +313,46 @@ mod tests {
                 .contains("Max-Age=0")
         );
         {
-            let security = state.security().unwrap();
+            let security = app.state.security().unwrap();
             assert_eq!(security.sessions.len(), 1);
             assert!(security.sessions.contains_key("other-session"));
         }
         assert!(
             store::authenticate(
-                &state.directory,
+                &app.state.directory,
                 "admin",
                 b"fixture-password",
-                &state.dummy_phc
+                &app.state.dummy_phc
             )
             .unwrap()
             .is_none()
         );
         assert_eq!(
             store::authenticate(
-                &state.directory,
+                &app.state.directory,
                 "admin",
                 NEW_PASSWORD.as_bytes(),
-                &state.dummy_phc
+                &app.state.dummy_phc
             )
             .unwrap()
             .unwrap()
             .id,
             id
         );
-        let audit: (String, String, String, i64) = database(&state)
+        let audit: (String, AdminId, i64) = database(&app.state)
             .query_row(
-                "SELECT entry,action,administrator_id,sequence FROM administrator_audit",
+                "SELECT action,administrator_id,sequence FROM administrator_audit",
                 [],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .unwrap();
-        assert_eq!(audit, ("web".into(), "change_password".into(), id, 1));
+        assert_eq!(audit, ("change_password".into(), id, 1));
         assert_eq!(
             code(
-                call(
-                    state.clone(),
-                    request_change(&cookie, &input(NEW_PASSWORD, "another passphrase"))
-                )
+                app.call(request_change(
+                    &app.cookie,
+                    &input(NEW_PASSWORD, "another passphrase")
+                ))
                 .await,
                 StatusCode::FORBIDDEN
             )
@@ -358,11 +363,11 @@ mod tests {
 
     #[tokio::test]
     async fn late_verified_login_cannot_insert_after_a_real_password_change() {
-        let (_directory, state, cookie) = managed_state();
-        let old_generation = state.security().unwrap().login_generation;
+        let app = managed_app();
+        let old_generation = app.state.security().unwrap().login_generation;
         // Keep a real verifier worker alive across the competing HTTP mutation.
         // The bounded release avoids hanging runtime shutdown if an assertion fails.
-        let login_state = state.clone();
+        let login_state = app.state.clone();
         let (verified, ready) = tokio::sync::oneshot::channel();
         let (release, resume) = std::sync::mpsc::sync_channel(1);
         let login = tokio::task::spawn_blocking(move || {
@@ -387,10 +392,10 @@ mod tests {
         });
         ready.await.unwrap();
         assert_eq!(
-            call(
-                state.clone(),
-                request_change(&cookie, &input("fixture-password", NEW_PASSWORD))
-            )
+            app.call(request_change(
+                &app.cookie,
+                &input("fixture-password", NEW_PASSWORD)
+            ))
             .await
             .status(),
             StatusCode::NO_CONTENT
@@ -398,6 +403,6 @@ mod tests {
         release.send(()).unwrap();
         let error = login.await.unwrap().err().unwrap();
         assert_eq!(error.code, "authentication_required");
-        assert!(state.security().unwrap().sessions.is_empty());
+        assert!(app.state.security().unwrap().sessions.is_empty());
     }
 }

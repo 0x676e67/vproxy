@@ -1,8 +1,9 @@
+import { LOCAL, targetFixture } from "../api/client.fixtures";
 import { describe, expect, it, vi } from "vitest";
 import { ApiError } from "../api/error";
 import { drainFixture } from "../api/runtime.fixtures";
 import { serviceInput } from "../api/proxyService.fixtures";
-import type { Owner, Target } from "../api/targets";
+import type { Owner } from "../api/targets";
 import { createTestLocks, createTestStorage } from "../test/web-locks";
 import {
   NodeChanges,
@@ -27,21 +28,8 @@ const intent: Intent = {
 const owner: Owner = {
   controller_node_id: null,
   epoch: "2",
-  last_terminal_command: "0",
 };
-const target: Target = {
-  node_id: "target-a",
-  name: "Test node",
-  origin: "https://target.example",
-  server_ip: null,
-  active: true,
-  retired: false,
-  revision: "4",
-  observed_epoch: null,
-  observed_command: null,
-  observed_policy_revision: null,
-  rollback_detected: false,
-};
+const target = targetFixture({ node_id: intent.targetId });
 const observation = (generation: number): Observation => ({
   generation,
   owner,
@@ -247,7 +235,7 @@ describe("in-memory node changes", () => {
 
 const durableScope: Scope = {
   administratorId: "A".repeat(22),
-  nodeId: "AQEBAQEBAQEBAQEBAQEBAQ",
+  nodeId: LOCAL,
 };
 const durableIntent: Intent = {
   kind: "target",
@@ -274,8 +262,10 @@ function journalFixture() {
   };
   const factory: JournalFactory = (namespace, codec) =>
     new ReviewJournal(namespace, codec, environment);
-  const name = (value: Scope) =>
-    `${JOURNAL_PREFIX}nodes.${value.administratorId}:${value.nodeId}`;
+  const key = (value: Scope, peer?: string) =>
+    [value.administratorId, value.nodeId, peer].filter(Boolean).join(":");
+  const name = (value: Scope, peer?: string) =>
+    `${JOURNAL_PREFIX}nodes.${key(value, peer)}`;
   return {
     factory,
     storage,
@@ -286,9 +276,9 @@ function journalFixture() {
     },
     external: () => listeners.forEach((listener) => listener()),
     // Wait for the actual lock owner's finally, not an arbitrary timer.
-    drained: (value: Scope = durableScope) =>
+    drained: (value: Scope = durableScope, peer?: string) =>
       locks.request(
-        `${JOURNAL_PREFIX}nodes.scope:${value.administratorId}:${value.nodeId}`,
+        `${JOURNAL_PREFIX}nodes.scope:${key(value, peer)}`,
         () => {},
       ),
     locks,
@@ -300,18 +290,14 @@ describe("persistent node review notes", () => {
     const journal = journalFixture();
     const model = new NodeChanges(journal.factory);
     const { configuration: _, ...operation } = serviceInput();
-    const serviceScope = {
-      ...durableScope,
-      nodeId: operation.expected_node_id,
-    };
     const intent: Intent = { kind: "proxy-service", operation };
-    const token = (await model.begin(serviceScope, intent))!;
+    const token = (await model.begin(durableScope, intent))!;
     expect(model.runtimeAccepted(token)).toBe(false);
     expect(model.serviceAccepted(token)).toBe(true);
     model.release(token);
     await journal.drained();
     const restored = new NodeChanges(journal.factory),
-      note = restored.find(serviceScope)!;
+      note = restored.find(durableScope)!;
     expect(note).toMatchObject({
       phase: "unknown",
       restored: true,
@@ -319,7 +305,7 @@ describe("persistent node review notes", () => {
       intent,
     });
     expect(await restored.continue(note.token, 1)).toBe(false);
-    const key = journal.name(serviceScope),
+    const key = journal.name(durableScope),
       raw = journal.storage.getItem(key)!;
     expect(raw).not.toMatch(/configuration|listeners|password|csrf/);
     const parsed = JSON.parse(raw);
@@ -327,7 +313,7 @@ describe("persistent node review notes", () => {
     journal.storage.setItem(key, JSON.stringify(parsed));
     expect(new NodeChanges(journal.factory).issue()).toBe("invalid");
   });
-  it("retains only the original runtime drain identity, restores unknown and cannot mistake it for an owner or maintenance ticket", async () => {
+  it("restores each remote drain on reload and when returning to the page", async () => {
     const journal = journalFixture(),
       model = new NodeChanges(journal.factory);
     const runtime: Intent = {
@@ -342,69 +328,52 @@ describe("persistent node review notes", () => {
       url: "https://not-stored.example",
     } as Intent))!;
     expect(model.runtimeAccepted(token)).toBe(true);
-    expect(model.maintenanceTicket(token, durableIntent.targetId)).toBe(false);
     expect(model.succeed(token)).toBe(false);
-    const raw = journal.storage.getItem(journal.name(durableScope))!;
+    const peer = durableIntent.targetId;
+    const name = journal.name(durableScope, peer);
+    const raw = journal.storage.getItem(name)!;
     expect(raw).not.toMatch(/secret|url|not-stored|observation|error/);
-    const restored = new NodeChanges(journal.factory),
-      note = restored.find(durableScope)!;
+
+    const restored = new NodeChanges(journal.factory);
+    const note = restored.find(durableScope, peer)!;
+    const changed = vi.fn();
+    const leave = restored.subscribe(changed);
+    leave();
+
+    const another = drainFixture(true);
+    const other = (await model.begin(durableScope, {
+      ...runtime,
+      targetId: another.expected_node_id,
+      request: another,
+    }))!;
+    model.runtimeAccepted(other);
+    model.release(other);
+    journal.external();
+    const unsubscribe = restored.subscribe(changed);
+    expect(restored.find(durableScope, peer)).toBe(note);
+    expect(changed).toHaveBeenCalledTimes(1);
+    unsubscribe();
     expect(note).toMatchObject({
       phase: "unknown",
       restored: true,
       observation: null,
       intent: runtime,
     });
+    expect(
+      restored.find(durableScope, another.expected_node_id)?.intent,
+    ).toMatchObject({ request: another });
     expect(await restored.continue(note.token, 1)).toBe(false);
+    expect(await restored.begin(durableScope, runtime)).toBeNull();
+    const registration = await restored.begin(durableScope, durableIntent);
+    expect(registration).not.toBeNull();
+    restored.succeed(registration!);
+    restored.release(registration!);
     model.release(token);
-    await journal.drained();
+    await journal.drained(durableScope, peer);
     const parsed = JSON.parse(raw);
     parsed.value.intent.request.password = "forbidden";
-    journal.storage.setItem(journal.name(durableScope), JSON.stringify(parsed));
+    journal.storage.setItem(name, JSON.stringify(parsed));
     expect(new NodeChanges(journal.factory).issue()).toBe("invalid");
-  });
-  it("retains a bounded maintenance intent and only its first delivered ticket, never a payload or later observation", async () => {
-    const journal = journalFixture();
-    const model = new NodeChanges(journal.factory);
-    const maintenance: Extract<Intent, { kind: "maintenance" }> = {
-      kind: "maintenance",
-      targetId: durableIntent.targetId,
-      accepting: false,
-      expectedRevision: "3",
-      expectedEpoch: "2",
-      targetRevision: "4",
-      commandId: "5",
-      jobId: null,
-    };
-    const token = (await model.begin(durableScope, {
-      ...maintenance,
-      password: "not-for-storage",
-      body: { accepting: true },
-    } as Intent))!;
-    const id = "AwMDAwMDAwMDAwMDAwMDAw";
-    expect(model.maintenanceTicket(token, id)).toBe(true);
-    expect(model.maintenanceTicket(token, durableIntent.targetId)).toBe(false);
-    expect(model.find(durableScope)?.intent).toEqual({
-      ...maintenance,
-      jobId: id,
-    });
-    expect(model.find(durableScope)?.phase).toBe("unknown");
-    expect(model.succeed(token)).toBe(false);
-    const raw = journal.storage.getItem(journal.name(durableScope))!;
-    expect(raw).not.toMatch(/password|body|not-for-storage|observation|error/);
-    const recovered = new NodeChanges(journal.factory);
-    const note = recovered.find(durableScope)!;
-    expect(note).toMatchObject({
-      intent: { ...maintenance, jobId: id },
-      phase: "unknown",
-      observation: null,
-      restored: true,
-    });
-    expect(await recovered.continue(note.token, 1)).toBe(false);
-    model.release(token);
-    await journal.drained();
-    recovered.observe(note.token, observation(1));
-    expect(await recovered.continue(note.token, 1)).toBe(true);
-    expect(journal.storage.getItem(journal.name(durableScope))).toBeNull();
   });
   it("restores only non-secret intent with a new token and requires a fresh acknowledgement", async () => {
     const journal = journalFixture();
@@ -423,13 +392,13 @@ describe("persistent node review notes", () => {
       expect(JSON.parse(raw).value).toEqual({
         scope: durableScope,
         intent: durableIntent,
-        phase: "pending",
       });
       expect(raw).not.toMatch(
         /password|origin|csrf|not-for-storage|observation|error/,
       );
       changes.fail(token!, new ApiError("network"));
       changes.observe(token!, observation(8));
+      expect(journal.storage.getItem(journal.name(durableScope))).toBe(raw);
       const restored = new NodeChanges(journal.factory);
       const recovered = restored.find(durableScope)!;
       expect(recovered).toMatchObject({
@@ -545,25 +514,18 @@ describe("persistent node review notes", () => {
   it("rechecks the session after a queued registry lock before saving or admitting work", async () => {
     const journal = journalFixture();
     const requests = vi.spyOn(journal.locks, "request");
-    let release!: () => void;
-    let entered!: () => void;
-    const holding = new Promise<void>((resolve) => {
-      release = resolve;
-    });
-    const started = new Promise<void>((resolve) => {
-      entered = resolve;
-    });
+    const held = Promise.withResolvers<void>();
     const registry = journal.locks.request(
       `${JOURNAL_PREFIX}nodes.registry`,
-      async () => {
-        entered();
-        await holding;
-      },
+      () => held.promise,
     );
-    await started;
     const changes = new NodeChanges(journal.factory);
     let current = true;
-    const beginning = changes.begin(durableScope, durableIntent, () => current);
+    const beginning = changes.begin(durableScope, durableIntent, () => {
+      // A late lease would be removed again before begin returns.
+      expect(journal.storage.length).toBe(0);
+      return current;
+    });
     expect(changes.find(durableScope)?.phase).toBe("pending");
     try {
       await vi.waitFor(() =>
@@ -575,7 +537,7 @@ describe("persistent node review notes", () => {
       );
       current = false;
     } finally {
-      release();
+      held.resolve();
       await registry;
     }
     expect(await beginning).toBeNull();
@@ -597,7 +559,6 @@ describe("persistent node review notes", () => {
       { ...envelope.value, payload: { password: "not-for-storage" } },
       { ...envelope.value, observation: observation(1) },
       { ...envelope.value, scope: { ...durableScope, nodeId: "bad-id" } },
-      { ...envelope.value, phase: ["unknown"] },
       {
         ...envelope.value,
         intent: { ...durableIntent, expectedRevision: "03" },

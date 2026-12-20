@@ -1,20 +1,22 @@
-//! Durable desired listener state and bounded exact operation receipts. A saved
-//! enabled flag is not a running socket. Socket work belongs to the live owner;
-//! no SQL transaction waits for a bind, TLS handshake or connection drain.
+//! The latest operation holds the desired listener settings, even if applying
+//! them failed or was interrupted. Only the live owner knows which sockets are
+//! running. No SQL transaction waits for a bind, TLS handshake or drain.
 
 use std::{io, path::Path};
 
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params, types::ValueRef};
+use rusqlite::{
+    Connection, OptionalExtension, Row, named_params, params,
+    types::{FromSql, FromSqlError, FromSqlResult, ValueRef},
+};
 
-use super::{admission, control, invalid_data, peers::open_existing, sqlite_error, valid_id};
-use crate::manage::proxy::settings::{Configuration, MAX_BYTES};
+use super::{UpdateGuard, admission, control, invalid_data, read_snapshot, sqlite_error};
+use crate::access::Revision;
+use crate::manage::{AdminId, ServiceRequestId, proxy::settings::Configuration};
 
-const MAX_HISTORY: i64 = 256;
+const MAX_HISTORY: u64 = 256;
 
 #[derive(Debug, thiserror::Error)]
 pub(in crate::manage) enum Error {
-    #[error("managed service requires explicit schema migration")]
-    UpgradeRequired,
     #[error("managed service configuration changed")]
     RevisionConflict,
     #[error("managed service operation is still pending")]
@@ -24,9 +26,8 @@ pub(in crate::manage) enum Error {
 }
 
 impl Error {
-    pub(in crate::manage) fn io(self) -> io::Error {
+    fn io(self) -> io::Error {
         let kind = match self {
-            Self::UpgradeRequired => io::ErrorKind::InvalidInput,
             Self::Pending => io::ErrorKind::WouldBlock,
             Self::RevisionConflict | Self::OperationConflict => io::ErrorKind::AlreadyExists,
         };
@@ -36,16 +37,29 @@ impl Error {
 
 /// Persisted configuration revision is monotonically increasing across normal
 /// process restarts. It is not the policy revision or a runtime generation.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Debug, Eq, PartialEq, serde::Serialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
+#[schema(as = ProxyServiceSaved)]
 pub(in crate::manage) struct State {
-    pub(in crate::manage) revision: u64,
+    pub(in crate::manage) revision: Revision,
     pub(in crate::manage) enabled: bool,
+    #[schema(required)]
     pub(in crate::manage) configuration: Option<Configuration>,
+}
+
+impl State {
+    const INITIAL: Self = Self {
+        revision: Revision::INITIAL,
+        enabled: false,
+        configuration: None,
+    };
 }
 
 /// Only fixed public result classes survive. Applied means that particular
 /// operation reached its desired state then, not that a socket is live now.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "snake_case")]
+#[schema(as = ProxyServiceOutcome)]
 pub(in crate::manage) enum Outcome {
     Pending,
     Applied,
@@ -62,14 +76,23 @@ impl Outcome {
             Self::Interrupted => "interrupted",
         }
     }
-    fn parse(value: &str) -> io::Result<Self> {
-        match value {
+}
+
+impl FromSql for Outcome {
+    fn column_result(value: ValueRef<'_>) -> FromSqlResult<Self> {
+        match value.as_str()? {
             "pending" => Ok(Self::Pending),
             "applied" => Ok(Self::Applied),
             "failed" => Ok(Self::Failed),
             "interrupted" => Ok(Self::Interrupted),
-            _ => Err(corrupt()),
+            _ => Err(FromSqlError::Other(corrupt().into())),
         }
+    }
+}
+
+impl FromSql for Configuration {
+    fn column_result(value: ValueRef<'_>) -> FromSqlResult<Self> {
+        Configuration::decode(value.as_blob()?).map_err(|error| FromSqlError::Other(error.into()))
     }
 }
 
@@ -77,37 +100,67 @@ impl Outcome {
 /// real administrator. Expired receipts are not replayed: their old expected
 /// revision can never become current again. A process restart interrupts a
 /// pending receipt rather than claiming the original socket work succeeded.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Debug, Eq, PartialEq)]
 pub(in crate::manage) struct Receipt {
     pub(in crate::manage) state: State,
-    pub(in crate::manage) request_id: String,
-    pub(in crate::manage) administrator_id: String,
-    pub(in crate::manage) owner_epoch: u64,
+    pub(in crate::manage) request_id: ServiceRequestId,
+    pub(in crate::manage) administrator_id: AdminId,
+    pub(in crate::manage) owner_epoch: Revision,
     pub(in crate::manage) outcome: Outcome,
 }
 
-/// Assertions are not authority. The authenticated administrator, node and
-/// current local ownership are checked in the same immediate transaction.
+/// Prepared once at admission. The native worker uses the checked listener
+/// settings and persists those exact bytes, even if the HTTP waiter leaves.
 pub(in crate::manage) struct Request {
-    pub(in crate::manage) assertion: admission::Assertion,
-    pub(in crate::manage) expected_revision: u64,
-    pub(in crate::manage) request_id: String,
-    pub(in crate::manage) enabled: bool,
-    pub(in crate::manage) configuration: Configuration,
+    assertion: admission::Assertion,
+    revision: Revision,
+    request_id: ServiceRequestId,
+    enabled: bool,
+    configuration: Configuration,
+    encoded: Vec<u8>,
+}
+
+impl Request {
+    /// The API parses the positive next revision and the canonical request ID.
+    pub(in crate::manage) fn new(
+        assertion: admission::Assertion,
+        revision: Revision,
+        request_id: ServiceRequestId,
+        enabled: bool,
+        configuration: Configuration,
+    ) -> io::Result<Self> {
+        let encoded = configuration.encode()?;
+        Ok(Self {
+            assertion,
+            revision,
+            request_id,
+            enabled,
+            configuration,
+            encoded,
+        })
+    }
+
+    pub(in crate::manage) fn configuration(&self) -> &Configuration {
+        &self.configuration
+    }
+
+    pub(in crate::manage) fn enabled(&self) -> bool {
+        self.enabled
+    }
+}
+
+pub(in crate::manage) enum Acceptance {
+    Apply {
+        receipt: Receipt,
+        assertion: admission::Assertion,
+    },
+    Existing(Receipt),
 }
 
 pub(super) fn create_schema(connection: &Connection) -> io::Result<()> {
     connection
         .execute_batch(
-            "CREATE TABLE proxy_service_state(
-           singleton INTEGER PRIMARY KEY CHECK(singleton=1),
-           revision INTEGER NOT NULL CHECK(revision>=1),
-           enabled INTEGER NOT NULL CHECK(enabled IN(0,1)),
-           configuration BLOB CHECK(length(configuration) BETWEEN 1 AND 8192),
-           CHECK(configuration IS NOT NULL OR (revision=1 AND enabled=0))
-         ) STRICT;
-         INSERT INTO proxy_service_state VALUES(1,1,0,NULL);
-         CREATE TABLE proxy_service_operations(
+            "CREATE TABLE proxy_service_operations(
            revision INTEGER PRIMARY KEY CHECK(revision>=2),
            request_id TEXT NOT NULL CHECK(length(request_id)=22),
            administrator_id TEXT NOT NULL REFERENCES administrators(id) ON DELETE RESTRICT,
@@ -120,373 +173,274 @@ pub(super) fn create_schema(connection: &Connection) -> io::Result<()> {
         .map_err(|e| sqlite_error("cannot create managed service settings", e))
 }
 
-pub(super) fn validate_schema(connection: &Connection, version: u32) -> io::Result<()> {
-    if version >= 27 {
-        let state = read_in(connection)?;
-        let (count, pending, oldest, latest): (i64, i64, Option<i64>, Option<i64>) = connection.query_row(
-            "SELECT count(*),coalesce(sum(outcome='pending'),0),min(revision),max(revision) FROM proxy_service_operations",
-            [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-        ).map_err(|e| sqlite_error("cannot inspect managed service receipts", e))?;
-        let current = state.revision;
-        let retained = (current - 1).min(MAX_HISTORY as u64);
-        if !(0..=MAX_HISTORY).contains(&count)
-            || !(0..=1).contains(&pending)
-            || if current == 1 {
-                count != 0
-            } else {
-                latest != i64::try_from(current).ok()
-                    || count != i64::try_from(retained).map_err(|_| corrupt())?
-                    || oldest != i64::try_from(current - retained + 1).ok()
-            }
-        {
-            return Err(corrupt());
-        }
-        if let Some(latest) = latest {
-            let receipt = receipt_in(connection, latest as u64)?.ok_or_else(corrupt)?;
-            if receipt.state != state {
-                return Err(corrupt());
-            }
-            if pending != 0 && receipt.outcome != Outcome::Pending {
-                return Err(corrupt());
-            }
-        }
-        Ok(())
-    } else {
-        let present: bool = connection.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name IN('proxy_service_state','proxy_service_operations'))",
-            [], |r| r.get(0),
-        ).map_err(|e| sqlite_error("cannot inspect legacy service settings", e))?;
-        if present { Err(corrupt()) } else { Ok(()) }
-    }
-}
-
-fn require_current(connection: &Connection) -> io::Result<()> {
-    let version: u32 = connection
-        .pragma_query_value(None, "user_version", |r| r.get(0))
-        .map_err(|e| sqlite_error("cannot inspect service settings version", e))?;
-    if version < 27 {
-        return Err(Error::UpgradeRequired.io());
+pub(super) fn validate_schema(connection: &Connection) -> io::Result<()> {
+    let Some(latest) = latest(connection)? else {
+        return Ok(());
+    };
+    let current = latest.state.revision;
+    let retained = (current.get() - 1).min(MAX_HISTORY);
+    // Unique revision keys filling this interval prove the retained history is
+    // contiguous. Only its latest operation may still be awaiting socket work.
+    let valid: bool = connection
+        .query_row(
+            "SELECT count(*) = :retained
+                AND min(revision) = :current - :retained + 1
+                AND count(*) FILTER (WHERE outcome='pending' AND revision <> :current) = 0
+               FROM proxy_service_operations",
+            named_params! { ":retained": retained, ":current": current },
+            |row| row.get(0),
+        )
+        .map_err(|e| sqlite_error("cannot inspect managed service receipts", e))?;
+    if !valid {
+        return Err(corrupt());
     }
     Ok(())
 }
 
-fn bytes(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<Vec<u8>> {
-    match row.get_ref(index)? {
-        ValueRef::Blob(value) if !value.is_empty() && value.len() <= MAX_BYTES => {
-            Ok(value.to_vec())
+impl Receipt {
+    fn from_row(row: &Row<'_>) -> rusqlite::Result<Self> {
+        let revision = row.get("revision")?;
+        let enabled: i64 = row.get("enabled")?;
+        if revision == Revision::INITIAL || !matches!(enabled, 0 | 1) {
+            return Err(rusqlite::Error::InvalidQuery);
         }
-        _ => Err(rusqlite::Error::InvalidQuery),
+        Ok(Self {
+            state: State {
+                revision,
+                enabled: enabled == 1,
+                configuration: Some(row.get("configuration")?),
+            },
+            request_id: row.get("request_id")?,
+            administrator_id: row.get("administrator_id")?,
+            owner_epoch: row.get("owner_epoch")?,
+            outcome: row.get("outcome")?,
+        })
     }
+
+    fn matches(
+        &self,
+        administrator: &AdminId,
+        epoch: Revision,
+        request_id: &ServiceRequestId,
+    ) -> bool {
+        &self.request_id == request_id
+            && &self.administrator_id == administrator
+            && self.owner_epoch == epoch
+    }
+}
+
+fn latest(connection: &Connection) -> io::Result<Option<Receipt>> {
+    connection
+        .query_row(
+            "SELECT * FROM proxy_service_operations ORDER BY revision DESC LIMIT 1",
+            [],
+            Receipt::from_row,
+        )
+        .optional()
+        .map_err(|error| sqlite_error("cannot read managed service settings", error))
 }
 
 fn read_in(connection: &Connection) -> io::Result<State> {
-    let (count, revision, enabled): (i64, i64, i64) = connection.query_row(
-        "SELECT count(*),coalesce(min(revision),0),coalesce(min(enabled),-1) FROM proxy_service_state",
-        [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-    ).map_err(|e| sqlite_error("cannot read managed service settings", e))?;
-    if count != 1 || revision < 1 || !matches!(enabled, 0 | 1) {
-        return Err(corrupt());
-    }
-    let configuration: Option<Vec<u8>> = connection
+    Ok(latest(connection)?.map_or(State::INITIAL, |receipt| receipt.state))
+}
+
+fn receipt_in(connection: &Connection, revision: Revision) -> io::Result<Option<Receipt>> {
+    connection
         .query_row(
-            "SELECT configuration FROM proxy_service_state WHERE singleton=1",
-            [],
-            |row| {
-                if matches!(row.get_ref(0)?, ValueRef::Null) {
-                    Ok(None)
-                } else {
-                    bytes(row, 0).map(Some)
-                }
-            },
+            "SELECT * FROM proxy_service_operations WHERE revision=?1",
+            [revision],
+            Receipt::from_row,
         )
-        .map_err(|e| sqlite_error("cannot read managed service configuration", e))?;
-    let configuration = configuration
-        .map(|b| Configuration::decode(&b).map_err(|_| corrupt()))
-        .transpose()?;
-    if configuration.is_none() && (revision != 1 || enabled != 0) {
-        return Err(corrupt());
-    }
-    Ok(State {
-        revision: revision as u64,
-        enabled: enabled == 1,
-        configuration,
+        .optional()
+        .map_err(|error| sqlite_error("cannot read managed service receipt", error))
+}
+
+/// Observing settings requires an administrator, including on a delegated node.
+pub(in crate::manage) fn read(directory: &Path, administrator: &AdminId) -> io::Result<State> {
+    read_snapshot(directory, |connection| {
+        control::check_administrator(connection, administrator)?;
+        super::read_node(connection)?;
+        read_in(connection)
     })
 }
 
-fn receipt_in(connection: &Connection, revision: u64) -> io::Result<Option<Receipt>> {
-    let revision_sql = i64::try_from(revision).map_err(|_| corrupt())?;
-    let row = connection.query_row(
-        "SELECT request_id,administrator_id,owner_epoch,enabled,configuration,outcome FROM proxy_service_operations WHERE revision=?1",
-        [revision_sql], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,i64>(2)?,r.get::<_,i64>(3)?,bytes(r,4)?,r.get::<_,String>(5)?)),
-    ).optional().map_err(|e| sqlite_error("cannot read managed service receipt", e))?;
-    row.map(
-        |(request_id, administrator_id, epoch, enabled, configuration, outcome)| {
-            if revision < 2
-                || !valid_id(&request_id)
-                || !valid_id(&administrator_id)
-                || epoch < 1
-                || !matches!(enabled, 0 | 1)
-            {
-                return Err(corrupt());
-            }
-            Ok(Receipt {
-                state: State {
-                    revision,
-                    enabled: enabled == 1,
-                    configuration: Some(
-                        Configuration::decode(&configuration).map_err(|_| corrupt())?,
-                    ),
-                },
-                request_id,
-                administrator_id,
-                owner_epoch: epoch as u64,
-                outcome: Outcome::parse(&outcome)?,
-            })
-        },
-    )
-    .transpose()
-}
-
-pub(in crate::manage) fn read(directory: &Path) -> io::Result<State> {
-    let connection = open_existing(directory, false)?;
-    require_current(&connection)?;
-    read_in(&connection)
-}
-
-/// Directory-bound activation metadata after actual readiness. No sockets are
-/// created here; the native owner still retains the writer until publication.
-pub(in crate::manage) fn record_applied(
-    directory: &Path,
-    gate: &super::UpdateGuard,
-    revision: u64,
-) -> io::Result<()> {
-    gate.ensure(directory)?;
-    super::users::record_applied(directory, revision)
-}
-
-/// Offline snapshots additionally validate every retained original receipt.
-/// Routine opens inspect only aggregate bounds and the latest exact state.
-pub(in crate::manage::store) fn validate_snapshot(connection: &Connection) -> io::Result<()> {
-    let version: u32 = connection
-        .pragma_query_value(None, "user_version", |r| r.get(0))
-        .map_err(|e| sqlite_error("cannot inspect service snapshot version", e))?;
-    if version < 27 {
-        return Ok(());
-    }
-    validate_schema(connection, version)?;
+/// Backup verification already checked the version and continuity in
+/// read_overview. Decode all original receipts in one pass over the same file.
+pub(super) fn validate_snapshot(connection: &Connection) -> io::Result<()> {
     let mut statement = connection
-        .prepare("SELECT revision FROM proxy_service_operations ORDER BY revision LIMIT 257")
-        .map_err(|e| sqlite_error("cannot inspect service snapshot history", e))?;
-    let rows = statement
-        .query_map([], |r| r.get::<_, i64>(0))
-        .map_err(|e| sqlite_error("cannot read service snapshot history", e))?;
-    for (index, revision) in rows.enumerate() {
-        if index >= MAX_HISTORY as usize {
-            return Err(corrupt());
-        }
-        let revision = u64::try_from(
-            revision.map_err(|e| sqlite_error("cannot decode service snapshot revision", e))?,
-        )
-        .map_err(|_| corrupt())?;
-        receipt_in(connection, revision)?.ok_or_else(corrupt)?;
+        .prepare("SELECT * FROM proxy_service_operations")
+        .map_err(|error| sqlite_error("cannot inspect service history", error))?;
+    let receipts = statement
+        .query_map([], Receipt::from_row)
+        .map_err(|error| sqlite_error("cannot read service history", error))?;
+    for receipt in receipts {
+        receipt.map_err(|error| sqlite_error("cannot decode service receipt", error))?;
     }
     Ok(())
 }
 
-/// Admit an exact local intent or recover only that actor's identical receipt.
-/// The boolean identifies first acceptance; duplicate reads never bind sockets.
-/// Caller retains the coordinator writer, author and update guard through commit.
-pub(in crate::manage) fn accept(
-    directory: &Path,
-    guard: &super::UpdateGuard,
-    administrator: &str,
-    request: &Request,
-) -> io::Result<(Receipt, bool)> {
-    guard.ensure(directory)?;
-    if !valid_id(&request.request_id) || request.expected_revision == 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "invalid service operation",
-        ));
-    }
-    let configuration = request.configuration.encode()?;
-    let revision = request
-        .expected_revision
-        .checked_add(1)
-        .filter(|r| *r <= i64::MAX as u64)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "service revision exhausted"))?;
-    let mut connection = open_existing(directory, true)?;
-    let transaction = connection
-        .transaction_with_behavior(TransactionBehavior::Immediate)
-        .map_err(|e| sqlite_error("cannot begin managed service change", e))?;
-    require_current(&transaction)?;
-    control::check_administrator(&transaction, administrator)?;
-    admission::assert_local_in(&transaction, &request.assertion)?;
-    let expected = State {
-        revision,
-        enabled: request.enabled,
-        configuration: Some(request.configuration.clone()),
-    };
-    if let Some(original) = receipt_in(&transaction, revision)? {
-        if original.request_id != request.request_id
-            || original.administrator_id != administrator
-            || original.owner_epoch != request.assertion.epoch
-            || original.state != expected
-        {
-            return Err(Error::OperationConflict.io());
-        }
-        return Ok((original, false));
-    }
-    if read_in(&transaction)?.revision != request.expected_revision {
-        return Err(Error::RevisionConflict.io());
-    }
-    let pending: bool = transaction
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM proxy_service_operations WHERE outcome='pending')",
-            [],
-            |r| r.get(0),
-        )
-        .map_err(|e| sqlite_error("cannot inspect pending service operation", e))?;
-    if pending {
-        return Err(Error::Pending.io());
-    }
-    transaction.execute("UPDATE proxy_service_state SET revision=?1,enabled=?2,configuration=?3 WHERE singleton=1",params![revision as i64,request.enabled,&configuration])
-        .map_err(|e|sqlite_error("cannot save desired service state",e))?;
-    transaction
-        .execute(
-            "INSERT INTO proxy_service_operations VALUES(?1,?2,?3,?4,?5,?6,'pending')",
-            params![
-                revision as i64,
-                request.request_id,
-                administrator,
-                request.assertion.epoch as i64,
-                request.enabled,
-                &configuration
-            ],
-        )
-        .map_err(|e| sqlite_error("cannot save service operation", e))?;
-    let cutoff = revision.saturating_sub(MAX_HISTORY as u64);
-    transaction
-        .execute(
-            "DELETE FROM proxy_service_operations WHERE revision<=?1",
-            [cutoff as i64],
-        )
-        .map_err(|e| sqlite_error("cannot retain bounded service history", e))?;
-    transaction
-        .commit()
-        .map_err(|e| sqlite_error("cannot commit managed service change", e))?;
-    Ok((
-        Receipt {
-            state: expected,
-            request_id: request.request_id.clone(),
-            administrator_id: administrator.into(),
-            owner_epoch: request.assertion.epoch,
-            outcome: Outcome::Pending,
-        },
-        true,
-    ))
+fn authorize(
+    connection: &Connection,
+    administrator: &AdminId,
+    assertion: &admission::Assertion,
+) -> io::Result<()> {
+    super::policy::authorize_local(connection, administrator, assertion).map(|_| ())
 }
 
-/// Finish only the original pending operation. Repeated identical completion
-/// is idempotent; another actor/revision/result cannot adopt or rewrite it.
-pub(in crate::manage) fn finish(
+/// Only a new, authorized revision can trigger socket work. Repeating an
+/// identical request returns the original receipt without trying to bind.
+pub(in crate::manage) fn accept(
+    guard: &UpdateGuard,
+    administrator: AdminId,
+    request: Request,
+) -> io::Result<Acceptance> {
+    guard.transaction(|connection| {
+        authorize(connection, &administrator, &request.assertion)?;
+        let current = latest(connection)?;
+        let saved_revision = current
+            .as_ref()
+            .map_or(State::INITIAL.revision, |receipt| receipt.state.revision);
+        let revision = request.revision;
+        let state = State {
+            revision,
+            enabled: request.enabled,
+            configuration: Some(request.configuration),
+        };
+        if revision.get() - 1 != saved_revision.get() {
+            let original = if revision == saved_revision {
+                current
+            } else {
+                receipt_in(connection, revision)?
+            }
+            .ok_or_else(|| Error::RevisionConflict.io())?;
+            if !original.matches(&administrator, request.assertion.epoch, &request.request_id)
+                || original.state != state
+            {
+                return Err(Error::OperationConflict.io());
+            }
+            return Ok(Acceptance::Existing(original));
+        }
+
+        if current.is_some_and(|receipt| receipt.outcome == Outcome::Pending) {
+            return Err(Error::Pending.io());
+        }
+        connection
+            .execute(
+                "INSERT INTO proxy_service_operations
+                   (revision, request_id, administrator_id, owner_epoch, enabled, configuration, outcome)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'pending')",
+                params![
+                    revision,
+                    request.request_id,
+                    administrator,
+                    request.assertion.epoch,
+                    request.enabled,
+                    request.encoded
+                ],
+            )
+            .map_err(|error| sqlite_error("cannot save service operation", error))?;
+        connection
+            .execute(
+                "DELETE FROM proxy_service_operations WHERE revision<=?1",
+                [revision.get().saturating_sub(MAX_HISTORY)],
+            )
+            .map_err(|error| sqlite_error("cannot retain bounded service history", error))?;
+        Ok(Acceptance::Apply {
+            receipt: Receipt {
+                state,
+                request_id: request.request_id,
+                administrator_id: administrator,
+                owner_epoch: request.assertion.epoch,
+                outcome: Outcome::Pending,
+            },
+            assertion: request.assertion,
+        })
+    })
+}
+
+/// The traffic meter can acquire the writer between save and activation.
+/// Recheck the same owner and revision before touching the listeners.
+pub(in crate::manage) fn verify_activation(
     directory: &Path,
-    guard: &super::UpdateGuard,
-    original: &Receipt,
+    administrator: &AdminId,
+    assertion: &admission::Assertion,
+    saved: &State,
+) -> io::Result<()> {
+    read_snapshot(directory, |connection| {
+        authorize(connection, administrator, assertion)?;
+        if read_in(connection)? != *saved {
+            return Err(Error::RevisionConflict.io());
+        }
+        Ok(())
+    })
+}
+
+/// Completion belongs to the original request. A revoked administrator or
+/// superseded owner must not see the result, but must not undo it either.
+pub(in crate::manage) fn finish(
+    guard: &UpdateGuard,
+    mut receipt: Receipt,
+    assertion: &admission::Assertion,
     outcome: Outcome,
 ) -> io::Result<Receipt> {
-    guard.ensure(directory)?;
-    if outcome == Outcome::Pending {
-        return Err(corrupt());
-    }
-    let mut connection = open_existing(directory, true)?;
-    let transaction = connection
-        .transaction_with_behavior(TransactionBehavior::Immediate)
-        .map_err(|e| sqlite_error("cannot begin service result", e))?;
-    require_current(&transaction)?;
-    let current = receipt_in(&transaction, original.state.revision)?
-        .ok_or_else(|| Error::OperationConflict.io())?;
-    if current.state != original.state
-        || current.request_id != original.request_id
-        || current.administrator_id != original.administrator_id
-        || current.owner_epoch != original.owner_epoch
-        || current.outcome != Outcome::Pending && current.outcome != outcome
-    {
-        return Err(Error::OperationConflict.io());
-    }
-    transaction
-        .execute(
-            "UPDATE proxy_service_operations SET outcome=?1 WHERE revision=?2",
-            params![outcome.text(), original.state.revision as i64],
-        )
-        .map_err(|e| sqlite_error("cannot save service result", e))?;
-    transaction
-        .commit()
-        .map_err(|e| sqlite_error("cannot commit service result", e))?;
-    Ok(Receipt { outcome, ..current })
+    guard.transaction(|connection| {
+        let changed = connection
+            .execute(
+                "UPDATE proxy_service_operations SET outcome=?1
+                  WHERE revision=?2 AND request_id=?3 AND administrator_id=?4 AND owner_epoch=?5
+                    AND outcome IN ('pending',?1)",
+                params![
+                    outcome.text(),
+                    receipt.state.revision,
+                    receipt.request_id,
+                    receipt.administrator_id,
+                    receipt.owner_epoch
+                ],
+            )
+            .map_err(|error| sqlite_error("cannot save service result", error))?;
+        if changed != 1 {
+            return Err(Error::OperationConflict.io());
+        }
+        receipt.outcome = outcome;
+        // Return the visibility decision only after committing the result.
+        Ok(authorize(connection, &receipt.administrator_id, assertion).map(|_| receipt))
+    })?
 }
 
-/// Startup interrupts, never completes/replays an old pending command. Desired
-/// settings remain available for a separately observed process reconciliation.
-pub(in crate::manage) fn interrupt(directory: &Path, guard: &super::UpdateGuard) -> io::Result<()> {
-    guard.ensure(directory)?;
-    let mut connection = open_existing(directory, true)?;
-    let transaction = connection
-        .transaction_with_behavior(TransactionBehavior::Immediate)
-        .map_err(|e| sqlite_error("cannot begin service startup reconciliation", e))?;
-    require_current(&transaction)?;
-    transaction
-        .execute(
-            "UPDATE proxy_service_operations SET outcome='interrupted' WHERE outcome='pending'",
-            [],
-        )
-        .map_err(|e| sqlite_error("cannot interrupt old service operation", e))?;
-    transaction
-        .commit()
-        .map_err(|e| sqlite_error("cannot commit service startup reconciliation", e))
+/// A previous process cannot complete its socket work after a restart. Keep
+/// that fact distinct from restoring its desired settings in this process.
+pub(in crate::manage) fn restore(guard: &UpdateGuard) -> io::Result<State> {
+    guard.transaction(|connection| {
+        let Some(latest) = latest(connection)? else {
+            return Ok(State::INITIAL);
+        };
+        if latest.outcome != Outcome::Pending {
+            return Ok(latest.state);
+        }
+        connection
+            .execute(
+                "UPDATE proxy_service_operations SET outcome='interrupted' WHERE revision=?1",
+                [latest.state.revision],
+            )
+            .map_err(|error| sqlite_error("cannot interrupt old service operation", error))?;
+        Ok(latest.state)
+    })
 }
 
-/// Recheck the real current administrator/owner even for historical results.
+/// Recheck the real current administrator and owner even for historical results.
 pub(in crate::manage) fn exact(
     directory: &Path,
-    administrator: &str,
+    administrator: &AdminId,
     assertion: &admission::Assertion,
-    revision: u64,
-    request_id: &str,
+    revision: Revision,
+    request_id: &ServiceRequestId,
 ) -> io::Result<Receipt> {
-    let mut connection = open_existing(directory, false)?;
-    let transaction = connection
-        .transaction()
-        .map_err(|e| sqlite_error("cannot begin service receipt snapshot", e))?;
-    require_current(&transaction)?;
-    control::check_administrator(&transaction, administrator)?;
-    admission::assert_local_in(&transaction, assertion)?;
-    let receipt = receipt_in(&transaction, revision)?
-        .filter(|r| {
-            r.request_id == request_id
-                && r.administrator_id == administrator
-                && r.owner_epoch == assertion.epoch
-        })
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "service operation not found"))?;
-    Ok(receipt)
-}
-
-#[cfg(test)]
-pub(in crate::manage) fn remove_schema_for_test(connection: &Connection) -> io::Result<()> {
-    super::secrets::project_legacy_for_test(connection)?;
-    let exists: bool = connection
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='proxy_service_state')",
-            [],
-            |r| r.get(0),
-        )
-        .map_err(|e| sqlite_error("cannot inspect service fixture", e))?;
-    if exists {
-        connection
-            .execute_batch("DROP TABLE proxy_service_operations; DROP TABLE proxy_service_state;")
-            .map_err(|e| sqlite_error("cannot reconstruct pre-service fixture", e))?;
-    }
-    Ok(())
+    read_snapshot(directory, |connection| {
+        authorize(connection, administrator, assertion)?;
+        receipt_in(connection, revision)?
+            .filter(|receipt| receipt.matches(administrator, assertion.epoch, request_id))
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "service operation not found"))
+    })
 }
 
 fn corrupt() -> io::Error {

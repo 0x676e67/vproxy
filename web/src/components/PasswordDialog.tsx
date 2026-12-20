@@ -1,10 +1,12 @@
 import { Alert, Form, Input, Modal, Typography } from "antd";
 import { useEffect, useState } from "react";
 import { apiError, type ApiError, type SessionView } from "../api/client";
+import { schemas } from "../api/contract";
 import { errorMessage } from "../api/messages";
 import { validCurrentPassword, validNewPassword } from "../api/password";
 import { useManagement } from "../auth/context";
 import { useMessages } from "../hooks/useMessages";
+import { fieldRule } from "./fieldRule";
 
 interface Fields {
   current: string;
@@ -99,37 +101,30 @@ export default function PasswordDialog({
           name="current"
           label={t("account.password.current")}
           rules={[
-            {
-              validator: async (_, value: unknown) => {
-                if (!validCurrentPassword(value))
-                  throw new Error(t("account.password.currentRequired"));
-              },
-            },
+            fieldRule(
+              validCurrentPassword,
+              t("account.password.currentRequired"),
+            ),
           ]}
         >
           <Input.Password
             autoFocus
             autoComplete="current-password"
             disabled={busy}
-            maxLength={1024}
+            maxLength={
+              schemas.PasswordInput.properties.current_password.maxLength
+            }
           />
         </Form.Item>
         <Form.Item
           name="next"
           label={t("account.password.next")}
-          rules={[
-            {
-              validator: async (_, value: unknown) => {
-                if (!validNewPassword(value))
-                  throw new Error(t("account.password.policy"));
-              },
-            },
-          ]}
+          rules={[fieldRule(validNewPassword, t("account.password.policy"))]}
         >
           <Input.Password
             autoComplete="new-password"
             disabled={busy}
-            maxLength={1024}
+            maxLength={schemas.PasswordInput.properties.new_password.maxLength}
           />
         </Form.Item>
         <Form.Item
@@ -137,22 +132,20 @@ export default function PasswordDialog({
           label={t("account.password.confirmation")}
           dependencies={["next"]}
           rules={[
-            ({ getFieldValue }) => ({
-              validator: async (_, value: unknown) => {
-                if (
-                  typeof value !== "string" ||
-                  !value ||
-                  value !== getFieldValue("next")
-                )
-                  throw new Error(t("account.password.mismatch"));
-              },
-            }),
+            ({ getFieldValue }) =>
+              fieldRule(
+                (value) =>
+                  typeof value === "string" &&
+                  value !== "" &&
+                  value === getFieldValue("next"),
+                t("account.password.mismatch"),
+              ),
           ]}
         >
           <Input.Password
             autoComplete="new-password"
             disabled={busy}
-            maxLength={1024}
+            maxLength={schemas.PasswordInput.properties.new_password.maxLength}
           />
         </Form.Item>
       </Form>

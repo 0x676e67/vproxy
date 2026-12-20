@@ -3,6 +3,7 @@
 //! loopback/private-network fetcher. Redirects, proxies and implicit retries
 //! are disabled; response bodies and raw transport errors are never retained.
 
+use crate::manage::DeliveryId;
 use std::{
     net::{IpAddr, SocketAddr},
     sync::Arc,
@@ -25,7 +26,7 @@ pub(in crate::manage) fn validate(destination: &Destination) -> bool {
     let Ok(url) = Url::parse(&destination.url) else {
         return false;
     };
-    destination.url.len() <= 2048
+    destination.url.len() <= super::MAX_URL_BYTES
         && !destination.url.chars().any(char::is_control)
         && url.scheme() == "https"
         && url.host().is_some()
@@ -40,7 +41,7 @@ pub(in crate::manage) fn validate(destination: &Destination) -> bool {
         })
         && url.fragment().is_none()
         && url.port() != Some(0)
-        && destination.bearer.len() <= 1024
+        && destination.bearer.len() <= super::MAX_BEARER_BYTES
         && valid_bearer(&destination.bearer)
         && match url.host() {
             Some(Host::Ipv4(ip)) => public(IpAddr::V4(ip)),
@@ -157,7 +158,7 @@ fn pinned(resolved: impl Iterator<Item = SocketAddr>) -> Result<Vec<SocketAddr>,
 pub(super) async fn send(
     destination: &Destination,
     body: &[u8],
-    id: &str,
+    id: &DeliveryId,
 ) -> (Outcome, Option<u16>) {
     tokio::time::timeout(DEADLINE, async {
         let client = match client(destination).await {
@@ -174,12 +175,12 @@ async fn post(
     client: Client,
     destination: &Destination,
     body: &[u8],
-    id: &str,
+    id: &DeliveryId,
 ) -> (Outcome, Option<u16>) {
     let mut request = client
         .post(&destination.url)
         .header(CONTENT_TYPE, "application/json")
-        .header("vproxy-delivery-id", id)
+        .header("vproxy-delivery-id", id.as_str())
         .body(body.to_vec());
     if !destination.bearer.is_empty() {
         let Ok(mut header) = HeaderValue::from_str(&format!("Bearer {}", destination.bearer))

@@ -9,7 +9,6 @@ import alerts from "./alerts/zh";
 import certificates from "./certificates/zh";
 import maintenance from "./maintenance/zh";
 import runtime from "./runtime/zh";
-import commandHistory from "./commandHistory/zh";
 import alertEvents from "./alertEvents/zh";
 import notifications from "./notifications/zh";
 import service from "./service/zh";
@@ -36,13 +35,14 @@ export default {
   ...certificates,
   ...maintenance,
   ...runtime,
-  ...commandHistory,
   ...alertEvents,
   ...notifications,
   "menu.nodes": "节点管理",
   "app.language": "界面语言",
   "app.tools": "工具",
   "app.projectRepository": "GitHub 项目仓库",
+  "app.demoTitle": "Demo 模式仅展示示例节点",
+  "app.demoNodes": "查看示例节点",
   "app.pageUnavailable": "页面未能显示",
   "app.pageReloadNotice":
     "已提交的操作可能仍在执行。重新加载后请先检查结果，不要重复提交。",
@@ -56,7 +56,7 @@ export default {
   "auth.password": "管理员密码",
   "auth.usernameRequired": "请输入管理员用户名",
   "auth.passwordRequired": "请输入管理员密码",
-  "auth.passwordLength": "密码最多 1024 个 UTF-8 字节",
+  "auth.passwordLength": "密码最多 {bytes} 个 UTF-8 字节，不能包含控制字符",
   "auth.credentialsNotice":
     "使用 manage init 创建的管理员凭证；代理用户凭证不能用于后台登录。",
   "auth.signIn": "登录",
@@ -94,8 +94,9 @@ export default {
   "auth.invalidCredentials": "用户名或密码不正确",
   "auth.rateLimited": "登录尝试过多，请等待一分钟后重试。",
   "auth.busy": "身份验证暂时繁忙，请稍后重试。",
-  "auth.logoutUnconfirmed": "未能确认退出。当前会话可能仍然有效，请重试退出。",
+  "auth.logoutUnconfirmed": "未能确认退出。当前会话可能仍然有效。",
   "api.network": "无法连接管理 API，请确认同源 HTTPS 服务可用后重试。",
+  "api.invalidRequest": "管理请求的参数格式有误，请检查输入。",
   "api.format": "管理 API 返回了无法识别的响应，请检查前后端版本与同源部署。",
   "api.server": "管理请求未完成，请稍后重试。",
   "api.origin": "请求来源与管理 API 配置不匹配，请检查后台的 HTTPS 地址。",

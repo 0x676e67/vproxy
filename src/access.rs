@@ -2,11 +2,20 @@
 //! plane; authentication never opens SQLite or runs a password KDF.
 
 pub(crate) mod presets;
+pub(crate) mod revision;
 pub(crate) mod routing;
+pub(crate) mod schema;
 pub(crate) mod traffic;
+mod value;
+
+pub(crate) use revision::Revision;
+pub(crate) use value::{
+    AddressId, AlertResourceId, CredentialId, Id, ListenerId, Name, PoolId, PrefixId, UserId,
+    valid_id,
+};
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     io,
     net::IpAddr,
     sync::{
@@ -21,14 +30,16 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use subtle::ConstantTimeEq as _;
 
+use self::schema as contract;
 use crate::ext::Extension;
 
+const MAX_CONCURRENT: u32 = 1_000_000;
 pub(crate) const MAX_USERS: usize = 1_024;
 pub(crate) const MAX_CREDENTIALS: usize = 8_192;
 
 /// Application protocol permission. `Http` includes HTTP carried over TLS;
 /// listener transport security remains a separate deployment setting.
-#[derive(Clone, Copy, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Eq, PartialEq, Hash, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Protocol {
     Http,
@@ -36,43 +47,122 @@ pub(crate) enum Protocol {
     Masque,
 }
 
-/// Durable user facts required for admission, not administrator credentials.
-#[derive(Clone)]
+impl Protocol {
+    pub(crate) const ALL: [Self; 3] = [Self::Http, Self::Socks5, Self::Masque];
+
+    pub(crate) fn bit(self) -> u8 {
+        match self {
+            Self::Http => 1,
+            Self::Socks5 => 2,
+            Self::Masque => 4,
+        }
+    }
+}
+
+/// Public policy metadata shared by admission and management. Keep credentials
+/// and verifier state in separate records.
+#[derive(Clone, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
+#[schema(as = User)]
 pub(crate) struct UserRecord {
     /// Persistent canonical 128-bit identity, never a display name or wire login.
-    pub(crate) id: String,
-    pub(crate) name: String,
+    pub(crate) id: UserId,
+    pub(crate) name: Name,
     pub(crate) active: bool,
     /// A soft-deleted user stays in durable history but cannot start new flows.
     pub(crate) deleted: bool,
+    #[schema(schema_with = contract::protocols)]
     pub(crate) protocols: Vec<Protocol>,
+    #[schema(schema_with = contract::concurrent_limit)]
     pub(crate) concurrent_limit: u32,
     /// This user's CAS revision, distinct from the whole policy revision.
-    pub(crate) revision: u64,
+    pub(crate) revision: Revision,
 }
 
-/// Versioned high-entropy machine verifier. Deliberately neither `Debug` nor
-/// `Serialize`: API projections must explicitly omit this digest.
-#[derive(Clone)]
-pub(crate) struct CredentialRecord {
-    pub(crate) id: String,
-    pub(crate) user_id: String,
+impl UserRecord {
+    /// Validate an edit and return the canonical permission mask for SQLite.
+    pub(crate) fn validate_input(protocols: &[Protocol], limit: u32) -> io::Result<u8> {
+        if !(1..=MAX_CONCURRENT).contains(&limit) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "proxy user concurrency limit is invalid",
+            ));
+        }
+        let mut mask = 0;
+        for protocol in protocols {
+            let bit = protocol.bit();
+            if mask & bit != 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "proxy protocols contain duplicates",
+                ));
+            }
+            mask |= bit;
+        }
+        Ok(mask)
+    }
+
+    pub(crate) fn validate(&self, revision: Revision) -> io::Result<()> {
+        if self.revision > revision
+            || self.deleted && self.active
+            || Self::validate_input(&self.protocols, self.concurrent_limit).is_err()
+        {
+            return Err(invalid("proxy user record is malformed"));
+        }
+        Ok(())
+    }
+}
+
+const CREDENTIAL_SYNTAX: u8 = 2;
+
+/// The only credential fields shared by catalog pages and policy snapshots.
+#[derive(Clone, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
+#[schema(as = Credential)]
+pub(crate) struct CredentialView {
+    pub(crate) id: CredentialId,
+    pub(crate) user_id: UserId,
+    #[schema(pattern = "^vp2_[0-9a-f]{32}$")]
     pub(crate) login: String,
-    /// Version 2 chooses the strict grammar, never the legacy prefix parser.
+    #[schema(schema_with = contract::version::<CREDENTIAL_SYNTAX>)]
     pub(crate) syntax_version: u8,
-    /// Version 1 is the domain-separated generated-secret SHA-256 verifier.
-    pub(crate) verifier_version: u8,
-    pub(crate) secret_digest: [u8; 32],
     pub(crate) active: bool,
     pub(crate) revoked: bool,
-    /// Secret rotation generation; enabling/disabling is not a new verifier.
-    pub(crate) verifier_revision: u64,
+    /// Generation changes only on secret rotation.
+    pub(crate) verifier_revision: Revision,
+}
+
+impl CredentialView {
+    /// Hex leaves '-' available as the proxy extension delimiter.
+    pub(crate) fn login_for_id(id: &CredentialId) -> io::Result<String> {
+        let bytes = id.to_bytes()?;
+        Ok(format!("vp2_{:032x}", u128::from_be_bytes(bytes)))
+    }
+
+    pub(crate) fn validate(&self, revision: Revision) -> io::Result<()> {
+        if self.syntax_version != CREDENTIAL_SYNTAX
+            || self.verifier_revision > revision
+            || self.revoked && self.active
+            || Self::login_for_id(&self.id)? != self.login
+        {
+            return Err(invalid("proxy credential record is malformed"));
+        }
+        Ok(())
+    }
+}
+
+/// Only the full policy and the local secret store can use the verifier.
+/// Deliberately neither Debug nor Serialize.
+#[derive(Clone)]
+pub(crate) struct CredentialRecord {
+    pub(crate) metadata: CredentialView,
+    pub(crate) secret_digest: [u8; 32],
 }
 
 /// A whole committed candidate. No partial mutation is published to readers.
 #[derive(Clone)]
 pub(crate) struct PolicyData {
-    pub(crate) revision: u64,
+    pub(crate) revision: Revision,
     /// A committed node-wide pause rejects new operations, not existing leases.
     pub(crate) accepting: bool,
     pub(crate) users: Vec<UserRecord>,
@@ -96,7 +186,7 @@ pub(crate) enum Error {
 /// does not prove that protocol drivers or transport buffers have flushed.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct Admission {
-    pub(crate) revision: u64,
+    pub(crate) revision: Revision,
     pub(crate) accepting: bool,
     /// One count per admitted operation, independent of its lease clone count.
     pub(crate) active_operations: u64,
@@ -106,7 +196,7 @@ pub(crate) struct Admission {
 /// walking operation counters. A saved pause alone does not establish either.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct AdmissionState {
-    pub(crate) revision: u64,
+    pub(crate) revision: Revision,
     pub(crate) accepting: bool,
 }
 
@@ -125,9 +215,9 @@ pub(crate) struct Authorization {
 /// only when its final owner (including both HTTP bodies) releases this lease.
 pub(crate) struct FlowLease {
     /// Stable accounting owner, independent of renaming or credential rotation.
-    pub(crate) user_id: Arc<str>,
+    pub(crate) user_id: UserId,
     /// The exact admitted credential, without its login, secret or verifier.
-    pub(crate) credential_id: Arc<str>,
+    pub(crate) credential_id: CredentialId,
     counter: Arc<Counter>,
     traffic: Arc<crate::traffic::Counter>,
     pool_traffic: Option<Arc<crate::traffic::Counter>>,
@@ -151,34 +241,47 @@ impl Drop for FlowLease {
 struct Counter {
     active: AtomicU32,
 }
+// The running policy needs permissions and identities, not names, revision
+// history or another copy of the login already used as the lookup key.
 struct User {
-    record: UserRecord,
-    id: Arc<str>,
+    active: bool,
+    deleted: bool,
+    protocols: Vec<Protocol>,
+    concurrent_limit: u32,
     counter: Arc<Counter>,
 }
+
 struct Credential {
-    record: CredentialRecord,
-    id: Arc<str>,
+    id: CredentialId,
+    user_id: UserId,
+    active: bool,
+    secret_digest: [u8; 32],
     // Candidate compilation also serves validation, without allocating meters.
     // Every Reader entry point binds the complete candidate before publication.
-    traffic: Option<[Arc<crate::traffic::Counter>; traffic::PROTOCOL_COUNT]>,
+    traffic: Option<traffic::Counters>,
 }
-struct Policy {
-    revision: u64,
+pub(crate) struct Policy {
+    revision: Revision,
     accepting: bool,
-    users: HashMap<String, User>,
+    users: HashMap<UserId, User>,
     credentials: HashMap<String, Credential>,
     routing: routing::Compiled,
     presets: presets::Compiled,
-    pool_ids: Vec<Arc<str>>,
-    pool_traffic: HashMap<String, [Arc<crate::traffic::Counter>; traffic::PROTOCOL_COUNT]>,
+    pool_traffic: HashMap<PoolId, Option<traffic::Counters>>,
 }
+#[cfg(feature = "management")]
+impl Policy {
+    pub(crate) const fn revision(&self) -> Revision {
+        self.revision
+    }
+}
+
 struct State {
-    revision: u64,
+    revision: Revision,
     policy: Option<Policy>,
     // Weak history preserves a removed user's count while its flows are alive,
     // without retaining every obsolete policy or inactive identity forever.
-    counters: HashMap<String, Weak<Counter>>,
+    counters: HashMap<UserId, Weak<Counter>>,
     // Only the outstanding source publication owner can restore this policy.
     // Pointer identity avoids a wrapping generation or an ABA after fail_closed.
 }
@@ -195,7 +298,7 @@ impl Reader {
     /// Validate a full bounded policy before making the first reader available.
     #[cfg(test)]
     pub(crate) fn new(data: PolicyData) -> io::Result<Self> {
-        Self::with_traffic(data, traffic::Registry::new(Vec::new())?)
+        Self::with_traffic(data, traffic::Registry::new(Vec::new(), Vec::new())?)
     }
 
     /// Bind a validated policy to a strongly held, optionally restored registry.
@@ -228,11 +331,10 @@ impl Reader {
         self.traffic.clone()
     }
 
-    /// Atomically publish a validated, strictly newer revision. Stable user
-    /// counters survive disable/delete/rotation and concurrent-limit changes.
-    /// Invalid candidates leave the previous policy and revision untouched.
-    pub(crate) fn publish(&self, data: PolicyData) -> io::Result<()> {
-        let mut policy = compile(data)?;
+    /// Publish an already-compiled, strictly newer candidate. Bind stable
+    /// counters under the publication lock; failures leave the previous policy
+    /// and revision untouched. Existing flow leases retain their counters.
+    pub(crate) fn publish(&self, mut policy: Policy) -> io::Result<()> {
         let mut state = self.state.write().map_err(|_| unavailable())?;
         self.bind_publication(&mut state, &mut policy)?;
         state.revision = policy.revision;
@@ -264,7 +366,7 @@ impl Reader {
     }
 
     /// Last published revision; an unavailable policy never masquerades as 0.
-    pub(crate) fn revision(&self) -> io::Result<u64> {
+    pub(crate) fn revision(&self) -> io::Result<Revision> {
         let state = self.state.read().map_err(|_| unavailable())?;
         state
             .policy
@@ -367,8 +469,8 @@ impl Reader {
             .credentials
             .get(login)
             .ok_or(Error::InvalidCredentials)?;
-        let digest = digest_secret(&credential.record.id, secret);
-        if !bool::from(digest.ct_eq(&credential.record.secret_digest)) {
+        let digest = digest_secret(&credential.id, secret);
+        if !bool::from(digest.ct_eq(&credential.secret_digest)) {
             return Err(Error::InvalidCredentials);
         }
         if !policy.accepting {
@@ -376,24 +478,19 @@ impl Reader {
         }
         let user = policy
             .users
-            .get(&credential.record.user_id)
+            .get(&credential.user_id)
             .ok_or(Error::Unavailable)?;
-        if !credential.record.active
-            || credential.record.revoked
-            || !user.record.active
-            || user.record.deleted
-            || !user.record.protocols.contains(&protocol)
-        {
+        if !credential.active || !user.active || !user.protocols.contains(&protocol) {
             return Err(Error::Denied);
         }
         if suffix.is_empty() && username.len() != login.len() {
             return Err(Error::Denied);
         }
         let (requested, suffix) = presets::split(suffix)?;
-        let selection = policy.routing.source(&user.record.id, suffix)?;
+        let selection = policy.routing.source(&credential.user_id, suffix)?;
         let presets = policy
             .presets
-            .select(&user.record.id, selection.pool_id, requested)?;
+            .select(&credential.user_id, selection.pool_id, requested)?;
         let source = selection.source;
         let pool_traffic = selection
             .pool_id
@@ -401,6 +498,7 @@ impl Reader {
                 policy
                     .pool_traffic
                     .get(id)
+                    .and_then(Option::as_ref)
                     .map(|values| values[traffic::protocol_index(meter_protocol)].clone())
                     .ok_or(Error::Unavailable)
             })
@@ -408,7 +506,7 @@ impl Reader {
         let extension = if source.is_some() {
             Extension::None
         } else {
-            extension(suffix, &user.record.id, &credential.record.id)?
+            extension(suffix, &credential.user_id, &credential.id)?
         };
         let traffic = credential.traffic.as_ref().ok_or(Error::Unavailable)?
             [traffic::protocol_index(meter_protocol)]
@@ -419,7 +517,7 @@ impl Reader {
         // Validation bounds the limit to 1_000_000, so adding below it is safe.
         counter
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |active| {
-                (active < user.record.concurrent_limit).then(|| active + 1)
+                (active < user.concurrent_limit).then(|| active + 1)
             })
             .map_err(|_| Error::Capacity)?;
         Ok(Authorization {
@@ -427,7 +525,7 @@ impl Reader {
             source,
             presets,
             lease: Arc::new(FlowLease {
-                user_id: user.id.clone(),
+                user_id: credential.user_id.clone(),
                 credential_id: credential.id.clone(),
                 counter: user.counter.clone(),
                 traffic,
@@ -439,7 +537,7 @@ impl Reader {
 
 /// Version 1 domain-separated SHA-256 for a generated 256-bit secret's canonical
 /// 43-byte base64url text. This is not a verifier for human-chosen passwords.
-pub(crate) fn digest_secret(credential_id: &str, secret: &[u8]) -> [u8; 32] {
+pub(crate) fn digest_secret(credential_id: &CredentialId, secret: &[u8]) -> [u8; 32] {
     let mut hash = Sha256::new();
     hash.update(b"vproxy.machine-secret.v1\0");
     hash.update((credential_id.len() as u64).to_be_bytes());
@@ -454,94 +552,63 @@ pub(crate) fn validate_policy(data: &PolicyData) -> io::Result<()> {
     compile(data.clone()).map(|_| ())
 }
 
-fn compile(data: PolicyData) -> io::Result<Policy> {
-    if !valid_revision(data.revision)
-        || data.users.len() > MAX_USERS
-        || data.credentials.len() > MAX_CREDENTIALS
-    {
-        return Err(invalid(
-            "managed policy exceeds its revision or capacity bounds",
-        ));
+/// Compile the exact candidate before its durable transaction commits.
+/// The owned result carries that validation through publication without a
+/// second copy, rebuild or caller-writable policy fields.
+pub(crate) fn compile(data: PolicyData) -> io::Result<Policy> {
+    if data.users.len() > MAX_USERS || data.credentials.len() > MAX_CREDENTIALS {
+        return Err(invalid("managed policy exceeds its capacity bounds"));
     }
     let mut users = HashMap::with_capacity(data.users.len());
     for record in data.users {
-        if !valid_id(&record.id)
-            || !valid_name(&record.name)
-            || !valid_revision(record.revision)
-            || !(1..=1_000_000).contains(&record.concurrent_limit)
-            || record.protocols.len() > 3
-            || record.protocols.iter().collect::<HashSet<_>>().len() != record.protocols.len()
-        {
-            return Err(invalid("invalid managed proxy user"));
-        }
-        let id: Arc<str> = Arc::from(record.id.as_str());
-        let key = record.id.clone();
-        if users
-            .insert(
-                key,
-                User {
-                    record,
-                    id,
-                    counter: Arc::new(Counter {
-                        active: AtomicU32::new(0),
-                    }),
-                },
-            )
-            .is_some()
-        {
+        record.validate(data.revision)?;
+        let user = User {
+            active: record.active,
+            deleted: record.deleted,
+            protocols: record.protocols,
+            concurrent_limit: record.concurrent_limit,
+            counter: Arc::new(Counter {
+                active: AtomicU32::new(0),
+            }),
+        };
+        if users.insert(record.id, user).is_some() {
             return Err(invalid("duplicate managed proxy user"));
         }
     }
     let mut credentials = HashMap::with_capacity(data.credentials.len());
-    let mut ids = HashSet::with_capacity(data.credentials.len());
-    for record in data.credentials {
-        if !valid_id(&record.id)
-            || !ids.insert(record.id.clone())
-            || !users.contains_key(&record.user_id)
-            || !valid_login(&record.login)
-            || record.syntax_version != 2
-            || record.verifier_version != 1
-            || !valid_revision(record.verifier_revision)
-        {
-            return Err(invalid("invalid managed proxy credential"));
+    for CredentialRecord {
+        metadata,
+        secret_digest,
+    } in data.credentials
+    {
+        metadata.validate(data.revision)?;
+        let (user_id, user) = users
+            .get_key_value(&metadata.user_id)
+            .ok_or_else(|| invalid("proxy credential refers to a missing user"))?;
+        if user.deleted && !metadata.revoked {
+            return Err(invalid("deleted user retains an unrevoked credential"));
         }
-        let id = Arc::from(record.id.as_str());
-        let login = record.login.clone();
-        if credentials
-            .insert(
-                login,
-                Credential {
-                    record,
-                    id,
-                    traffic: None,
-                },
-            )
-            .is_some()
-        {
-            return Err(invalid("duplicate managed proxy login"));
+        let credential = Credential {
+            id: metadata.id,
+            user_id: user_id.clone(),
+            active: metadata.active,
+            secret_digest,
+            traffic: None,
+        };
+        // The verified login encodes the full ID, so one index enforces both identities.
+        if credentials.insert(metadata.login, credential).is_some() {
+            return Err(invalid("duplicate managed proxy credential"));
         }
     }
-    let pool_ids = data
+    let pool_traffic = data
         .routing
         .pools
         .iter()
-        .map(|pool| Arc::from(pool.id.as_str()))
+        .map(|pool| (pool.id.clone(), None))
         .collect();
-    let presets = presets::compile(
-        data.presets,
-        &users.keys().map(String::as_str).collect::<HashSet<_>>(),
-        &data
-            .routing
-            .pools
-            .iter()
-            .map(|pool| pool.id.as_str())
-            .collect::<HashSet<_>>(),
-    )?;
-    let routing = routing::compile(
-        data.routing,
-        &users.keys().map(String::as_str).collect::<HashSet<_>>(),
-        data.revision,
-    )?;
+    let user_ids = users.keys().collect();
+    let presets = presets::compile(data.presets, &user_ids, &pool_traffic)?;
+    let routing = routing::compile(data.routing, &user_ids, data.revision)?;
     Ok(Policy {
         revision: data.revision,
         accepting: data.accepting,
@@ -549,35 +616,10 @@ fn compile(data: PolicyData) -> io::Result<Policy> {
         credentials,
         routing,
         presets,
-        pool_ids,
-        pool_traffic: HashMap::new(),
+        pool_traffic,
     })
 }
 
-fn valid_revision(revision: u64) -> bool {
-    (1..=i64::MAX as u64).contains(&revision)
-}
-fn valid_id(value: &str) -> bool {
-    let mut bytes = [0; 16];
-    value.len() == 22
-        && URL_SAFE_NO_PAD
-            .decode_slice(value, &mut bytes)
-            .is_ok_and(|length| length == bytes.len())
-}
-fn valid_login(login: &str) -> bool {
-    login.len() == 36
-        && login.strip_prefix("vp2_").is_some_and(|value| {
-            value
-                .bytes()
-                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-        })
-}
-fn valid_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 128
-        && name.trim() == name
-        && !name.chars().any(char::is_control)
-}
 fn valid_secret(secret: &[u8]) -> bool {
     let mut bytes = [0; 32];
     secret.len() == 43
@@ -589,7 +631,7 @@ fn valid_secret(secret: &[u8]) -> bool {
 /// V2 has exactly one extension. `-` is a delimiter, not part of a value; this
 /// deliberately does not reinterpret legacy session strings. A validated
 /// leading device has already been removed without changing these route bytes.
-fn extension(suffix: &str, user: &str, credential: &str) -> Result<Extension, Error> {
+fn extension(suffix: &str, user: &UserId, credential: &CredentialId) -> Result<Extension, Error> {
     if suffix.is_empty() {
         return Ok(Extension::None);
     }
@@ -649,6 +691,7 @@ pub(crate) mod tests {
     const USER: &str = "AQEBAQEBAQEBAQEBAQEBAQ";
     const CREDENTIAL: &str = "AgICAgICAgICAgICAgICAg";
     pub(crate) const LOGIN: &str = "vp2_02020202020202020202020202020202";
+    pub(super) const ROUTE_BYTES: [u8; 16] = [20; 16];
     pub(crate) const ROUTED_LOGIN: &str =
         "vp2_02020202020202020202020202020202-exit-14141414141414141414141414141414";
 
@@ -656,14 +699,14 @@ pub(crate) mod tests {
     /// loses the authorized source cannot accidentally pass via default routing.
     pub(crate) fn routed_policy(revision: u64, limit: u32) -> PolicyData {
         let mut policy = policy(revision, limit);
-        let id = URL_SAFE_NO_PAD.encode([20; 16]);
+        let id = AddressId::from_bytes(ROUTE_BYTES);
         policy.routing.addresses.push(routing::AddressRecord {
             id: id.clone(),
-            name: "Owned loopback".into(),
+            name: "Owned loopback".parse().unwrap(),
             ip: "127.0.0.2".parse().unwrap(),
             prefix_id: None,
             state: routing::ResourceState::Active,
-            revision,
+            revision: policy.revision,
         });
         policy.routing.permissions[0].legacy_allowed = false;
         policy.routing.permissions[0].exits.push(id);
@@ -674,17 +717,20 @@ pub(crate) mod tests {
         URL_SAFE_NO_PAD.encode([7; 32]).into_bytes()
     }
     pub(crate) fn policy(revision: u64, limit: u32) -> PolicyData {
+        let revision = Revision::new(revision).unwrap();
+        let user: UserId = USER.parse().unwrap();
+        let credential: CredentialId = CREDENTIAL.parse().unwrap();
         PolicyData {
             revision,
             accepting: true,
-            presets: presets::PresetData::native([USER.into()], []),
+            presets: presets::PresetData::native([user.clone()], []),
             routing: routing::RoutingData {
-                permissions: vec![routing::RoutePermission::legacy(USER.into())],
+                permissions: vec![routing::RoutePermission::legacy(user.clone())],
                 ..Default::default()
             },
             users: vec![UserRecord {
-                id: USER.into(),
-                name: "Proxy user".into(),
+                id: user.clone(),
+                name: "Proxy user".parse().unwrap(),
                 active: true,
                 deleted: false,
                 protocols: vec![Protocol::Http, Protocol::Socks5, Protocol::Masque],
@@ -692,15 +738,16 @@ pub(crate) mod tests {
                 revision,
             }],
             credentials: vec![CredentialRecord {
-                id: CREDENTIAL.into(),
-                user_id: USER.into(),
-                login: LOGIN.into(),
-                syntax_version: 2,
-                verifier_version: 1,
-                secret_digest: digest_secret(CREDENTIAL, &secret()),
-                active: true,
-                revoked: false,
-                verifier_revision: 1,
+                secret_digest: digest_secret(&credential, &secret()),
+                metadata: CredentialView {
+                    id: credential,
+                    user_id: user,
+                    login: LOGIN.into(),
+                    syntax_version: CREDENTIAL_SYNTAX,
+                    active: true,
+                    revoked: false,
+                    verifier_revision: Revision::INITIAL,
+                },
             }],
         }
     }
@@ -760,11 +807,15 @@ pub(crate) mod tests {
             matches!((first.extension, again.extension), (Extension::Session(a), Extension::Session(b)) if a == b)
         );
         let mut candidate = policy(2, 10);
-        candidate.credentials[0].id = URL_SAFE_NO_PAD.encode([3; 16]);
-        candidate.credentials[0].secret_digest =
-            digest_secret(&candidate.credentials[0].id, &secret());
-        reader.publish(candidate).unwrap();
-        let rotated = attempt(&reader, &format!("{LOGIN}-session-same"), Protocol::Http).unwrap();
+        let credential = &mut candidate.credentials[0];
+        credential.metadata.id = Id::from_bytes([3; 16]);
+        let login = CredentialView::login_for_id(&credential.metadata.id).unwrap();
+        credential.metadata.login = login.clone();
+        credential.secret_digest = digest_secret(&credential.metadata.id, &secret());
+        reader
+            .publish(crate::access::compile(candidate).unwrap())
+            .unwrap();
+        let rotated = attempt(&reader, &format!("{login}-session-same"), Protocol::Http).unwrap();
         assert!(
             matches!((first.extension, rotated.extension), (Extension::Session(a), Extension::Session(b)) if a != b)
         );
@@ -793,7 +844,9 @@ pub(crate) mod tests {
         ));
         let mut data = policy(2, 1);
         data.users[0].protocols = vec![Protocol::Socks5];
-        reader.publish(data).unwrap();
+        reader
+            .publish(crate::access::compile(data).unwrap())
+            .unwrap();
         assert!(matches!(
             attempt(&reader, LOGIN, Protocol::Http),
             Err(Error::Denied)
@@ -805,7 +858,9 @@ pub(crate) mod tests {
             attempt(&reader, LOGIN, Protocol::Socks5),
             Err(Error::Unavailable)
         ));
-        reader.publish(policy(3, 1)).unwrap();
+        reader
+            .publish(crate::access::compile(policy(3, 1)).unwrap())
+            .unwrap();
         assert!(attempt(&reader, LOGIN, Protocol::Http).is_ok());
     }
 
@@ -815,7 +870,7 @@ pub(crate) mod tests {
         assert_eq!(
             reader.admission_state().unwrap(),
             AdmissionState {
-                revision: 1,
+                revision: Revision::INITIAL,
                 accepting: true
             }
         );
@@ -825,18 +880,20 @@ pub(crate) mod tests {
         assert!(reader.admission_state().is_err());
         let mut paused = policy(2, 1);
         paused.accepting = false;
-        reader.publish(paused).unwrap();
+        reader
+            .publish(crate::access::compile(paused).unwrap())
+            .unwrap();
         assert_eq!(
             reader.admission_state().unwrap(),
             AdmissionState {
-                revision: 2,
+                revision: Revision::new(2).unwrap(),
                 accepting: false
             }
         );
         assert_eq!(
             reader.admission().unwrap(),
             Admission {
-                revision: 2,
+                revision: Revision::new(2).unwrap(),
                 accepting: false,
                 active_operations: 1,
             }

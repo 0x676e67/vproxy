@@ -4,30 +4,33 @@
 //! HTTP/1.1. RFC 6750 sections 2.1 and 5.2 require protecting the
 //! credential in transport: <https://www.rfc-editor.org/rfc/rfc6750.html#section-5.2>.
 
+use crate::manage::OperationId;
 use http::{StatusCode, header as http_header};
-use serde::Deserialize;
 use tokio::time::timeout;
 use zeroize::Zeroizing;
 
 mod header;
 
-use super::{api::PublicOrigin, tls};
+use super::{
+    api::{self, PublicOrigin},
+    tls,
+};
 use std::{io, path::PathBuf, time::Duration};
 
 const MAX_RESPONSE_BYTES: usize = 32 * 1024;
 
 /// Explicit HTTPS destination and CA; the Authorization value stays in a private file.
 #[derive(clap::Args)]
-pub(super) struct ConnectionArgs {
+pub struct ConnectionArgs {
     /// Canonical HTTPS management origin, without a trailing slash or path
     #[arg(long)]
-    pub(super) origin: String,
+    origin: String,
     /// Explicit PEM CA bundle; no system trust or insecure fallback
     #[arg(long)]
-    pub(super) ca: PathBuf,
+    ca: PathBuf,
     /// Private header file written by manage automation create or rotate
     #[arg(long)]
-    pub(super) header_file: PathBuf,
+    header_file: PathBuf,
 }
 
 /// Prepared only after validating all of the command's non-secret input.
@@ -40,7 +43,7 @@ pub(super) struct Connection {
 impl Connection {
     /// Validate the origin before loading CA material or the private header.
     /// No socket opens until all synchronous input checks have succeeded.
-    pub(super) fn prepare(args: ConnectionArgs) -> io::Result<Self> {
+    pub(super) fn prepare(args: &ConnectionArgs) -> io::Result<Self> {
         let origin = PublicOrigin::parse(&args.origin)?;
         let http = reqwest::Client::builder()
             .use_preconfigured_tls((*tls::admin_client_config(&args.ca)?).clone())
@@ -66,32 +69,24 @@ impl Connection {
 pub(super) enum Request {
     Get(String),
     Reserve(Vec<u8>),
-    Execute { id: String, json: Vec<u8> },
+    Execute { id: OperationId, json: Vec<u8> },
 }
 
 impl Request {
-    fn parts(self) -> (http::Method, String, Vec<u8>, StatusCode, &'static str) {
+    fn parts(self) -> (http::Method, String, Vec<u8>, StatusCode) {
         match self {
-            Self::Get(path) => (
-                http::Method::GET,
-                path,
-                Vec::new(),
-                StatusCode::OK,
-                "management query",
-            ),
+            Self::Get(path) => (http::Method::GET, path, Vec::new(), StatusCode::OK),
             Self::Reserve(json) => (
                 http::Method::POST,
                 "/api/v1/proxy/user-operations".into(),
                 json,
                 StatusCode::CREATED,
-                "management operation",
             ),
             Self::Execute { id, json } => (
                 http::Method::POST,
                 format!("/api/v1/proxy/user-operations/{id}/execute"),
                 json,
                 StatusCode::OK,
-                "management operation",
             ),
         }
     }
@@ -118,13 +113,17 @@ pub(super) async fn request(
     budget: Duration,
 ) -> io::Result<Zeroizing<Vec<u8>>> {
     let label = request.label();
-    timeout(budget, once(connection, request))
+    timeout(budget, once(connection, request, label))
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, format!("{label} timed out")))?
 }
 
-async fn once(connection: Connection, request: Request) -> io::Result<Zeroizing<Vec<u8>>> {
-    let (method, path, json, expected_status, label) = request.parts();
+async fn once(
+    connection: Connection,
+    request: Request,
+    label: &'static str,
+) -> io::Result<Zeroizing<Vec<u8>>> {
+    let (method, path, json, expected_status) = request.parts();
     let post = method == http::Method::POST;
     let mut request = connection
         .http
@@ -156,14 +155,7 @@ async fn once(connection: Connection, request: Request) -> io::Result<Zeroizing<
         };
         return Err(rejection(status, code, label));
     }
-    let mut types = response.headers().get_all(http_header::CONTENT_TYPE).iter();
-    let json = types
-        .next()
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.split(';').next())
-        .is_some_and(|value| value.trim().eq_ignore_ascii_case("application/json"));
-    if !json
-        || types.next().is_some()
+    if api::require_json(response.headers()).is_err()
         || response
             .headers()
             .contains_key(http_header::CONTENT_ENCODING)
@@ -198,25 +190,14 @@ async fn once(connection: Connection, request: Request) -> io::Result<Zeroizing<
 /// Borrow the code from the bounded body instead of copying arbitrary remote
 /// strings into diagnostics. Even a recognized code must match its HTTP status.
 fn rejection_code(status: StatusCode, bytes: &[u8]) -> &'static str {
-    #[derive(Deserialize)]
-    struct ErrorBody<'a> {
-        #[serde(borrow)]
-        error: ErrorDetail<'a>,
-    }
-    #[derive(Deserialize)]
-    struct ErrorDetail<'a> {
-        code: &'a str,
-    }
-    let code = serde_json::from_slice::<ErrorBody<'_>>(bytes)
-        .ok()
-        .map(|body| body.error.code);
+    let code = api::error_code(bytes);
     match (status.as_u16(), code) {
         (400, Some("invalid_pagination")) => "invalid_pagination",
         (400, Some("invalid_user_search")) => "invalid_user_search",
         (400, Some("invalid_user_search_cursor")) => "invalid_user_search_cursor",
         (400, Some("invalid_automation_authentication")) => "invalid_automation_authentication",
         (400, Some("invalid_query")) => "invalid_query",
-        (400, Some("invalid_revision")) => "invalid_revision",
+        (400, Some("invalid_json")) => "invalid_json",
         (400, Some("invalid_resource_id")) => "invalid_resource_id",
         (400, Some("invalid_operation")) => "invalid_operation",
         (401, Some("authentication_required")) => "authentication_required",
@@ -233,7 +214,6 @@ fn rejection_code(status: StatusCode, bytes: &[u8]) -> &'static str {
         (429, _) => "rate_limited",
         (503, Some("policy_busy")) => "policy_busy",
         (503, Some("policy_unavailable")) => "policy_unavailable",
-        (503, Some("management_upgrade_required")) => "management_upgrade_required",
         _ => "request_rejected",
     }
 }

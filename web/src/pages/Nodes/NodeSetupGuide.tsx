@@ -1,3 +1,4 @@
+import { scopeHref } from "../../routing/scope";
 import { Link } from "@umijs/max";
 import {
   Alert,
@@ -17,11 +18,15 @@ import {
 import { useEffect, useRef, useState } from "react";
 import { apiError, type ApiError, type NodeView } from "../../api/client";
 import { errorMessage } from "../../api/messages";
-import type { RemotePolicy, Target } from "../../api/targets";
-import { usersHref } from "../../api/targets";
+import type { PolicyStatus } from "../../api/proxy";
+import {
+  targetEligible,
+  type Target,
+  type TargetInput,
+} from "../../api/targets";
 import { useManagement } from "../../auth/context";
 import { useMessages } from "../../hooks/useMessages";
-import { TargetFields, type TargetInput } from "./TargetForm";
+import { TargetFields } from "./TargetForm";
 import { SetupIssue, setupCommands, verifySetup } from "./setup";
 
 /** Instructions are not enrollment evidence. Only an explicit, owner-scoped
@@ -48,7 +53,7 @@ export default function NodeSetupGuide({
   const { t } = useMessages();
   const screens = Grid.useBreakpoint();
   const generation = controller.generation();
-  const [form] = Form.useForm();
+  const [form] = Form.useForm<TargetInput>();
   const [step, setStep] = useState(target ? 4 : 0);
   const [saved, setSaved] = useState(target);
   const [busy, setBusy] = useState<"save" | "verify" | null>(null);
@@ -58,7 +63,7 @@ export default function NodeSetupGuide({
   );
   const [error, setError] = useState<ApiError | SetupIssue | null>(null);
   const [verified, setVerified] = useState<{
-    policy: RemotePolicy;
+    policy: PolicyStatus;
     generation: number;
     controllerId: string;
     nodeId: string;
@@ -138,13 +143,6 @@ export default function NodeSetupGuide({
         setUncertain(true);
         return;
       }
-      if (
-        result.node_id !== value.node_id ||
-        result.origin !== value.origin ||
-        result.active !== value.active ||
-        result.retired
-      )
-        throw new SetupIssue("setup.changed");
       setSaved(result);
       setStep(4);
       registered();
@@ -162,17 +160,15 @@ export default function NodeSetupGuide({
       }
     }
   };
+  const verificationBlocked = !saved || !targetEligible(saved);
   const verify = async () => {
     const session = state.session;
     if (
       !session ||
       state.busy ||
       pending.current ||
-      !saved ||
-      !controllerAvailable ||
-      !saved.active ||
-      saved.retired ||
-      saved.rollback_detected
+      verificationBlocked ||
+      !controllerAvailable
     )
       return;
     const request = new AbortController();
@@ -232,8 +228,6 @@ export default function NodeSetupGuide({
       ]}
     />
   );
-  const verificationBlocked =
-    !saved || !saved.active || saved.retired || saved.rollback_detected;
   const proof =
     verified &&
     !verificationBlocked &&
@@ -245,8 +239,7 @@ export default function NodeSetupGuide({
     verified.origin === saved.origin
       ? verified.policy
       : null;
-  if (state.phase !== "authenticated" || state.busy || !state.session)
-    return null;
+  if (state.busy || !state.session) return null;
   return (
     <Modal
       open
@@ -659,23 +652,11 @@ export default function NodeSetupGuide({
         )}
         {!saved && (
           <div hidden={step !== 3}>
-            <Form
+            <TargetFields
               form={form}
-              layout="vertical"
-              preserve={false}
               disabled={!!busy || uncertain}
-              initialValues={{
-                node_id: "",
-                origin: "",
-                active: true,
-                server_ip: "",
-              }}
-              onFinish={(value) =>
-                void save({ ...value, server_ip: value.server_ip || null })
-              }
-            >
-              <TargetFields target={null} />
-            </Form>
+              submit={save}
+            />
           </div>
         )}
         {step === 4 && saved && (
@@ -752,7 +733,7 @@ export default function NodeSetupGuide({
               <Alert type="warning" showIcon title={t("setup.inactive")} />
             )}
             {proof && (
-              <Link to={usersHref(saved.node_id)}>
+              <Link to={scopeHref("/users", saved.node_id)}>
                 {t("control.manageUsers")}
               </Link>
             )}

@@ -168,8 +168,8 @@ impl Source {
                 // Stable non-secret IDs let an operator correlate a flow with
                 // its policy; wire login, extensions and secret stay absent.
                 tracing::trace!(
-                    user_id = result.lease.user_id.as_ref(),
-                    credential_id = result.lease.credential_id.as_ref(),
+                    user_id = result.lease.user_id.as_str(),
+                    credential_id = result.lease.credential_id.as_str(),
                     "managed proxy flow admitted"
                 );
                 Ok(Authenticated {

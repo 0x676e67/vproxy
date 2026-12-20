@@ -47,32 +47,18 @@ export default {
   "connections.readLatest": "Read latest endpoints",
   "connections.metadataRevision": "Endpoint version",
   "connections.metadataSaved": "Endpoint saved",
-  "connections.metadataTicketHint":
-    "This task saves endpoint addresses without changing the proxy policy version.",
   "connections.endpointDetails": "Endpoint details",
   "connections.connectivityNotTested": "Connectivity not tested",
   "connections.endpointCapacity":
     "The override limit is reached. Review and clear old overrides before editing another endpoint.",
+  "connections.declarationChanged":
+    "Endpoint settings changed. Read the latest endpoints before editing again.",
   "connections.declarationSaved": "Endpoint saved.",
-  "connections.remoteSaved":
-    "Endpoint saved. Read the latest endpoints to check the address.",
-  "connections.declarationRejected":
-    "Save rejected. Read the latest endpoints before editing again.",
-  "connections.declarationQueued":
-    "Task recorded. Check its result; do not save again.",
-  "connections.checkDeclaration": "Check task",
   "connections.writeUnknown":
-    "Save result unknown. Do not resubmit. Read the latest endpoints or check the existing task, then review the current state before explicitly starting a new edit. Closing does not confirm the old result.",
+    "The save result is unknown. Read the latest endpoints and check them before making another change.",
   "connections.beginNewDeclaration": "Start a new edit",
   "connections.newDeclarationNotice":
     "The previous save result is still unknown. A new edit uses the current endpoints without replaying the old request.",
-  "connections.managementUnsupported":
-    "Endpoints are read only. Upgrade this node's software or migrate its management database to edit them.",
-  "connections.otherCommand":
-    "This node has a pending or blocked task. Check it before editing endpoints.",
-  "connections.metadataTicket": "Endpoint task",
-  "connections.blockedTicket":
-    "Task blocked. Keep its ID and contact an administrator. This screen can only check the result, not retry, replace the task or save again.",
   "connections.detached": "Old overrides",
   "connections.detachedHint":
     "These settings match no current listener and are not usable endpoints. They can only be cleared, not assigned to another listener.",
@@ -103,7 +89,7 @@ export default {
   "connections.withoutCredentials":
     "These links contain no username or password",
   "connections.credentialHint":
-    "Open a user's connection configuration on this node to read a saved password and generate an authenticated link. Older credentials may have no saved password.",
+    "Open a user's connection configuration on this node to read a saved password and generate an authenticated link.",
   "connections.selectEndpoint": "Select proxy endpoint",
   "connections.endpointChanged":
     "The selected entry changed or is no longer available. Your address is retained; choose an entry again.",
@@ -129,8 +115,6 @@ export default {
     "Reads the first 50 entries of each resource kind on demand; authorized IDs outside those pages remain selectable. Names, IPs, families and states identify resources, not health, reachability or actual egress. Generation still rechecks authorization.",
   "connections.namesFailed":
     "Names could not be read at the current policy version, so authorized IDs are still shown. Refresh authorization and try again; no other node's or older names are substituted.",
-  "connections.unsupported":
-    "This remote node does not support endpoint discovery. Check and upgrade the target; no local or other node's address is substituted. You can still enter a confirmed endpoint manually in the credential configuration.",
   "connections.copyAuthenticatedUrl": "Copy proxy URL",
   "connections.clipboardWarning":
     "Copied passwords can be read by clipboard history, sync or other apps. Use a trusted device and clear the clipboard afterward.",

@@ -1,3 +1,4 @@
+import { trafficHref, trafficLocation } from "../../routing/scope";
 import { PageContainer, ProCard } from "@ant-design/pro-components";
 import { useLocation } from "@umijs/max";
 import {
@@ -7,7 +8,6 @@ import {
   Descriptions,
   Empty,
   Input,
-  Result,
   Select,
   Space,
   Tag,
@@ -15,32 +15,28 @@ import {
   Typography,
 } from "antd";
 import type { ColumnsType } from "antd/es/table";
+import CursorPager, { useCursorPages } from "../../components/CursorPager";
 import Table from "../../components/DataTable";
-import { useCallback, useEffect, useRef, useState } from "react";
-import { apiError, type ApiError } from "../../api/client";
+import { useCallback, useState } from "react";
+import { enums, queries, schemas } from "../../api/contract";
 import { errorMessage } from "../../api/messages";
 import { canonicalId } from "../../api/proxy";
 import {
-  compactBytes,
-  exactBytes,
+  formatBytes,
   readTrafficView,
-  trafficHref,
-  trafficLocation,
+  supportsHistory,
   trafficProtocols,
   type CheckpointStage,
   type BucketTotal,
-  type Resolution,
   type TrafficMetadata,
-  type TrafficScope,
+  type TrafficView,
   type TrafficTotal,
   type TrafficTotals,
   type TrafficSource,
-  type TrafficView,
   type TrafficProtocol,
 } from "../../api/traffic";
-import { useManagement } from "../../auth/context";
-import ManagementGate from "../../components/ManagementGate";
 import { useMessages } from "../../hooks/useMessages";
+import { useSessionRead } from "../../hooks/useSessionRead";
 import ScopePicker from "../../components/ScopePicker";
 import ScopeError from "../../components/ScopeError";
 import { useScopeNavigation } from "../../routing/ScopeNavigation";
@@ -64,23 +60,19 @@ function BytesView({
   saturated?: boolean;
 }) {
   const { intl } = useMessages();
+  const { exact, compact } = formatBytes(value, intl.locale);
   return (
-    <Tooltip title={exactBytes(value, intl.locale)}>
+    <Tooltip title={exact}>
       <Typography.Text
         className="managed-identifier"
         style={{ whiteSpace: "nowrap" }}
       >
         {value !== null && saturated ? "≥ " : ""}
-        {compactBytes(value, intl.locale)}
+        {compact}
       </Typography.Text>
     </Tooltip>
   );
 }
-const protocolLabel = (
-  value: TrafficProtocol,
-  t: ReturnType<typeof useMessages>["t"],
-) => (value === "http_legacy" ? t("traffic.httpLegacy") : value.toUpperCase());
-
 function SourceNotice({ source }: { source: TrafficSource }) {
   const { t, intl } = useMessages();
   const time = useTrafficTime();
@@ -243,7 +235,6 @@ export function Completeness({
 }) {
   const { t } = useMessages();
   const warnings = [
-    ...(value.http_split === false ? [t("traffic.httpUnsplit")] : []),
     ...(remote && !value.last_run_clean ? [t("traffic.remoteOpenRun")] : []),
     ...(value.loss_possible ? [t("traffic.loss")] : []),
     ...(value.history_gap ? [t("traffic.gap")] : []),
@@ -273,126 +264,20 @@ export function Completeness({
   ) : null;
 }
 
-interface HistoryRow {
-  key: string;
-  window_id: string;
-  protocol: TrafficProtocol;
-  sample: BucketTotal | null;
-}
-
-function Snapshot({
-  peer,
-  scope,
-  protocol,
-  resolution,
-  onBusy,
+function TotalsCard({
+  result,
+  loading,
 }: {
-  peer: string | null;
-  scope: TrafficScope;
-  protocol?: TrafficProtocol;
-  resolution: Resolution;
-  onBusy: (busy: boolean) => void;
+  result?: TrafficView["totals"];
+  loading: boolean;
 }) {
   const { t } = useMessages();
-  const time = useTrafficTime();
-  const { controller, state } = useManagement();
-  const session = state.session;
-  const epoch = controller.generation();
-  const [view, setView] = useState<
-    TrafficView & {
-      loading: boolean;
-      at: number | null;
-      error: ApiError | null;
-    }
-  >({
-    totals: null,
-    history: null,
-    totalsSource: null,
-    historySource: null,
-    historyError: null,
-    loading: true,
-    at: null,
-    error: null,
-  });
-  const [cursors, setCursors] = useState<(string | undefined)[]>([undefined]);
-  const [limit, setLimit] = useState(25);
-  const cursor = cursors.at(-1);
-  const serial = useRef(0);
-  const pending = useRef<AbortController | null>(null);
-  const load = useCallback(() => {
-    if (!session || state.busy) return;
-    pending.current?.abort();
-    const request = new AbortController();
-    pending.current = request;
-    const id = ++serial.current;
-    onBusy(true);
-    setView((current) => ({ ...current, loading: true, error: null }));
-    void controller
-      .resource(
-        session,
-        (client, _csrf, signal) =>
-          readTrafficView(
-            client,
-            peer,
-            scope,
-            { protocol, resolution, after: cursor, limit },
-            signal,
-          ),
-        request.signal,
-      )
-      .then((result) => {
-        if (
-          !request.signal.aborted &&
-          id === serial.current &&
-          epoch === controller.generation()
-        ) {
-          setView({ ...result, loading: false, at: Date.now(), error: null });
-          onBusy(false);
-        }
-      })
-      .catch((error) => {
-        if (
-          !request.signal.aborted &&
-          id === serial.current &&
-          epoch === controller.generation()
-        ) {
-          setView((current) => ({
-            ...current,
-            loading: false,
-            error: apiError(error),
-          }));
-          onBusy(false);
-        }
-      });
-  }, [
-    controller,
-    session,
-    state.busy,
-    peer,
-    scope,
-    protocol,
-    resolution,
-    cursor,
-    limit,
-    epoch,
-    onBusy,
-  ]);
-  useEffect(() => {
-    load();
-    return () => {
-      serial.current++;
-      pending.current?.abort();
-      onBusy(false);
-    };
-  }, [load]);
-  const disabled = view.loading || state.busy;
-  const totals = view.totals;
-  const history = view.history;
+  const { data: totals, source } = result ?? {};
   const columns: ColumnsType<TrafficTotal> = [
     {
       title: t("traffic.protocol"),
       dataIndex: "protocol",
-      render: (value: TrafficProtocol) => protocolLabel(value, t),
+      render: (value: TrafficProtocol) => value.toUpperCase(),
     },
     {
       title: t("traffic.durableUpload"),
@@ -447,21 +332,91 @@ function Snapshot({
       ),
     },
   ];
+
+  return (
+    <ProCard
+      title={t("traffic.totals")}
+      variant="outlined"
+      loading={loading && !totals}
+    >
+      <Space orientation="vertical" size={16} className="full-width">
+        <Typography.Paragraph type="secondary">
+          {t("traffic.cumulativeHint")}
+        </Typography.Paragraph>
+        {source && <SourceNotice source={source} />}
+        {totals === null && source?.state !== "pending" && (
+          <Empty description={t("traffic.noData")} />
+        )}
+        {totals && (
+          <>
+            {source ? (
+              <Alert
+                type="info"
+                showIcon
+                title={t("traffic.remoteDurableOnly")}
+              />
+            ) : (
+              totals.active_run_id === null && (
+                <Alert type="info" showIcon title={t("traffic.apiOnly")} />
+              )
+            )}
+            <Completeness
+              value={totals}
+              checkpointError={totals.checkpoint_error}
+              checkpointStage={totals.checkpoint_failure_stage}
+              remote={!!source}
+            />
+            <Table<TrafficTotal>
+              rowKey="protocol"
+              columns={columns}
+              dataSource={totals.items}
+              pagination={false}
+              scroll={{ x: 720 }}
+            />
+            <Provenance value={totals} runtime={totals} />
+          </>
+        )}
+      </Space>
+    </ProCard>
+  );
+}
+
+const pageSize = queries["/proxy/traffic/buckets"].limit;
+
+interface HistoryRow {
+  key: string;
+  window_id: string;
+  protocol: TrafficProtocol;
+  sample: BucketTotal | null;
+}
+
+function HistoryCard({
+  result,
+  loading,
+  protocol,
+  pages,
+  limit,
+  onLimitChange,
+}: {
+  result?: TrafficView["history"];
+  loading: boolean;
+  protocol?: TrafficProtocol;
+  pages: ReturnType<typeof useCursorPages>;
+  limit: number;
+  onLimitChange: (limit: number) => void;
+}) {
+  const { t } = useMessages();
+  const time = useTrafficTime();
+  const history = result?.data;
   const rows: HistoryRow[] =
     history?.items.flatMap((bucket) =>
-      (protocol ? [protocol] : trafficProtocols)
-        .filter(
-          (value) =>
-            history.http_split !== false ||
-            (value !== "http" && value !== "https"),
-        )
-        .map((protocol) => ({
-          key: `${bucket.window_id}:${protocol}`,
-          window_id: bucket.window_id,
-          protocol,
-          sample:
-            bucket.items.find((sample) => sample.protocol === protocol) ?? null,
-        })),
+      (protocol ? [protocol] : trafficProtocols).map((protocol) => ({
+        key: `${bucket.window_id}:${protocol}`,
+        window_id: bucket.window_id,
+        protocol,
+        sample:
+          bucket.items.find((sample) => sample.protocol === protocol) ?? null,
+      })),
     ) ?? [];
   const historyColumns: ColumnsType<HistoryRow> = [
     // window_id is a validated safe timestamp, never a byte counter.
@@ -473,7 +428,7 @@ function Snapshot({
     {
       title: t("traffic.protocol"),
       dataIndex: "protocol",
-      render: (value: TrafficProtocol) => protocolLabel(value, t),
+      render: (value: TrafficProtocol) => value.toUpperCase(),
     },
     {
       title: t("traffic.upload"),
@@ -508,184 +463,115 @@ function Snapshot({
       ),
     },
   ];
+
   return (
-    <Space orientation="vertical" size={16} className="full-width">
-      <Space wrap>
-        <Button
-          aria-label={t("traffic.refresh")}
-          aria-busy={view.loading}
-          loading={view.loading}
-          disabled={disabled}
-          onClick={load}
-        >
-          {t("traffic.refresh")}
-        </Button>
-        <Typography.Text type="secondary">
-          {view.at === null
-            ? t("traffic.waiting")
-            : t("traffic.snapshot", { time: time(view.at) })}
-        </Typography.Text>
-      </Space>
-      {view.error && (
-        <Alert type="error" showIcon title={t(errorMessage(view.error))} />
-      )}
-      <ProCard
-        title={t("traffic.totals")}
-        variant="outlined"
-        loading={view.loading && !totals}
-      >
-        <Space orientation="vertical" size={16} className="full-width">
-          <Typography.Paragraph type="secondary">
-            {t("traffic.cumulativeHint")}
-          </Typography.Paragraph>
-          {view.totalsSource && <SourceNotice source={view.totalsSource} />}
-          {!totals && !view.loading && (
-            <Empty description={t("traffic.noData")} />
-          )}
-          {totals && (
-            <>
-              {view.totalsSource ? (
-                <Alert
-                  type="info"
-                  showIcon
-                  title={t("traffic.remoteDurableOnly")}
-                />
-              ) : (
-                totals.active_run_id === null && (
-                  <Alert type="info" showIcon title={t("traffic.apiOnly")} />
-                )
-              )}
-              <Completeness
-                value={totals}
-                checkpointError={totals.checkpoint_error}
-                checkpointStage={totals.checkpoint_failure_stage}
-                remote={view.totalsSource !== null}
-              />
-              <Table<TrafficTotal>
-                rowKey="protocol"
-                columns={columns}
-                dataSource={totals.items}
-                pagination={false}
-                scroll={{ x: 720 }}
-              />
-              <Provenance value={totals} runtime={totals} />
-            </>
-          )}
-        </Space>
-      </ProCard>
-      {scope.kind === "credential" ? (
-        <Alert type="info" showIcon title={t("traffic.noCredentialHistory")} />
-      ) : (
-        <ProCard
-          title={t("traffic.history")}
-          variant="outlined"
-          loading={view.loading && !history}
-        >
-          <Space orientation="vertical" size={16} className="full-width">
-            <Typography.Paragraph type="secondary">
-              {t("traffic.historyHint")}
-            </Typography.Paragraph>
-            {view.historySource && <SourceNotice source={view.historySource} />}
-            {view.historyError && (
+    <ProCard
+      title={t("traffic.history")}
+      variant="outlined"
+      loading={loading && !history}
+    >
+      <Space orientation="vertical" size={16} className="full-width">
+        <Typography.Paragraph type="secondary">
+          {t("traffic.historyHint")}
+        </Typography.Paragraph>
+        {result?.source && <SourceNotice source={result.source} />}
+        {result && "error" in result && (
+          <Alert type="error" showIcon title={t(errorMessage(result.error))} />
+        )}
+        {history && (
+          <>
+            <Completeness value={history} remote={!!result?.source} />
+            {history.retention_gap && (
               <Alert
-                type="error"
+                type="warning"
                 showIcon
-                title={t(errorMessage(view.historyError))}
+                title={t("traffic.retentionGap")}
               />
             )}
-            {!history && !view.loading && (
-              <Empty description={t("traffic.noHistory")} />
-            )}
-            {history && (
-              <>
-                <Completeness
-                  value={history}
-                  remote={view.historySource !== null}
-                />
-                {history.retention_gap && (
-                  <Alert
-                    type="warning"
-                    showIcon
-                    title={t("traffic.retentionGap")}
-                  />
+            <Typography.Text type="secondary">
+              {t("traffic.retentionFloor", {
+                time:
+                  history.retention_floor === null
+                    ? "—"
+                    : time(Number(history.retention_floor)),
+              })}
+            </Typography.Text>
+            <Table<HistoryRow>
+              rowKey="key"
+              columns={historyColumns}
+              dataSource={rows}
+              pagination={false}
+              locale={{
+                emptyText: <Empty description={t("traffic.noHistory")} />,
+              }}
+              scroll={{ x: 720 }}
+            />
+            <CursorPager
+              pages={pages}
+              next={history.next_cursor}
+              disabled={loading}
+              showPage={false}
+            >
+              <Typography.Text>{t("traffic.pageSize")}</Typography.Text>
+              <Select
+                aria-label={t("traffic.pageSize")}
+                value={limit}
+                disabled={loading}
+                options={[10, pageSize.default, pageSize.maximum].map(
+                  (value) => ({
+                    value,
+                    label: String(value),
+                  }),
                 )}
-                <Typography.Text type="secondary">
-                  {t("traffic.retentionFloor", {
-                    time:
-                      history.retention_floor === null
-                        ? "—"
-                        : time(Number(history.retention_floor)),
-                  })}
-                </Typography.Text>
-                <Table<HistoryRow>
-                  rowKey="key"
-                  columns={historyColumns}
-                  dataSource={rows}
-                  pagination={false}
-                  locale={{
-                    emptyText: <Empty description={t("traffic.noHistory")} />,
-                  }}
-                  scroll={{ x: 720 }}
-                />
-                <Space wrap>
-                  <Button
-                    disabled={disabled || cursors.length <= 1}
-                    onClick={() =>
-                      setCursors((current) => current.slice(0, -1))
-                    }
-                  >
-                    {t("users.previous")}
-                  </Button>
-                  <Button
-                    disabled={disabled || history.next_cursor === null}
-                    onClick={() =>
-                      setCursors((current) => [
-                        ...current,
-                        history.next_cursor!,
-                      ])
-                    }
-                  >
-                    {t("users.next")}
-                  </Button>
-                  <Typography.Text>{t("traffic.pageSize")}</Typography.Text>
-                  <Select
-                    aria-label={t("traffic.pageSize")}
-                    value={limit}
-                    disabled={disabled}
-                    options={[10, 25, 50].map((value) => ({
-                      value,
-                      label: String(value),
-                    }))}
-                    onChange={(value) => {
-                      setCursors([undefined]);
-                      setLimit(value);
-                    }}
-                  />
-                </Space>
-                <Provenance value={history} />
-              </>
-            )}
-          </Space>
-        </ProCard>
-      )}
-    </Space>
+                onChange={(value) => {
+                  pages.reset();
+                  onLimitChange(value);
+                }}
+              />
+            </CursorPager>
+            <Provenance value={history} />
+          </>
+        )}
+      </Space>
+    </ProCard>
   );
 }
 
 function Workspace({
-  initial,
-}: {
-  initial: ReturnType<typeof trafficLocation>;
-}) {
+  peer,
+  scope,
+  protocol,
+  resolution,
+}: ReturnType<typeof trafficLocation>) {
   const { t } = useMessages();
-  const { state } = useManagement();
+  const time = useTrafficTime();
   const selectScope = useScopeNavigation();
-  const { peer, scope, protocol, resolution } = initial;
-  const [kind, setKind] = useState<TrafficScope["kind"]>(initial.scope.kind);
-  const [id, setId] = useState(initial.scope.id ?? "");
+  const pages = useCursorPages();
+  const { cursor } = pages;
+  const [limit, setLimit] = useState<number>(pageSize.default);
+  const view = useSessionRead(
+    useCallback(
+      async (client, signal) => {
+        const result = await readTrafficView(
+          client,
+          peer,
+          scope,
+          { protocol, resolution, after: cursor, limit },
+          signal,
+        );
+        return { ...result, at: Date.now() };
+      },
+      [peer, scope, protocol, resolution, cursor, limit],
+    ),
+    { retain: "failure" },
+  );
+  const disabled = view.loading || view.blocked;
+  const showHistory = supportsHistory(scope);
+
+  const subject = scope.kind === "node" ? "" : scope.id;
+  const [kind, setKind] = useState(scope.kind);
+  const [id, setId] = useState(subject);
   const [invalid, setInvalid] = useState(false);
-  const [reading, setReading] = useState(false);
-  const disabled = reading || state.busy;
   const apply = () => {
     if (kind !== "node" && !canonicalId(id)) {
       setInvalid(true);
@@ -693,13 +579,10 @@ function Workspace({
     }
     setInvalid(false);
     selectScope(
-      trafficHref(
-        kind === "node"
-          ? { kind: "node", id: null }
-          : ({ kind, id } as TrafficScope),
-        peer,
-        { protocol, resolution },
-      ),
+      trafficHref(kind === "node" ? { kind } : { kind, id }, peer, {
+        protocol,
+        resolution,
+      }),
     );
   };
   return (
@@ -716,7 +599,7 @@ function Workspace({
           onChange={(peer) => {
             // Entity IDs belong to one node. Never carry them to another one.
             selectScope(
-              trafficHref({ kind: "node", id: null }, peer, {
+              trafficHref({ kind: "node" }, peer, {
                 protocol,
                 resolution,
               }),
@@ -737,9 +620,10 @@ function Workspace({
                 aria-label={t("traffic.dimension")}
                 value={kind}
                 disabled={disabled}
-                options={(["node", "user", "credential", "pool"] as const).map(
-                  (value) => ({ value, label: t(`traffic.${value}`) }),
-                )}
+                options={queries["/proxy/traffic"].scope.enum.map((value) => ({
+                  value,
+                  label: t(`traffic.${value}`),
+                }))}
                 onChange={(value) => {
                   setKind(value);
                   setId("");
@@ -758,7 +642,7 @@ function Workspace({
                   placeholder={t("traffic.idHint")}
                   disabled={disabled}
                   value={id}
-                  maxLength={22}
+                  maxLength={schemas.Id.maxLength}
                   status={invalid ? "error" : undefined}
                   onChange={(event) => setId(event.target.value)}
                   onPressEnter={apply}
@@ -777,7 +661,7 @@ function Workspace({
               <Typography.Text id="traffic-protocol-label">
                 {t("traffic.protocol")}
               </Typography.Text>
-              <Select
+              <Select<TrafficProtocol | "all">
                 aria-labelledby="traffic-protocol-label"
                 aria-label={t("traffic.protocol")}
                 value={protocol ?? "all"}
@@ -786,16 +670,13 @@ function Workspace({
                   { value: "all", label: t("traffic.allProtocols") },
                   ...trafficProtocols.map((value) => ({
                     value,
-                    label: protocolLabel(value, t),
+                    label: value.toUpperCase(),
                   })),
                 ]}
                 onChange={(value) =>
                   selectScope(
                     trafficHref(scope, peer, {
-                      protocol:
-                        value === "all"
-                          ? undefined
-                          : (value as TrafficProtocol),
+                      protocol: value === "all" ? undefined : value,
                       resolution,
                     }),
                   )
@@ -810,8 +691,8 @@ function Workspace({
                 aria-labelledby="traffic-resolution-label"
                 aria-label={t("traffic.resolution")}
                 value={resolution}
-                disabled={disabled || scope.kind === "credential"}
-                options={(["minute", "hour", "day"] as const).map((value) => ({
+                disabled={disabled || !showHistory}
+                options={enums.TrafficResolution.map((value) => ({
                   value,
                   label: t(`traffic.${value}`),
                 }))}
@@ -825,20 +706,55 @@ function Workspace({
           </div>
           <Space wrap>
             <Tag>{t(`traffic.${scope.kind}`)}</Tag>
-            {scope.id !== null && (
+            {subject && (
               <Typography.Text copyable className="managed-identifier">
-                {scope.id}
+                {subject}
               </Typography.Text>
             )}
           </Space>
-          <Snapshot
-            key={`${peer ?? "local"}:${scope.kind}:${scope.id}:${protocol ?? "all"}:${resolution}`}
-            peer={peer}
-            scope={scope}
-            protocol={protocol}
-            resolution={resolution}
-            onBusy={setReading}
-          />
+          <Space orientation="vertical" size={16} className="full-width">
+            <Space wrap>
+              <Button
+                aria-label={t("traffic.refresh")}
+                aria-busy={view.loading}
+                loading={view.loading}
+                disabled={disabled}
+                onClick={view.refresh}
+              >
+                {t("traffic.refresh")}
+              </Button>
+              <Typography.Text type="secondary">
+                {!view.value
+                  ? t("traffic.waiting")
+                  : t("traffic.snapshot", { time: time(view.value.at) })}
+              </Typography.Text>
+            </Space>
+            {view.error && (
+              <Alert
+                type="error"
+                showIcon
+                title={t(errorMessage(view.error))}
+              />
+            )}
+
+            <TotalsCard result={view.value?.totals} loading={view.loading} />
+            {showHistory ? (
+              <HistoryCard
+                result={view.value?.history}
+                loading={view.loading}
+                protocol={protocol}
+                pages={pages}
+                limit={limit}
+                onLimitChange={setLimit}
+              />
+            ) : (
+              <Alert
+                type="info"
+                showIcon
+                title={t("traffic.noCredentialHistory")}
+              />
+            )}
+          </Space>
           <Collapse
             size="small"
             items={[
@@ -856,7 +772,6 @@ function Workspace({
 }
 
 export default function TrafficPage() {
-  const { t } = useMessages();
   const location = useLocation();
   let initial: ReturnType<typeof trafficLocation>;
   try {
@@ -864,15 +779,5 @@ export default function TrafficPage() {
   } catch {
     return <ScopeError />;
   }
-  return __VPROXY_DEMO__ ? (
-    <Result
-      status="info"
-      title={t("users.demoTitle")}
-      subTitle={t("users.demoDescription")}
-    />
-  ) : (
-    <ManagementGate>
-      <Workspace key={location.search} initial={initial} />
-    </ManagementGate>
-  );
+  return <Workspace key={location.search} {...initial} />;
 }

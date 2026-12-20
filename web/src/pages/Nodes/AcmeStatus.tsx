@@ -7,19 +7,20 @@ import {
   Tag,
   Typography,
 } from "antd";
-import { useEffect, useRef, useState } from "react";
-import { acmeDate, type AcmeStatus as Status } from "../../api/acme";
-import { apiError, type ApiError } from "../../api/client";
+import { useCallback, useState } from "react";
+import type { AcmeStatus as Status } from "../../api/acme";
+import { certificateDate } from "../../api/certificates";
 import { errorMessage } from "../../api/messages";
 import { useManagement } from "../../auth/context";
 import { useMessages } from "../../hooks/useMessages";
+import { useSessionRead } from "../../hooks/useSessionRead";
 
 function StatusView({ value }: { value: Status }) {
   const { t, intl } = useMessages();
   if (value.mode === "manual")
     return <Typography.Paragraph>{t("acme.manual")}</Typography.Paragraph>;
   const date = (value: string) =>
-    acmeDate(value)?.toLocaleString(intl.locale) ?? t("acme.dateRange");
+    certificateDate(value)?.toLocaleString(intl.locale) ?? t("acme.dateRange");
   return (
     <Space orientation="vertical" className="full-width">
       {value.environment === "staging" && (
@@ -73,7 +74,7 @@ function StatusView({ value }: { value: Status }) {
             key: "next",
             label: t("acme.nextAttempt"),
             children:
-              value.next_attempt_at_unix_s === null
+              value.activity !== "waiting"
                 ? t("acme.noSchedule")
                 : BigInt(value.next_attempt_at_unix_s) <=
                     BigInt(value.observed_at_unix_s)
@@ -93,57 +94,15 @@ function StatusView({ value }: { value: Status }) {
 
 /** Explicit local-only reads. A session change or closed panel cancels the read. */
 export default function AcmeStatus({ disabled }: { disabled: boolean }) {
-  const { controller, state } = useManagement();
+  const { controller } = useManagement();
   const { t } = useMessages();
   const epoch = controller.generation();
   const [expandedEpoch, setExpandedEpoch] = useState<number | null>(null);
   const open = expandedEpoch === epoch;
-  const [refresh, setRefresh] = useState(0);
-  const [view, setView] = useState<{
-    epoch: number;
-    value: Status | null;
-    loading: boolean;
-    error: ApiError | null;
-  } | null>(null);
-  const serial = useRef(0);
-  const current = view?.epoch === epoch ? view : null;
-  useEffect(() => {
-    if (!open || !state.session || state.busy) return;
-    const request = new AbortController();
-    const id = ++serial.current;
-    setView({ epoch, value: null, loading: true, error: null });
-    void controller
-      .resource(
-        state.session,
-        (client, _csrf, signal) => client.acmeStatus(signal),
-        request.signal,
-      )
-      .then((value) => {
-        if (
-          !request.signal.aborted &&
-          id === serial.current &&
-          epoch === controller.generation()
-        )
-          setView({ epoch, value, loading: false, error: null });
-      })
-      .catch((error) => {
-        if (
-          !request.signal.aborted &&
-          id === serial.current &&
-          epoch === controller.generation()
-        )
-          setView({
-            epoch,
-            value: null,
-            loading: false,
-            error: apiError(error),
-          });
-      });
-    return () => {
-      serial.current++;
-      request.abort();
-    };
-  }, [open, refresh, controller, state.session, state.busy, epoch]);
+  const current = useSessionRead(
+    useCallback((client, signal) => client.acmeStatus(signal), []),
+    { enabled: open },
+  );
   return (
     <Collapse
       ghost
@@ -162,13 +121,13 @@ export default function AcmeStatus({ disabled }: { disabled: boolean }) {
                 {t("acme.scope")}
               </Typography.Paragraph>
               <Button
-                loading={current?.loading}
-                disabled={current?.loading || state.busy || disabled}
-                onClick={() => setRefresh((value) => value + 1)}
+                loading={current.loading}
+                disabled={current.loading || current.blocked || disabled}
+                onClick={current.refresh}
               >
                 {t("acme.refresh")}
               </Button>
-              {current?.error && (
+              {current.error && (
                 <Alert
                   type="error"
                   showIcon
@@ -179,7 +138,7 @@ export default function AcmeStatus({ disabled }: { disabled: boolean }) {
                   )}
                 />
               )}
-              {current?.value && <StatusView value={current.value} />}
+              {current.value && <StatusView value={current.value} />}
             </Space>
           ),
         },

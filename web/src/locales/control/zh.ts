@@ -1,4 +1,7 @@
 export default {
+  "change.unknown": "无法确认变更结果。再次提交前，请核对当前状态。",
+  "change.saved": "已保存，尚未应用",
+  "change.applied": "已保存并应用",
   "control.operations": "运维与配置",
   "acme.title": "管理 HTTPS",
   "acme.refresh": "刷新状态",
@@ -33,7 +36,6 @@ export default {
   "control.invalidScopeHint":
     "链接中的节点或筛选条件无效，或存在重复参数；未请求任何节点数据。请返回节点页，明确选择需要管理的节点。",
   "control.localScope": "本机 · 本地策略",
-  "control.remoteScope": "远端节点策略",
   "control.nodesDescription":
     "管理本机和明确登记的目标节点。每个节点独立保存代理策略并运行代理服务。",
   "control.changePending": "正在保存节点配置",
@@ -92,40 +94,39 @@ export default {
   "control.egressHint":
     "出口由代理策略、IP 池和会话选择；卡片未执行公网出口探测。服务器登记和本地绑定健康不代表公网出口观测。",
   "control.manageIps": "管理 IP 资源",
-  "control.deliveryEnabled": "启用投递配置",
+  "control.managementEnabled": "启用远程管理",
   "control.localOwner": "本机策略控制归属",
   "control.nodeDetails": "节点详情与配置",
   "control.controller": "获授权的控制节点",
   "control.epoch": "控制授权代次",
   "control.ownerHint":
-    "授予远端控制权后，本机策略编辑将被阻止。变更归属会推进授权代次，使旧命令序列失效；已有用户和凭证保持不变。",
+    "授予远端控制权后，本机无法编辑策略。变更归属会更新授权代次，旧代次的请求将被拒绝。已有用户和凭证保持不变。",
   "control.grant": "授予控制权",
   "control.grantHint":
     "将策略管理权限授予一个已登记且启用的节点。即使再次授予同一节点也会推进代次，请核对其稳定节点 ID。",
   "control.takeover": "收回本地控制权",
   "control.takeoverHint":
-    "撤销当前控制归属并推进代次，旧远控命令将不能继续生效。此操作不会删除用户或终止已有代理连接。",
+    "撤销当前控制归属并推进代次，使用旧代次的远程请求将被拒绝。此操作不会删除用户或终止已有代理连接。",
   "control.locallyManaged": "本机策略已授予远端控制节点，本地编辑已禁用。",
   "control.includeRetired": "包含已退役的目标",
   "control.searchNodes": "查找已登记节点",
   "control.searchInvalid": "搜索内容过长或包含控制字符。",
   "control.searchEmpty": "没有匹配的已登记节点",
-  "control.configured": "投递配置已启用",
-  "control.paused": "投递已暂停",
+  "control.active": "已启用",
+  "control.paused": "已暂停",
   "control.retired": "已退役",
-  "control.rollback": "检测到回退 · 已阻止投递",
-  "control.pause": "暂停投递",
-  "control.resume": "恢复投递",
-  "control.reactivate": "重新启用投递",
+  "control.rollback": "检测到回退，已停止远程管理",
+  "control.pause": "暂停管理",
+  "control.resume": "恢复管理",
+  "control.reactivate": "重新启用",
   "control.reactivateHint":
-    "重新启用此目标，保留未确认的原命令及所有观察下限，待处理意图可能恢复投递。此操作不会恢复永久吊销的证书，也不会绕过授权代次或回退检查。",
+    "重新启用此节点。保留之前的观测记录，仍需有效证书和管理授权。",
   "control.retire": "退役目标节点",
-  "control.pauseHint":
-    "调整后续投递的准入。已在途的命令仍可能执行；暂停不等于取消或回滚，未确认的意图会保留。",
+  "control.pauseHint": "此设置只影响后续管理请求。已发出的请求仍可能生效。",
   "control.retireHint":
-    "退役本机保存的目标配置并暂停后续投递，保留未确认的意图及所有观察下限。此操作不会取消目标已接受的操作，也不会停止其独立运行的代理。",
+    "停用本机登记的管理目标，保留观测记录。目标节点上的代理继续运行。",
   "control.tlsUnavailable":
-    "未配置出站节点 TLS。本地目标配置仍可管理，但远端读取与命令投递不可用。",
+    "尚未配置节点 TLS。可在本机登记节点，暂时无法远程管理。",
   "control.configRevision": "目标配置版本",
   "control.observedEpoch": "上次观察到的授权代次",
   "control.observedPolicy": "上次观察到的已保存策略",
@@ -134,45 +135,10 @@ export default {
   "control.targetUnknown":
     "登记配置不代表节点可达或健康。进入用户管理后才会执行受验证的远端读取。",
   "control.manageUsers": "管理代理用户",
-  "control.command": "最近一条持久命令",
-  "control.readTicket": "读取本地票据",
-  "control.readCreatedUser": "查找已创建用户",
-  "control.readCreatedUserHint":
-    "核对该任务保留的回执，再按确切用户 ID 读取。不会重发命令或恢复密码；回执过期也不代表命令未执行。",
-  "control.receiptExpired":
-    "回执已不再保留，命令仍可能已执行，请勿自动重新创建。",
-  "control.jobUnread": "命令票据信息尚未取得。",
-  "control.noJob": "该目标尚无命令票据记录。",
-  "control.jobId": "稳定任务 ID",
-  "control.sequence": "命令序号",
-  "control.attempts": "已记录的重试次数",
-  "control.ticketHint":
-    "票据是历史元数据，不是健康观察。已保存不等于已应用。刷新只读取目标回执，不会执行变更。",
-  "control.refresh": "刷新目标回执",
-  "control.retry": "重试同一命令",
-  "control.supersede": "结束已失效的旧命令",
-  "control.retryHint":
-    "请先核对目标状态，再续送原命令 ID 和原始内容。不会创建另一项操作，也不会再次返回密码。",
-  "control.supersedeHint":
-    "只有受验证的观察证明旧命令序号已被消费，或授权代次已变更，才能结束这项不确定记录。此操作不证明命令已应用；证据不足时服务器会拒绝。",
-  "control.intentSaved": "意图已保存 · 仍可能执行",
-  "control.reviewBeforeEdit":
-    "请先核对命令票据，并刷新受验证的远端策略，再进行下一项变更。",
-  "control.secretUnavailable":
-    "该意图已保存，之后仍可能执行。本次没有交付密码，回执也不含密码。先确认回执，再到所选当前凭证的连接配置读取已保存密码；没有副本时再主动轮换。不要自动提交替代变更。",
-  "control.receiptReceived": "已收到目标回执",
-  "control.receiptHint":
-    "请核对回执状态：已保存、已应用与拒绝含义不同。重试或回执读取不会返回密码。",
-  "control.rejected": "目标已记录终态拒绝",
+  "control.sequence": "操作序号",
+  "control.changed": "节点登记、归属或策略已变化，请重新读取后核对。",
   "control.denied":
     "节点归属、登记授权或目标配置已不允许此次操作，请核对最新状态。",
-  "control.unavailable":
-    "节点控制不可用。请检查目标地址、节点 TLS 与持久票据，再决定是否明确重试。",
-  "control.timeout": "节点响应超时，但命令仍可能已提交。请先查看持久票据。",
-  "control.job.pending": "待确认 · 结果未知",
-  "control.job.blocked": "已阻止 · 需人工核对",
-  "control.job.saved": "目标已保存 · 尚未确认应用",
-  "control.job.applied": "已应用回执 · 历史记录",
-  "control.job.rejected": "终态拒绝",
-  "control.job.superseded": "旧命令已结束",
+  "control.unavailable": "节点不可用，请检查节点状态、地址和 TLS 配置。",
+  "control.timeout": "节点连接超时，请检查节点是否在线。",
 };

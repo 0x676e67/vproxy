@@ -1,3 +1,10 @@
+import {
+  alertHistoryHref,
+  alertLocation,
+  resourcesHref,
+  scopeHref,
+  trafficHref,
+} from "../../routing/scope";
 import { PageContainer, ProCard } from "@ant-design/pro-components";
 import { Link, useLocation } from "@umijs/max";
 import {
@@ -6,7 +13,6 @@ import {
   Collapse,
   Descriptions,
   Empty,
-  Result,
   Select,
   Space,
   Tabs,
@@ -14,28 +20,16 @@ import {
   Typography,
 } from "antd";
 import type { ColumnsType } from "antd/es/table";
+import CursorPager, { useCursorPages } from "../../components/CursorPager";
 import Table from "../../components/DataTable";
 import { useEffect, useMemo, useRef, useState } from "react";
-import {
-  alertCodes,
-  type AlertCode,
-  type AlertState,
-  type OperationAlert,
-} from "../../api/alerts";
+import { type AlertState, type OperationAlert } from "../../api/alerts";
+import { queries } from "../../api/contract";
 import { errorMessage } from "../../api/messages";
-import { resourcesHref, usersHref } from "../../api/targets";
-import { trafficHref } from "../../api/traffic";
 import { useManagement } from "../../auth/context";
-import ManagementGate from "../../components/ManagementGate";
 import ScopeError from "../../components/ScopeError";
-import { useMessages, type MessageKey } from "../../hooks/useMessages";
+import { useMessages } from "../../hooks/useMessages";
 import { useScopeNavigation } from "../../routing/ScopeNavigation";
-import {
-  scopeHref,
-  scopeLocation,
-  alertLocation,
-  alertHistoryHref,
-} from "../../routing/scope";
 import ScopePicker from "../../components/ScopePicker";
 import { useAlerts } from "./useAlerts";
 import EventHistory from "./EventHistory";
@@ -95,18 +89,14 @@ function Destination({
     );
   if (row.kind === "policy")
     return peer ? (
-      <Link to={usersHref(peer)}>{t("alerts.openPolicy")}</Link>
+      <Link to={scopeHref("/users", peer)}>{t("alerts.openPolicy")}</Link>
     ) : (
       <Link to="/users">{t("alerts.openPolicy")}</Link>
-    );
-  if (row.kind === "remote_job")
-    return (
-      <Link to={usersHref(row.origin_node_id)}>{t("alerts.openJob")}</Link>
     );
   return (
     <Link
       to={trafficHref(
-        { kind: "node", id: null },
+        { kind: "node" },
         row.kind === "remote_traffic" ? row.origin_node_id : peer,
       )}
     >
@@ -123,9 +113,9 @@ function AlertList({
   peer: string | null;
 }) {
   const { t, intl } = useMessages();
-  const [cursors, setCursors] = useState<(string | undefined)[]>([undefined]);
-  const [limit, setLimit] = useState(10);
-  const after = cursors.at(-1);
+  const pages = useCursorPages();
+  const { cursor: after } = pages;
+  const [limit, setLimit] = useState<number>(queries["/alerts"].limit.default);
   const options = useMemo(
     () => ({ state: listState, after, limit }),
     [listState, after, limit],
@@ -184,7 +174,7 @@ function AlertList({
   const changed =
     view.error?.status === 409 && view.error.code === "alerts_changed";
   const reload = () => {
-    setCursors([undefined]);
+    pages.reset();
     view.reload();
   };
   const columns: ColumnsType<OperationAlert> = [
@@ -249,11 +239,7 @@ function AlertList({
     {
       title: t("alerts.reason"),
       render: (_, row) => {
-        const reason = t(
-          alertCodes.includes(row.code as AlertCode)
-            ? (`alerts.code.${row.code}` as MessageKey)
-            : "alerts.code.unknown",
-        );
+        const reason = t(`alerts.code.${row.code}`);
         return (["management_https", "node_tls", "proxy_tls"].includes(
           row.kind,
         ) &&
@@ -366,7 +352,7 @@ function AlertList({
           showIcon
           title={t(
             remote &&
-              view.error.code !== "operations_alerts_unsupported" &&
+              view.error.code !== "node_protocol_unsupported" &&
               !changed
               ? "alerts.remoteFailed"
               : errorMessage(view.error),
@@ -411,31 +397,12 @@ function AlertList({
           ),
         }}
       />
-      <Space wrap>
-        <Button
-          disabled={disabled || changed || cursors.length <= 1}
-          onClick={() => {
-            setCursors((current) => current.slice(0, -1));
-            if (remote) view.reload();
-          }}
-        >
-          {t("users.previous")}
-        </Button>
-        <Typography.Text>
-          {t("users.page", { page: cursors.length })}
-        </Typography.Text>
-        <Button
-          disabled={disabled || !!view.error || !page?.next_cursor}
-          onClick={() => {
-            const cursor = page?.next_cursor;
-            if (cursor) {
-              setCursors((current) => [...current, cursor]);
-              if (remote) view.reload();
-            }
-          }}
-        >
-          {t("users.next")}
-        </Button>
+      <CursorPager
+        pages={pages}
+        next={view.error ? null : page?.next_cursor}
+        disabled={disabled || changed}
+        beforeChange={remote ? view.reload : undefined}
+      >
         <Typography.Text>{t("alerts.pageSize")}</Typography.Text>
         <Select
           aria-label={t("alerts.pageSize")}
@@ -444,11 +411,11 @@ function AlertList({
           options={[5, 10, 16].map((value) => ({ value, label: value }))}
           onChange={(value) => {
             setLimit(value);
-            setCursors([undefined]);
+            pages.reset();
             if (remote) view.reload();
           }}
         />
-      </Space>
+      </CursorPager>
       {page && "coverage" in page && (
         <Collapse
           size="small"
@@ -612,45 +579,26 @@ function Workspace({
 }
 
 export default function AlertsPage() {
-  const { t } = useMessages();
   const location = useLocation();
   const select = useScopeNavigation();
-  const route = (() => {
-    try {
-      return alertLocation(location.search);
-    } catch {
-      return null;
-    }
-  })();
-  let peer: string | null;
+  let route: ReturnType<typeof alertLocation>;
   try {
-    peer = scopeLocation(location);
+    route = alertLocation(location.search);
   } catch {
     return <ScopeError />;
   }
-  return __VPROXY_DEMO__ ? (
-    <Result
-      status="info"
-      title={t("users.demoTitle")}
-      subTitle={t("users.demoDescription")}
+  const { peer, history, eventId } = route;
+  return (
+    <Workspace
+      peer={peer}
+      history={history}
+      eventId={eventId}
+      select={(value) =>
+        select(history ? alertHistoryHref(value) : scopeHref("/alerts", value))
+      }
+      selectHistory={(value) =>
+        select(value ? alertHistoryHref(peer) : scopeHref("/alerts", peer))
+      }
     />
-  ) : (
-    <ManagementGate>
-      <Workspace
-        peer={peer}
-        history={route?.history ?? false}
-        eventId={route?.eventId ?? null}
-        select={(value) =>
-          select(
-            route?.history
-              ? alertHistoryHref(value)
-              : scopeHref("/alerts", value),
-          )
-        }
-        selectHistory={(value) =>
-          select(value ? alertHistoryHref(peer) : scopeHref("/alerts", peer))
-        }
-      />
-    </ManagementGate>
   );
 }

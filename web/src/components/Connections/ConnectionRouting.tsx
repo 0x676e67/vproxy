@@ -1,10 +1,10 @@
+import { resourcesHref } from "../../routing/scope";
 import { Alert, Button, Form, Space, Typography } from "antd";
 import { ProFormSelect, ProFormText } from "@ant-design/pro-components";
 import { Link } from "@umijs/max";
 import type { ApiError } from "../../api/client";
 import { errorMessage } from "../../api/messages";
 import type { RoutePermission } from "../../api/routing";
-import { resourcesHref } from "../../api/targets";
 import { useMessages } from "../../hooks/useMessages";
 import type { ConnectionLabels } from "./connectionLabels";
 import { connectionRoutes } from "./connectionState";

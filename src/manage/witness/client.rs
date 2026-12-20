@@ -22,7 +22,7 @@ use std::{
 /// while loading TLS and performing this one bounded remote operation.
 #[derive(clap::Args)]
 pub struct Args {
-    /// Existing offline source management directory (schema 25 or later)
+    /// Existing offline source management directory
     #[arg(long)]
     data_dir: Option<PathBuf>,
     /// Canonical HTTPS origin of the already registered witness peer
@@ -64,9 +64,7 @@ enum Command {
 
 fn transition(path: &Path) -> io::Result<Transition> {
     let bytes = crate::manage::files::read(path, 4096, false)?;
-    let input: Transition = serde_json::from_slice(&bytes).map_err(|_| Error::Invalid.error())?;
-    input.validate()?;
-    Ok(input)
+    serde_json::from_slice(&bytes).map_err(|_| Error::Invalid.error())
 }
 
 /// Startup/recovery/key checks precede any network request. The ordinary node
@@ -84,16 +82,10 @@ pub(super) fn run(args: Args) -> io::Result<Record> {
         Command::Confirm { input } => Action::Confirm(transition(&input)?),
     };
     let mutation = !matches!(action, Action::Inspect);
-    let expected = enrollment.witness_node_id.clone();
     let operation = Operation { enrollment, action };
-    operation.validate(&expected)?;
+    operation.validate()?;
     let directory = crate::manage::directory(args.data_dir)?;
     let author = Arc::new(store::lock(&directory)?);
-    // Protected sources must reconcile through the original private intent;
-    // the raw diagnostic CLI cannot bypass the SQL floor/commit gate.
-    if mutation {
-        store::recovery::startup(&directory)?;
-    }
     let identity = tls::node_identity(&args.ca, &args.cert, &args.key)?;
     let source = Offline::new(
         &directory,
@@ -105,7 +97,7 @@ pub(super) fn run(args: Args) -> io::Result<Record> {
         .enable_all()
         .max_blocking_threads(4)
         .build()?;
-    let result = runtime.block_on(source.request(&args.endpoint, &expected, operation));
+    let result = runtime.block_on(source.request(&args.endpoint, operation));
     runtime.shutdown_timeout(Duration::from_secs(5));
     let fetched = result.map_err(|error| {
         if mutation {

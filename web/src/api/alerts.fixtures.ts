@@ -1,29 +1,49 @@
-import type { AlertPage, EgressAlertPage, OperationAlert } from "./alerts";
-import type { NodeAlertPage } from "./nodeAlerts";
+import type { AlertPage, OperationAlert, NodeAlertPage } from "./alerts";
 
 export const ALERT_NODE = "A".repeat(22);
 export const ALERT_RESOURCE = "AQEBAQEBAQEBAQEBAQEBAQ";
 export const ALERT_BOOT = "AgICAgICAgICAgICAgICAg";
 export const ALERT_PEER = "AwMDAwMDAwMDAwMDAwMDAw";
+export const alertEvidence = {
+  id: "1",
+  origin_node_id: ALERT_NODE,
+  resource_id: null,
+  check: null,
+  target: null,
+  status: "active" as const,
+  first_observed_at_unix_ms: "1780000000000",
+  last_observed_at_unix_ms: "1780000001000",
+  ended_at_unix_ms: null,
+  age_millis: "10",
+  evidence_sequence: "2",
+  evidence_fresh: true,
+};
+
+type EgressAlert = Extract<
+  NodeAlertPage["items"][number],
+  { kind: "egress_check" }
+>;
 export function alertFixture(
-  overrides: Partial<OperationAlert> = {},
-): OperationAlert {
+  overrides: Partial<EgressAlert> = {},
+): EgressAlert {
   return {
-    id: "1",
+    ...alertEvidence,
     kind: "egress_check",
-    origin_node_id: ALERT_NODE,
     resource_id: ALERT_RESOURCE,
     check: "tcp",
     target: "198.51.100.10:443",
-    status: "active",
     code: "egress_connection_refused",
-    first_observed_at_unix_ms: "1780000000000",
-    last_observed_at_unix_ms: "1780000001000",
-    ended_at_unix_ms: null,
-    age_millis: "10",
-    evidence_sequence: "2",
-    evidence_fresh: true,
     ...overrides,
+  };
+}
+export function remoteObservationFixture(origin = ALERT_PEER): OperationAlert {
+  return {
+    ...alertEvidence,
+    id: "2",
+    kind: "remote_observation",
+    origin_node_id: origin,
+    code: "remote_observation_unavailable",
+    evidence_fresh: false,
   };
 }
 export function alertPageFixture(
@@ -46,7 +66,6 @@ export function alertPageFixture(
       local_node_tls: false,
       local_proxy_tls: false,
       remote_cached: true,
-      remote_egress: false,
       remote_observation: false,
     },
     items: [alertFixture()],
@@ -55,33 +74,20 @@ export function alertPageFixture(
   };
 }
 
-export function egressAlertPageFixture(
-  overrides: Partial<EgressAlertPage> = {},
-): EgressAlertPage {
-  const { coverage: _coverage, ...page } = alertPageFixture();
-  return {
-    ...page,
-    node_id: ALERT_PEER,
-    monitored: true,
-    items: [alertFixture({ origin_node_id: ALERT_PEER })],
-    ...overrides,
-  };
-}
-
 export function nodeAlertPageFixture(
   overrides: Partial<NodeAlertPage> = {},
 ): NodeAlertPage {
+  const page = alertPageFixture();
   const {
     remote_cached: _cached,
-    remote_egress: _egress,
     remote_observation: _observation,
     ...coverage
-  } = alertPageFixture().coverage;
+  } = page.coverage;
   return {
-    ...alertPageFixture(),
+    ...page,
     node_id: ALERT_PEER,
     coverage,
-    items: [alertFixture({ origin_node_id: ALERT_PEER })],
+    items: [alertFixture({ origin_node_id: overrides.node_id ?? ALERT_PEER })],
     ...overrides,
   };
 }

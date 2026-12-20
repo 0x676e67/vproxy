@@ -1,5 +1,6 @@
 /** Browser-local write-ahead notes, not server receipts or authorization.
  *
+ * Persist the intent once. A surviving note always needs fresh review.
  * A scope lock is held until the request owner explicitly releases it. The
  * registry lock protects only insertion/capacity checks, never a network wait.
  * Web Locks coordinate cooperative tabs in the same storage partition:
@@ -7,7 +8,7 @@
  * Clearing browser data can remove these notes; server CAS/authorization remain
  * authoritative and no saved note may cause an automatic replay.
  */
-export const JOURNAL_PREFIX = "vproxy.review.v1.";
+export const JOURNAL_PREFIX = "vproxy.review.v2.";
 const MAX_NOTES = 32;
 const MAX_BYTES = 4096;
 const MAX_STORAGE_KEYS = 4096;
@@ -38,16 +39,17 @@ export type JournalEntry<T> = Readonly<{
 }>;
 
 /** An in-memory lock owner, never a server operation ID or a replay key. */
-export interface JournalLease<T> {
+export interface JournalLease {
   readonly id: string;
   readonly key: string;
-  persist(value: T): boolean;
   remove(): boolean;
   release(): void;
 }
 
+type JournalNamespace = "nodes" | "alerts" | "notifications";
+
 export type JournalFactory = <T>(
-  namespace: "nodes" | "routing" | "alerts" | "notifications",
+  namespace: JournalNamespace,
   codec: JournalCodec<T>,
 ) => ReviewJournal<T>;
 
@@ -94,7 +96,7 @@ export class ReviewJournal<T> {
   private notification = false;
 
   constructor(
-    namespace: "nodes" | "routing" | "alerts" | "notifications",
+    namespace: JournalNamespace,
     private readonly codec: JournalCodec<T>,
     environment?: JournalEnvironment,
   ) {
@@ -139,7 +141,6 @@ export class ReviewJournal<T> {
       if (names.length > MAX_NOTES) return this.invalid();
       const entries: JournalEntry<T>[] = [];
       const ids = new Set<string>();
-      const keys = new Set<string>();
       for (const name of names) {
         const raw = storage.getItem(name);
         // Another scope may have been acknowledged since the names snapshot.
@@ -147,17 +148,10 @@ export class ReviewJournal<T> {
         // receipt that permits a registry to clear its own old in-memory note.
         if (raw === null) continue;
         const entry = this.decode(raw);
-        if (
-          !entry ||
-          name !== this.prefix + entry.key ||
-          ids.has(entry.id) ||
-          keys.has(entry.key)
-        )
+        if (!entry || name !== this.prefix + entry.key || ids.has(entry.id))
           return this.invalid();
         entries.push(entry);
         ids.add(entry.id);
-        keys.add(entry.key);
-        if (entries.length > MAX_NOTES) return this.invalid();
       }
       if (this.problem === "capacity" && entries.length < MAX_NOTES) {
         this.problem = null;
@@ -177,14 +171,14 @@ export class ReviewJournal<T> {
   async acquire(
     value: T,
     current: () => boolean,
-  ): Promise<JournalLease<T> | null> {
+  ): Promise<JournalLease | null> {
     if (!this.environment || this.fatal()) return null;
     const copy = this.checked(value);
     if (copy === null) return null;
     const key = this.codec.key(copy);
     const environment = this.environment;
-    let settle: (lease: JournalLease<T> | null) => void = () => {};
-    const acquired = new Promise<JournalLease<T> | null>((resolve) => {
+    let settle: (lease: JournalLease | null) => void = () => {};
+    const acquired = new Promise<JournalLease | null>((resolve) => {
       settle = resolve;
     });
     // request() resolves only after releasing the lock, so a separate result
@@ -244,18 +238,8 @@ export class ReviewJournal<T> {
             settle({
               id: entry.id,
               key,
-              persist: (next) => {
-                if (released || this.fatal()) return false;
-                const copy = this.checked(next);
-                if (copy === null || this.codec.key(copy) !== key) return false;
-                return this.owned(entry, () =>
-                  this.store({ id: entry.id, key, value: copy }),
-                );
-              },
               remove: () =>
-                !released &&
-                !this.fatal() &&
-                this.owned(entry, () => this.erase(key)),
+                !released && !this.fatal() && this.removeOwned(entry),
               release,
             });
             await held;
@@ -338,8 +322,7 @@ export class ReviewJournal<T> {
         return null;
       const record = value as Record<string, unknown>;
       if (
-        Object.keys(record).sort().join(",") !== "id,key,value,version" ||
-        record.version !== 1 ||
+        Object.keys(record).sort().join(",") !== "id,key,value" ||
         typeof record.id !== "string" ||
         !noteIdPattern.test(record.id) ||
         typeof record.key !== "string" ||
@@ -356,8 +339,8 @@ export class ReviewJournal<T> {
 
   private store(entry: JournalEntry<T>): boolean {
     try {
-      const raw = JSON.stringify({ version: 1, ...entry });
-      if (raw.length > MAX_BYTES || !this.decode(raw)) {
+      const raw = JSON.stringify(entry);
+      if (raw.length > MAX_BYTES) {
         this.fault("invalid");
         return false;
       }
@@ -376,7 +359,7 @@ export class ReviewJournal<T> {
     }
   }
 
-  private owned(entry: JournalEntry<T>, work: () => boolean): boolean {
+  private removeOwned(entry: JournalEntry<T>): boolean {
     try {
       const raw = this.environment?.storage().getItem(this.prefix + entry.key);
       const saved = typeof raw === "string" ? this.decode(raw) : null;
@@ -385,7 +368,7 @@ export class ReviewJournal<T> {
         this.fault("invalid");
         return false;
       }
-      return work();
+      return this.erase(entry.key);
     } catch {
       this.fault("unavailable");
       return false;
@@ -431,5 +414,184 @@ export class ReviewJournal<T> {
       this.notification = false;
       this.listeners.forEach((listener) => listener());
     });
+  }
+}
+
+type ReviewOwner = {
+  key: string;
+  id?: string;
+  lease?: JournalLease;
+};
+
+/** One pending or unresolved request per scope. A restored note only grants
+ * a chance to review the outcome. It cannot resume a request or prove success. */
+export abstract class PendingReviews<
+  Note,
+  Row extends { token: object; phase: string },
+> {
+  private records: readonly Row[] = Object.freeze([]);
+  private readonly listeners = new Set<() => void>();
+  private readonly journal: ReviewJournal<Note> | null;
+  private readonly owners = new WeakMap<object, ReviewOwner>();
+  private detach: (() => void) | null = null;
+
+  protected constructor(
+    factory: JournalFactory | undefined,
+    namespace: JournalNamespace,
+    private readonly codec: JournalCodec<Note>,
+    private readonly create: (
+      note: Note,
+      token: object,
+      restored: boolean,
+    ) => Row,
+  ) {
+    this.journal = factory?.(namespace, codec) ?? null;
+    this.restore();
+  }
+
+  readonly snapshot = () => this.records;
+  readonly subscribe = (listener: () => void) => {
+    this.listeners.add(listener);
+    if (this.journal && !this.detach) {
+      this.detach = this.journal.subscribe(() => {
+        const previous = this.records;
+        this.restore();
+        // A storage issue may have changed without a new entry.
+        if (previous === this.records) this.publish([...previous]);
+      });
+      // Other tabs may have added notes while no page was subscribed.
+      this.restore();
+    }
+    return () => {
+      this.listeners.delete(listener);
+      if (!this.listeners.size) {
+        this.detach?.();
+        this.detach = null;
+      }
+    };
+  };
+
+  issue() {
+    return this.journal?.issue() ?? null;
+  }
+
+  protected byKey(key: string) {
+    return (
+      this.records.find((row) => this.owners.get(row.token)?.key === key) ??
+      null
+    );
+  }
+
+  protected byToken(token: object) {
+    return this.records.find((row) => row.token === token);
+  }
+
+  get full() {
+    return this.records.length >= MAX_NOTES;
+  }
+
+  protected canReserve(key: string) {
+    return !this.issue() && !this.byKey(key) && !this.full;
+  }
+
+  /** Claim synchronously before waiting for the cross-tab lock. */
+  protected async reserve(note: Note, current: () => boolean) {
+    const key = this.codec.key(note);
+    if (!current() || !this.canReserve(key)) return null;
+    const owner: ReviewOwner = { key };
+    const row = this.makeRow(note, owner);
+    this.publish([...this.records, row]);
+    if (!this.journal) return row.token;
+    const lease = await this.journal.acquire(note, current);
+    if (!lease) {
+      this.remove(row.token);
+      return null;
+    }
+    owner.id = lease.id;
+    owner.lease = lease;
+    if (current()) return row.token;
+    this.finish(row.token);
+    this.release(row.token);
+    return null;
+  }
+
+  /** A late success must not erase an uncertain outcome. */
+  protected finish(token: object): boolean {
+    if (this.byToken(token)?.phase !== "pending") return false;
+    if (this.journal && !this.owners.get(token)?.lease?.remove()) {
+      this.markUnknown(token);
+      return false;
+    }
+    return this.remove(token);
+  }
+
+  protected markUnknown(token: object): boolean {
+    return this.update(token, (row) =>
+      row.phase === "pending" ? { ...row, phase: "unknown" } : row,
+    );
+  }
+
+  /** Keep the lease through the dispatcher's finally, including after abort. */
+  release(token: object): void {
+    const owner = this.owners.get(token);
+    if (owner?.lease) {
+      owner.lease.release();
+      owner.lease = undefined;
+    }
+  }
+
+  /** Clear only the record observed by this caller, never its replacement. */
+  protected async clearReviewed(row: Row, current: () => boolean) {
+    const valid = () => current() && this.records.includes(row);
+    const owner = this.owners.get(row.token);
+    if (!valid() || owner?.lease) return false;
+    if (
+      this.journal &&
+      (!owner?.id || !(await this.journal.clear(owner.key, owner.id, valid)))
+    )
+      return false;
+    return valid() && this.remove(row.token);
+  }
+
+  protected update(token: object, change: (record: Row) => Row): boolean {
+    const previous = this.byToken(token);
+    if (!previous) return false;
+    const next = change(previous);
+    if (next === previous) return false;
+    this.publish(
+      this.records.map((row) => (row === previous ? Object.freeze(next) : row)),
+    );
+    return true;
+  }
+
+  private makeRow(note: Note, owner: ReviewOwner): Row {
+    const token = Object.freeze({});
+    this.owners.set(token, owner);
+    return Object.freeze(this.create(note, token, owner.id !== undefined));
+  }
+
+  private restore() {
+    if (!this.journal) return;
+    const rows = [...this.records];
+    for (const { key, id, value } of this.journal.load()) {
+      // Another tab may replace a note. Keep this tab's unresolved token
+      // until reviewed, then admit any previously omitted entry as new.
+      if (rows.length >= MAX_NOTES) break;
+      if (!this.byKey(key)) rows.push(this.makeRow(value, { key, id }));
+    }
+    if (rows.length !== this.records.length) this.publish(rows);
+  }
+
+  private remove(token: object): boolean {
+    const rows = this.records.filter((row) => row.token !== token);
+    if (rows.length === this.records.length) return false;
+    this.publish(rows);
+    this.restore();
+    return true;
+  }
+
+  private publish(rows: readonly Row[]) {
+    this.records = Object.freeze(rows);
+    this.listeners.forEach((listener) => listener());
   }
 }

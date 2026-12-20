@@ -3,21 +3,23 @@
 //! Reserve and execute are independent single requests. No failure, cancellation,
 //! missing response or missing stdout permits an automatic replacement request.
 
+use crate::manage::{NodeId, OperationId};
 use std::{
     io::{self, Write},
     path::PathBuf,
     time::Duration,
 };
 
-use serde::Serialize;
-
-use super::views::Operation;
 use super::{
     client::{self, Connection, ConnectionArgs},
     files,
-    store::{self, operations::UserChange},
+    store::{
+        UserChange,
+        operations::{Input, Operation},
+    },
     views,
 };
+use crate::access::Revision;
 
 const MAX_JSON_BYTES: usize = 4096;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -34,7 +36,7 @@ pub enum Command {
         change: ChangeArgs,
         /// Original server-issued operation ID, never the latest history entry
         #[arg(long)]
-        id: String,
+        id: OperationId,
     },
 }
 
@@ -46,32 +48,22 @@ pub struct ChangeArgs {
     connection: ConnectionArgs,
     /// Expected stable node ID; the server checks it before any operation write
     #[arg(long)]
-    node_id: String,
+    node_id: NodeId,
     /// Original positive decimal policy revision from an explicit context read
     #[arg(long)]
-    expected_revision: String,
+    expected_revision: Revision,
     /// Original positive decimal policy ownership epoch
     #[arg(long)]
-    expected_epoch: String,
+    expected_epoch: Revision,
     /// Bounded regular JSON file containing only a non-secret UserChange object
     #[arg(long)]
     change_file: PathBuf,
 }
 
-/// The node assertion is mandatory here even though older browser callers may
-/// omit it. Old servers must reject the extra field; no fallback drops it.
-#[derive(Serialize)]
-struct Input {
-    expected_node_id: String,
-    expected_revision: String,
-    expected_epoch: String,
-    change: UserChange,
-}
-
 struct Prepared {
     connection: Connection,
     input: Input,
-    id: Option<String>,
+    id: Option<OperationId>,
     json: Vec<u8>,
 }
 
@@ -82,15 +74,9 @@ fn prepare(command: Command) -> io::Result<Prepared> {
         Command::Reserve(args) => (args, None),
         Command::Execute { change, id } => (change, Some(id)),
     };
-    if !store::valid_id(&args.node_id) || id.as_deref().is_some_and(|id| !store::valid_id(id)) {
-        return Err(input_error("invalid expected node or operation ID"));
-    }
-    views::revision(&args.expected_revision)
-        .and_then(|_| views::revision(&args.expected_epoch))
-        .map_err(|_| input_error("expected canonical positive revision and epoch"))?;
     let bytes = files::read(&args.change_file, MAX_JSON_BYTES, false)
         .map_err(|error| io::Error::new(error.kind(), "cannot read bounded regular change JSON"))?;
-    let change: UserChange = serde_json::from_slice(&bytes)
+    let change: UserChange = views::parse_object(&bytes)
         .map_err(|_| input_error("invalid non-secret user change JSON"))?;
     change
         .validate()
@@ -107,7 +93,7 @@ fn prepare(command: Command) -> io::Result<Prepared> {
         return Err(input_error("user operation JSON exceeds its size limit"));
     }
     Ok(Prepared {
-        connection: Connection::prepare(args.connection)?,
+        connection: Connection::prepare(&args.connection)?,
         input,
         id,
         json,
@@ -116,19 +102,19 @@ fn prepare(command: Command) -> io::Result<Prepared> {
 
 /// Validate the same strict historical DTO as GET, plus this submission's
 /// original CAS, action and target user. This is not runtime application proof.
-fn decode(bytes: &[u8], input: &Input, id: Option<&str>) -> io::Result<Operation> {
+fn decode(bytes: &[u8], input: &Input, id: Option<&OperationId>) -> io::Result<Operation> {
     let operation: Operation = serde_json::from_slice(bytes).map_err(|_| response_error())?;
-    operation.validate(&input.expected_node_id)?;
-    if operation.expected_revision != input.expected_revision
+    if !operation.matches_node(&input.expected_node_id)
+        || operation.expected_revision != input.expected_revision
         || operation.expected_epoch != input.expected_epoch
         || operation.action != input.change.action()
         || input
             .change
             .user_id()
-            .is_some_and(|id| operation.user_id.as_deref() != Some(id))
+            .is_some_and(|id| operation.user_id.as_ref() != Some(id))
         || match id {
-            Some(id) => operation.id != id || operation.state == "reserved",
-            None => operation.state != "reserved",
+            Some(id) => &operation.id != id || operation.is_reserved(),
+            None => !operation.is_reserved(),
         }
     {
         return Err(response_error());
@@ -155,7 +141,7 @@ async fn request(prepared: Prepared, budget: Duration) -> io::Result<Operation> 
     let bytes = client::request(connection, request, budget)
         .await
         .map_err(unknown)?;
-    decode(&bytes, &input, id.as_deref()).map_err(unknown)
+    decode(&bytes, &input, id.as_ref()).map_err(unknown)
 }
 
 /// Submit once, then print a validated non-secret historical record. A failed

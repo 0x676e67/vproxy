@@ -125,13 +125,13 @@ impl Prepared {
 
 impl Options {
     pub(super) fn prepare(
-        &self,
+        self,
         origin: &str,
         directory: &Path,
         author: Arc<super::store::Guard>,
     ) -> io::Result<Option<Prepared>> {
-        self.configure(origin)?
-            .map(|config| Prepared::new(config, directory, author))
+        self.into_plan()
+            .map(|plan| Prepared::new(plan.configure(origin)?, directory, author))
             .transpose()
     }
 }

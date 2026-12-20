@@ -1,16 +1,14 @@
 import type { ManagementClient } from "../../api/client";
 import { ApiError, apiError, authenticationRequired } from "../../api/client";
-import type { NodeAlertPage } from "../../api/nodeAlerts";
-import type { Target } from "../../api/targets";
+import type { NodeAlertPage } from "../../api/alerts";
+import { MAX_TARGETS, TARGET_PAGE_SIZE, type Target } from "../../api/targets";
 import { observationDeadline } from "./useObservationExpiry";
 
 export const FLEET_POLL_MS = 30_000;
 export const NODE_ALERT_STALE_MS = 30_000;
-export const MAX_FLEET_TARGETS = 128;
 export interface Registry {
   targets: Target[];
   available: boolean;
-  fingerprint: string;
 }
 export interface FleetRow {
   target: Target | null;
@@ -28,71 +26,43 @@ export interface FleetRow {
     | "unsupported";
   error: ApiError | null;
 }
-const cancelled = () => new DOMException("Aborted", "AbortError");
 const changed = () => new ApiError("server", "fleet_registry_changed");
 /** At most six fixed local pages. A changed or malformed registry is not a
  * partially complete target inventory and never triggers an unbounded rescan. */
 export async function readRegistry(
   client: ManagementClient,
   signal: AbortSignal,
-  current: () => boolean,
 ): Promise<Registry> {
   const targets: Target[] = [];
   let after: string | undefined, available: boolean | undefined;
-  for (let page = 0; page < 6; page++) {
-    if (signal.aborted || !current()) throw cancelled();
+  while (targets.length < MAX_TARGETS) {
+    signal.throwIfAborted();
     const result = await client.targets(
-      { after, limit: 25, include_retired: true },
+      { after, limit: TARGET_PAGE_SIZE, include_retired: true },
       signal,
     );
-    if (signal.aborted || !current()) throw cancelled();
+    signal.throwIfAborted();
     if (available !== undefined && result.controller_available !== available)
       throw changed();
     available = result.controller_available;
-    for (const target of result.items) {
-      if (
-        (after !== undefined && target.node_id <= after) ||
-        (targets.length > 0 &&
-          target.node_id <= targets[targets.length - 1].node_id) ||
-        targets.length >= MAX_FLEET_TARGETS
-      )
-        throw changed();
-      targets.push(target);
-    }
-    if (result.next_cursor === null) {
-      const fingerprint = JSON.stringify({
-        available,
-        targets: targets.map(
-          ({
-            node_id,
-            name,
-            revision,
-            active,
-            retired,
-            origin,
-            rollback_detected,
-          }) => ({
-            node_id,
-            name,
-            revision,
-            active,
-            retired,
-            origin,
-            rollback_detected,
-          }),
-        ),
-      });
-      return { targets, available, fingerprint };
-    }
-    if (
-      result.items.length !== 25 ||
-      result.next_cursor !== targets.at(-1)?.node_id ||
-      result.next_cursor === after
-    )
-      throw changed();
+    targets.push(...result.items);
+    if (targets.length > MAX_TARGETS) throw changed();
+    if (result.next_cursor === null) return { targets, available };
+    if (result.items.length !== TARGET_PAGE_SIZE) throw changed();
     after = result.next_cursor;
   }
   throw changed();
+}
+/** Observed policy positions can advance as the alerts are read. */
+function sameRegistration(before: Target, after: Target) {
+  return (
+    before.node_id === after.node_id &&
+    before.name === after.name &&
+    before.revision === after.revision &&
+    before.state === after.state &&
+    before.origin === after.origin &&
+    before.rollback_detected === after.rollback_detected
+  );
 }
 export function waitingRows(registry: Registry, node: string): FleetRow[] {
   return [
@@ -109,10 +79,9 @@ export function waitingRows(registry: Registry, node: string): FleetRow[] {
       nodeId: target.node_id,
       page: null,
       received: null,
-      outcome: target.retired
-        ? ("retired" as const)
-        : !target.active
-          ? ("paused" as const)
+      outcome:
+        target.state !== "active"
+          ? target.state
           : target.rollback_detected
             ? ("rollback" as const)
             : !registry.available
@@ -127,62 +96,54 @@ export function waitingRows(registry: Registry, node: string): FleetRow[] {
 export async function readFleet(
   client: ManagementClient,
   signal: AbortSignal,
-  current: () => boolean,
   roster: (rows: FleetRow[]) => void,
 ): Promise<FleetRow[]> {
-  const check = () => {
-    if (signal.aborted || !current()) throw cancelled();
-  };
   const node = await client.node(signal);
-  check();
-  const registry = await readRegistry(client, signal, current);
-  check();
+  const registry = await readRegistry(client, signal);
+  signal.throwIfAborted();
   const rows = waitingRows(registry, node.node_id);
   roster(rows);
   const read = async (row: FleetRow) => {
-    check();
+    signal.throwIfAborted();
     try {
-      const page =
-        row.target === null
-          ? await client.operationsAlerts({ state: "active", limit: 1 }, signal)
-          : await client.targetOperationsAlerts(
-              row.target.node_id,
-              { state: "active", limit: 1 },
-              signal,
-            );
-      check();
+      const page = await client.operationsAlerts(
+        row.target?.node_id ?? null,
+        { state: "active", limit: 1 },
+        signal,
+      );
+      signal.throwIfAborted();
       if (page.node_id !== row.nodeId) throw new ApiError("format");
       row.page = page;
       row.received = performance.now();
       row.outcome = "read";
     } catch (failure) {
-      check();
+      signal.throwIfAborted();
       row.error = apiError(failure);
       if (authenticationRequired(row.error)) throw row.error;
       row.outcome =
-        row.error.code === "operations_alerts_unsupported"
+        row.error.code === "node_protocol_unsupported"
           ? "unsupported"
           : "failed";
     }
   };
   await read(rows[0]);
-  check();
   const candidates = rows.filter(
     (row) => row.target !== null && row.outcome === "waiting",
   );
   let next = 0;
   const worker = async () => {
-    while (next < candidates.length) {
-      check();
-      const row = candidates[next++];
-      await read(row);
-    }
+    while (next < candidates.length) await read(candidates[next++]);
   };
   await Promise.all([worker(), worker()]);
-  check();
-  const final = await readRegistry(client, signal, current);
-  check();
-  if (final.fingerprint !== registry.fingerprint) throw changed();
+  const final = await readRegistry(client, signal);
+  if (
+    final.available !== registry.available ||
+    final.targets.length !== registry.targets.length ||
+    final.targets.some(
+      (target, index) => !sameRegistration(registry.targets[index], target),
+    )
+  )
+    throw changed();
   return rows;
 }
 export function freshRow(row: FleetRow, now = performance.now()): boolean {

@@ -4,21 +4,19 @@
 //! Only an identity tuple and its explicit override survive restart. Detached
 //! overrides remain visible and removable; startup never silently removes them.
 
+use crate::access::Revision;
 use std::{collections::HashSet, io, net::SocketAddr, path::Path};
 
-use rusqlite::{Connection, TransactionBehavior, params, types::ValueRef};
+use rusqlite::{Connection, params, types::ValueRef};
 use serde::{Deserialize, Serialize};
 
-use super::{
-    invalid_data, peers::open_existing, read_overview, sqlite_error, users::Actor, valid_id,
-};
-use crate::manage::proxy::Protocol;
+use super::policy::Actor;
+use super::{MAX_AUDIT_RECORDS, Overview, invalid_data, read_node, read_text, sqlite_error};
+use crate::manage::{ListenerId, NodeId, contract, proxy::Protocol};
 
 pub(in crate::manage) const MAX_OVERRIDES: usize = 256;
-const MAX_AUDIT: i64 = 16_384;
 
-/// Business rejections can enter a bounded remote receipt without exposing
-/// SQLite diagnostics or confusing metadata revision with access policy.
+/// Public errors distinguish metadata conflicts from access policy conflicts.
 #[derive(Debug, thiserror::Error)]
 pub(in crate::manage) enum Error {
     #[error("invalid public endpoint mutation")]
@@ -29,8 +27,6 @@ pub(in crate::manage) enum Error {
     GenerationConflict,
     #[error("endpoint override capacity is exhausted")]
     Capacity,
-    #[error("endpoint management requires explicit schema migration")]
-    UpgradeRequired,
 }
 
 impl Error {
@@ -40,7 +36,6 @@ impl Error {
             Self::RevisionConflict => "endpoint_revision_changed",
             Self::GenerationConflict => "endpoint_configuration_changed",
             Self::Capacity => "endpoint_capacity",
-            Self::UpgradeRequired => "management_upgrade_required",
         }
     }
 }
@@ -49,7 +44,7 @@ impl Error {
 /// value is never loaded from the endpoint tables to create a listener.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(in crate::manage) struct ListenerKey {
-    pub(in crate::manage) id: String,
+    pub(in crate::manage) id: ListenerId,
     pub(in crate::manage) protocol: Protocol,
     pub(in crate::manage) bind: SocketAddr,
     pub(in crate::manage) configured_public_address: Option<String>,
@@ -65,20 +60,27 @@ pub(in crate::manage) struct Inventory {
 
 /// Inherit uses the current startup default; Hidden explicitly suppresses it,
 /// including after restart. Custom contains a credential-free authority only.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, utoipa::ToSchema)]
 #[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
+#[schema(as = EndpointSelection)]
 pub(in crate::manage) enum AddressSelection {
-    Inherit,
-    Custom { public_address: String },
-    Hidden,
+    Inherit {},
+    Custom {
+        #[schema(schema_with = contract::public_address)]
+        public_address: String,
+    },
+    Hidden {},
 }
 
-/// One mutation selected against a separately supplied revision and inventory
-/// digest. The request does not get to supply an actor or identity tuple.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+/// The generation binds this selection to one startup listener inventory.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
+#[schema(as = EndpointMutation)]
 pub(in crate::manage) struct Change {
-    pub(in crate::manage) listener_id: String,
+    #[schema(schema_with = contract::endpoint_generation)]
+    pub(in crate::manage) generation: String,
+    pub(in crate::manage) listener_id: ListenerId,
+    #[serde(deserialize_with = "crate::manage::views::object")]
     pub(in crate::manage) selection: AddressSelection,
 }
 
@@ -86,7 +88,7 @@ pub(in crate::manage) struct Change {
 /// removing a row does not reset the singleton's monotonically increasing CAS.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(in crate::manage) struct Override {
-    pub(in crate::manage) listener_id: String,
+    pub(in crate::manage) listener_id: ListenerId,
     pub(in crate::manage) protocol: Protocol,
     pub(in crate::manage) bind: SocketAddr,
     pub(in crate::manage) selection: AddressSelection,
@@ -96,12 +98,11 @@ pub(in crate::manage) struct Override {
 /// singleton with no overrides or audit. Every configured digest is lower hex.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(in crate::manage) struct State {
-    pub(in crate::manage) revision: u64,
+    pub(in crate::manage) revision: Revision,
     pub(in crate::manage) digest: String,
     pub(in crate::manage) overrides: Vec<Override>,
 }
 
-/// Create the empty v15 namespace inside initialization or backed-up migration.
 /// Audit sequence is the permanent metadata revision, so pruning cannot reuse
 /// an old sequence and startup configuration changes may leave harmless gaps.
 pub(super) fn create_schema(connection: &Connection) -> io::Result<()> {
@@ -125,178 +126,73 @@ pub(super) fn create_schema(connection: &Connection) -> io::Result<()> {
          ) STRICT;
          CREATE TABLE endpoint_audit (
            sequence INTEGER PRIMARY KEY CHECK(sequence>=2),
-           entry TEXT NOT NULL CHECK(entry IN('local_management','node_management')),
            administrator_id TEXT REFERENCES administrators(id) ON DELETE RESTRICT,
            controller_node_id TEXT REFERENCES peers(node_id) ON DELETE RESTRICT,
            controller_epoch INTEGER CHECK(controller_epoch>=1),
-           command_id INTEGER CHECK(command_id>=1),
            source_administrator_id TEXT CHECK(length(source_administrator_id)=22),
            listener_id TEXT NOT NULL CHECK(length(listener_id)=22),
            selection TEXT NOT NULL CHECK(selection IN('inherit','custom','hidden')),
-           CHECK((entry='local_management' AND administrator_id IS NOT NULL AND controller_node_id IS NULL
-               AND controller_epoch IS NULL AND command_id IS NULL AND source_administrator_id IS NULL)
-             OR (entry='node_management' AND administrator_id IS NULL AND controller_node_id IS NOT NULL
-               AND controller_epoch IS NOT NULL AND command_id IS NOT NULL AND source_administrator_id IS NOT NULL))
+           CHECK((administrator_id IS NULL) != (controller_node_id IS NULL)),
+           CHECK((controller_node_id IS NULL) = (controller_epoch IS NULL)
+             AND (controller_node_id IS NULL) = (source_administrator_id IS NULL))
          ) STRICT;"
     ).map_err(|error| sqlite_error("cannot create public endpoint metadata", error))
-}
-
-/// Check only this namespace without calling read_overview recursively. Legacy
-/// schemas must not carry a v15 table under a lowered user_version.
-pub(super) fn validate_schema(connection: &Connection, version: u32) -> io::Result<()> {
-    if version >= 15 {
-        read_in(connection).map(|_| ())
-    } else {
-        let exists: bool = connection.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name IN('endpoint_state','endpoint_overrides','endpoint_audit'))",
-            [], |row| row.get(0),
-        ).map_err(|error| sqlite_error("cannot inspect legacy endpoint namespace", error))?;
-        if exists {
-            return Err(invalid_data(
-                "public endpoint metadata disagrees with the schema version",
-            ));
-        }
-        Ok(())
-    }
 }
 
 /// Read a single bounded SQL snapshot; callers that need a coherent inventory
 /// must retain the corresponding immutable startup value themselves.
 pub(in crate::manage) fn read(directory: &Path) -> io::Result<State> {
-    let mut connection = open_existing(directory, false)?;
-    let transaction = connection
-        .transaction()
-        .map_err(|error| sqlite_error("cannot begin endpoint metadata snapshot", error))?;
-    require_current(&transaction)?;
-    read_in(&transaction)
+    super::read_snapshot(directory, |transaction| {
+        read_in(transaction, &read_node(transaction)?.node_id)
+    })
 }
 
 /// Offline/startup reconciliation while the caller retains the process author.
 /// The supplied update guard is directory-bound; Pending recovery fails before
-/// SQL mutation. No endpoint inventory is inferred from the saved table.
+/// SQL mutation. Returns the revision of this inventory.
 pub(in crate::manage) fn configure(
-    directory: &Path,
     guard: &super::UpdateGuard,
     inventory: &Inventory,
-) -> io::Result<State> {
-    guard.ensure(directory)?;
-    let mut connection = open_existing(directory, true)?;
-    let transaction = connection
-        .transaction_with_behavior(TransactionBehavior::Immediate)
-        .map_err(|error| sqlite_error("cannot begin endpoint configuration", error))?;
-    let state = sync_inventory(&transaction, inventory)?;
-    transaction
-        .commit()
-        .map_err(|error| sqlite_error("cannot commit endpoint configuration", error))?;
-    Ok(state)
+) -> io::Result<Revision> {
+    guard.transaction(|db| {
+        let before = inventory_state(db, &read_node(db)?, inventory)?;
+        if before.digest == inventory.digest {
+            return Ok(before.revision);
+        }
+        let next = increment(before.revision)?;
+        save_state(db, &before, next, &inventory.digest)?;
+        Ok(next)
+    })
 }
 
-/// Only a live management coordinator may call this while retaining its author
-/// and worker permit. The authenticated administrator and local owner are
-/// rechecked inside this mutation transaction; a caller-supplied ID is not
-/// authorization. Unknown commit outcomes must be inspected, never replayed.
-pub(in crate::manage) fn change_local(
-    directory: &Path,
+/// Authorization and the inventory/revision check share the actual transaction.
+/// Endpoint declarations never advance or publish the proxy access policy.
+pub(in crate::manage) fn change(
     guard: &super::UpdateGuard,
-    administrator: &str,
-    expected_revision: u64,
-    expected_digest: &str,
+    writer: &super::Writer,
+    expected_revision: Revision,
     inventory: &Inventory,
     change: &Change,
-) -> io::Result<State> {
-    guard.ensure(directory)?;
-    let mut connection = open_existing(directory, true)?;
-    let transaction = connection
-        .transaction_with_behavior(TransactionBehavior::Immediate)
-        .map_err(|error| sqlite_error("cannot begin endpoint declaration", error))?;
-    let state = change_local_in(
-        &transaction,
-        administrator,
-        expected_revision,
-        expected_digest,
-        inventory,
-        change,
-    )?;
-    transaction
-        .commit()
-        .map_err(|error| sqlite_error("cannot commit endpoint declaration", error))?;
-    Ok(state)
-}
-
-/// Recheck the administrator, current owner and metadata CAS in the caller's
-/// transaction. This core never commits or publishes proxy policy. Successful
-/// no-ops still advance metadata revision and audit, as ordinary declarations do.
-pub(in crate::manage) fn change_local_in(
-    transaction: &rusqlite::Transaction<'_>,
-    administrator: &str,
-    expected_revision: u64,
-    expected_digest: &str,
-    inventory: &Inventory,
-    change: &Change,
-) -> io::Result<State> {
-    require_current(transaction)?;
-    let exists: bool = transaction
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM administrators WHERE id=?1)",
-            [administrator],
-            |row| row.get(0),
-        )
-        .map_err(|error| sqlite_error("cannot verify endpoint administrator", error))?;
-    if !valid_id(administrator) || !exists {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "endpoint administrator is not authorized",
-        ));
-    }
-    super::control::require_local(transaction)?;
-    apply_in(
-        transaction,
-        inventory,
-        expected_revision,
-        expected_digest,
-        change,
-        Actor::Local(administrator),
-    )
+) -> io::Result<Revision> {
+    guard.transaction(|db| {
+        let (overview, actor) = writer.authorize(db)?;
+        let before = inventory_state(db, &overview, inventory)?;
+        apply_in(db, &before, inventory, expected_revision, change, actor)
+    })
 }
 
 /// Typed row validation also runs on immutable backup connections: SQLite's
 /// read-only CHECK handling must not be the only validation of these values.
-pub(in crate::manage) fn read_in(connection: &Connection) -> io::Result<State> {
-    let count: i64 = connection
-        .query_row("SELECT count(*) FROM endpoint_state", [], |row| row.get(0))
-        .map_err(|error| sqlite_error("cannot count endpoint metadata state", error))?;
-    if count != 1 {
-        return Err(corrupt());
-    }
-    let mut state_statement = connection
-        .prepare("SELECT revision,digest FROM endpoint_state WHERE singleton=1")
-        .map_err(|error| sqlite_error("cannot prepare endpoint metadata state", error))?;
-    let mut state_rows = state_statement
-        .query([])
-        .map_err(|error| sqlite_error("cannot read endpoint metadata state", error))?;
-    let state_row = state_rows
-        .next()
-        .map_err(|error| sqlite_error("cannot read endpoint metadata state", error))?
-        .ok_or_else(corrupt)?;
-    let revision: i64 = state_row
-        .get(0)
-        .map_err(|error| sqlite_error("cannot decode endpoint metadata revision", error))?;
-    let digest = text(state_row, 1, 64)?;
-    let revision = u64::try_from(revision)
-        .ok()
-        .filter(|n| *n > 0)
-        .ok_or_else(corrupt)?;
-    if !digest.is_empty() && !valid_digest(&digest) {
-        return Err(corrupt());
-    }
-    let node: String = connection
+pub(super) fn read_in(connection: &Connection, node: &NodeId) -> io::Result<State> {
+    let (revision, digest): (Revision, String) = connection
         .query_row(
-            "SELECT node_id FROM node_identity WHERE singleton=1",
+            "SELECT revision,digest FROM endpoint_state
+             WHERE singleton=1 AND (SELECT count(*) FROM endpoint_state)=1",
             [],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, read_text(row, 1, 64)?.to_owned())),
         )
-        .map_err(|error| sqlite_error("cannot inspect endpoint node identity", error))?;
-    if !valid_id(&node) {
+        .map_err(|error| sqlite_error("cannot read endpoint metadata state", error))?;
+    if !digest.is_empty() && !valid_digest(&digest) {
         return Err(corrupt());
     }
     let mut statement = connection.prepare(
@@ -307,7 +203,6 @@ pub(in crate::manage) fn read_in(connection: &Connection) -> io::Result<State> {
         .map_err(|error| sqlite_error("cannot read endpoint overrides", error))?;
     let mut overrides = Vec::new();
     let mut identities = HashSet::new();
-    let mut tuples = HashSet::new();
     while let Some(row) = rows
         .next()
         .map_err(|error| sqlite_error("cannot read endpoint override", error))?
@@ -315,30 +210,26 @@ pub(in crate::manage) fn read_in(connection: &Connection) -> io::Result<State> {
         if overrides.len() == MAX_OVERRIDES {
             return Err(corrupt());
         }
-        let listener_id = text(row, 0, 22)?;
-        let protocol = protocol(&text(row, 1, 6)?)?;
-        let bind_text = text(row, 2, 80)?;
+        let listener_id: ListenerId = row.get(0).map_err(|_| corrupt())?;
+        let protocol = protocol(read_text(row, 1, 6).map_err(|_| corrupt())?)?;
+        let bind_text = read_text(row, 2, 80).map_err(|_| corrupt())?;
         let bind = bind_text.parse::<SocketAddr>().map_err(|_| corrupt())?;
         if bind.port() == 0
             || bind.to_string() != bind_text
-            || !valid_id(&listener_id)
-            || crate::manage::proxy::endpoint_id(&node, protocol, bind) != listener_id
+            || crate::manage::proxy::endpoint_id(node, protocol, bind) != listener_id
             || !identities.insert(listener_id.clone())
-            || !tuples.insert((protocol_name(protocol), bind))
         {
             return Err(corrupt());
         }
-        let selection = match text(row, 3, 6)?.as_str() {
+        let selection = match read_text(row, 3, 6).map_err(|_| corrupt())? {
             "custom" => {
-                let value = text(row, 4, 259)?;
-                if crate::manage::proxy::public_address(&value).ok().as_deref()
-                    != Some(value.as_str())
-                {
+                let value = read_text(row, 4, 259).map_err(|_| corrupt())?;
+                let public_address =
+                    crate::manage::proxy::public_address(value).map_err(|_| corrupt())?;
+                if public_address != value {
                     return Err(corrupt());
                 }
-                AddressSelection::Custom {
-                    public_address: value,
-                }
+                AddressSelection::Custom { public_address }
             }
             "hidden"
                 if matches!(
@@ -347,7 +238,7 @@ pub(in crate::manage) fn read_in(connection: &Connection) -> io::Result<State> {
                     ValueRef::Null
                 ) =>
             {
-                AddressSelection::Hidden
+                AddressSelection::Hidden {}
             }
             _ => return Err(corrupt()),
         };
@@ -358,17 +249,18 @@ pub(in crate::manage) fn read_in(connection: &Connection) -> io::Result<State> {
             selection,
         });
     }
-    let (audit_count, first, last): (i64, Option<i64>, Option<i64>) = connection
+    let (audit_count, first, last): (u32, Option<Revision>, Option<Revision>) = connection
         .query_row(
             "SELECT count(*),min(sequence),max(sequence) FROM endpoint_audit",
             [],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .map_err(|error| sqlite_error("cannot inspect endpoint audit high water", error))?;
-    if !(0..=MAX_AUDIT).contains(&audit_count)
-        || first.is_some_and(|n| n < 2)
-        || last.is_some_and(|n| u64::try_from(n).map_or(true, |n| n > revision))
-        || digest.is_empty() && (revision != 1 || !overrides.is_empty() || audit_count != 0)
+    if audit_count > MAX_AUDIT_RECORDS
+        || first == Some(Revision::INITIAL)
+        || last.is_some_and(|n| n > revision)
+        || digest.is_empty()
+            && (revision != Revision::INITIAL || !overrides.is_empty() || audit_count != 0)
     {
         return Err(corrupt());
     }
@@ -379,50 +271,31 @@ pub(in crate::manage) fn read_in(connection: &Connection) -> io::Result<State> {
     })
 }
 
-/// Record the current inventory digest before exposing management listeners.
-/// Caller owns author/update and an immediate transaction. Changing startup
-/// configuration invalidates prior CAS but never applies an old override to a
-/// different identity, deletes detached rows, or alters proxy access policy.
-pub(in crate::manage) fn sync_inventory(
+/// Startup and authorized edits match declarations against the same listener
+/// identities. Detached rows survive until an explicit reset to Inherit.
+fn inventory_state(
     connection: &Connection,
+    overview: &Overview,
     inventory: &Inventory,
 ) -> io::Result<State> {
-    require_transaction(connection)?;
-    super::recovery::require_writable(connection)?;
-    let node = require_current(connection)?;
-    inventory.validate(&node)?;
-    let before = read_in(connection)?;
+    inventory.validate(&overview.node_id)?;
+    let before = read_in(connection, &overview.node_id)?;
     validate_attached(&before, inventory)?;
-    if before.digest == inventory.digest {
-        return Ok(before);
-    }
-    let next = increment(before.revision)?;
-    save_state(connection, &before, next, &inventory.digest)?;
-    saved_state(connection, next, &inventory.digest)
+    Ok(before)
 }
 
-/// Apply inside the caller's authorized immediate transaction/savepoint. The
-/// actor/owner must be verified in that same transaction, not request JSON.
-/// A detached row can only return to Inherit. Successful no-ops consume a
-/// revision too; deletion never resets the permanent CAS/audit high water.
-pub(super) fn apply_in(
+/// Successful no-ops consume a revision too; deletion never resets the
+/// permanent CAS/audit high water.
+fn apply_in(
     connection: &Connection,
+    before: &State,
     inventory: &Inventory,
-    expected_revision: u64,
-    expected_digest: &str,
+    expected_revision: Revision,
     change: &Change,
     actor: Actor<'_>,
-) -> io::Result<State> {
-    require_transaction(connection)?;
-    super::recovery::require_writable(connection)?;
-    let node = require_current(connection)?;
-    inventory.validate(&node)?;
-    let before = read_in(connection)?;
-    validate_attached(&before, inventory)?;
-    if sql_revision(expected_revision).is_err()
-        || !valid_digest(expected_digest)
-        || !valid_id(&change.listener_id)
-    {
+) -> io::Result<Revision> {
+    let expected_digest = change.generation.as_str();
+    if !valid_digest(expected_digest) {
         return Err(rejected(Error::InvalidEndpoint));
     }
     if before.digest != expected_digest || inventory.digest != expected_digest {
@@ -440,14 +313,14 @@ pub(super) fn apply_in(
         .iter()
         .find(|saved| saved.listener_id == change.listener_id);
     if configured.is_none()
-        && (saved.is_none() || !matches!(change.selection, AddressSelection::Inherit))
+        && (saved.is_none() || !matches!(change.selection, AddressSelection::Inherit {}))
     {
         return Err(rejected(Error::InvalidEndpoint));
     }
     let next = increment(before.revision)?;
     let (mode, address) = match &change.selection {
-        AddressSelection::Inherit => ("inherit", None),
-        AddressSelection::Hidden => ("hidden", None),
+        AddressSelection::Inherit {} => ("inherit", None),
+        AddressSelection::Hidden {} => ("hidden", None),
         AddressSelection::Custom { public_address } => (
             "custom",
             Some(
@@ -479,17 +352,9 @@ pub(super) fn apply_in(
             return Err(corrupt());
         }
     }
-    save_state(connection, &before, next, expected_digest)?;
+    save_state(connection, before, next, expected_digest)?;
     audit(connection, actor, next, &change.listener_id, mode)?;
-    saved_state(connection, next, expected_digest)
-}
-
-fn saved_state(connection: &Connection, revision: u64, digest: &str) -> io::Result<State> {
-    let state = read_in(connection)?;
-    if state.revision != revision || state.digest != digest {
-        return Err(corrupt());
-    }
-    Ok(state)
+    Ok(next)
 }
 
 fn validate_attached(state: &State, inventory: &Inventory) -> io::Result<()> {
@@ -498,8 +363,7 @@ fn validate_attached(state: &State, inventory: &Inventory) -> io::Result<()> {
             .listeners
             .iter()
             .find(|listener| listener.id == saved.listener_id)
-            && (protocol_name(saved.protocol) != protocol_name(current.protocol)
-                || saved.bind != current.bind)
+            && (saved.protocol != current.protocol || saved.bind != current.bind)
         {
             return Err(invalid_data(
                 "endpoint identity collided with a different configured listener",
@@ -509,10 +373,15 @@ fn validate_attached(state: &State, inventory: &Inventory) -> io::Result<()> {
     Ok(())
 }
 
-fn save_state(connection: &Connection, before: &State, next: u64, digest: &str) -> io::Result<()> {
+fn save_state(
+    connection: &Connection,
+    before: &State,
+    next: Revision,
+    digest: &str,
+) -> io::Result<()> {
     let changed = connection.execute(
         "UPDATE endpoint_state SET revision=?1,digest=?2 WHERE singleton=1 AND revision=?3 AND digest=?4",
-        params![sql_revision(next)?, digest, sql_revision(before.revision)?, before.digest],
+        params![next, digest, before.revision, before.digest],
     ).map_err(|error| sqlite_error("cannot save endpoint metadata revision", error))?;
     if changed != 1 {
         return Err(rejected(Error::RevisionConflict));
@@ -523,70 +392,34 @@ fn save_state(connection: &Connection, before: &State, next: u64, digest: &str) 
 fn audit(
     connection: &Connection,
     actor: Actor<'_>,
-    revision: u64,
-    listener: &str,
+    revision: Revision,
+    listener: &ListenerId,
     selection: &str,
 ) -> io::Result<()> {
-    let (entry, administrator, controller, epoch, command, source) = match actor {
-        Actor::Automation { .. } => {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "automation endpoint changes are not authorized",
-            ));
-        }
-        Actor::Local(id) => ("local_management", Some(id), None, None, None, None),
-        Actor::Remote {
-            node_id,
-            epoch,
-            command_id,
-            source_administrator_id,
-        } => (
-            "node_management",
-            None,
-            Some(node_id),
-            Some(sql_revision(epoch)?),
-            Some(sql_revision(command_id)?),
-            Some(source_administrator_id),
-        ),
-    };
-    let changed = connection.execute(
-        "INSERT INTO endpoint_audit(sequence,entry,administrator_id,controller_node_id,controller_epoch,command_id,source_administrator_id,listener_id,selection) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
-        params![sql_revision(revision)?, entry, administrator, controller, epoch, command, source, listener, selection],
-    ).map_err(|error| sqlite_error("cannot record endpoint mutation actor", error))?;
+    let actor = actor.audit();
+    let changed = connection
+        .execute(
+            "INSERT INTO endpoint_audit(
+            sequence, administrator_id, controller_node_id, controller_epoch,
+            source_administrator_id, listener_id, selection
+        ) VALUES(?1,?2,?3,?4,?5,?6,?7)",
+            params![
+                revision,
+                actor.administrator,
+                actor.controller,
+                actor.epoch,
+                actor.source,
+                listener,
+                selection
+            ],
+        )
+        .map_err(|error| sqlite_error("cannot record endpoint mutation actor", error))?;
     if changed != 1 {
         return Err(corrupt());
     }
-    connection.execute("DELETE FROM endpoint_audit WHERE sequence NOT IN(SELECT sequence FROM endpoint_audit ORDER BY sequence DESC LIMIT 16384)", [])
-        .map_err(|error| sqlite_error("cannot retain bounded endpoint audit", error))?;
-    Ok(())
+    super::prune_audit(connection, "endpoint_audit")
 }
 
-fn require_current(connection: &Connection) -> io::Result<String> {
-    let overview = read_overview(connection)?;
-    if overview.schema_version < 15 {
-        return Err(rejected(Error::UpgradeRequired));
-    }
-    Ok(overview.node_id)
-}
-fn require_transaction(connection: &Connection) -> io::Result<()> {
-    if connection.is_autocommit() {
-        return Err(invalid_input(
-            "endpoint writes require a caller-owned transaction",
-        ));
-    }
-    Ok(())
-}
-fn text(row: &rusqlite::Row<'_>, column: usize, maximum: usize) -> io::Result<String> {
-    match row
-        .get_ref(column)
-        .map_err(|error| sqlite_error("cannot decode endpoint metadata value", error))?
-    {
-        ValueRef::Text(bytes) if bytes.len() <= maximum => std::str::from_utf8(bytes)
-            .map(str::to_owned)
-            .map_err(|_| corrupt()),
-        _ => Err(corrupt()),
-    }
-}
 fn protocol(value: &str) -> io::Result<Protocol> {
     match value {
         "http" => Ok(Protocol::Http),
@@ -612,29 +445,16 @@ fn valid_digest(value: &str) -> bool {
             .bytes()
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
-fn sql_revision(value: u64) -> io::Result<i64> {
-    i64::try_from(value)
-        .ok()
-        .filter(|n| *n > 0)
-        .ok_or_else(|| invalid_input("endpoint revision must be positive and fit SQLite"))
-}
-fn increment(value: u64) -> io::Result<u64> {
-    value
-        .checked_add(1)
-        .filter(|next| i64::try_from(*next).is_ok())
-        .ok_or_else(|| rejected(Error::RevisionConflict))
+fn increment(value: Revision) -> io::Result<Revision> {
+    value.next().map_err(|_| rejected(Error::RevisionConflict))
 }
 fn corrupt() -> io::Error {
     invalid_data("public endpoint metadata is malformed")
-}
-fn invalid_input(message: &'static str) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidInput, message)
 }
 fn rejected(error: Error) -> io::Error {
     io::Error::new(
         match error {
             Error::InvalidEndpoint => io::ErrorKind::InvalidInput,
-            Error::UpgradeRequired => io::ErrorKind::Unsupported,
             _ => io::ErrorKind::AlreadyExists,
         },
         error,

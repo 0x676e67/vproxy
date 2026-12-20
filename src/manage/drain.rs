@@ -1,78 +1,60 @@
 //! Process-local maintenance facts. A new process/runtime has a new namespace;
 //! old requests remain unknown rather than being replayed on replacement work.
 
+use crate::access::{Revision, revision::Counter};
+use crate::manage::{DrainRequestId, NodeId, RuntimeId};
 use std::{fmt, io};
 
 use serde::{Deserialize, Serialize};
 
-use super::{
-    maintenance::Ownership,
-    proxy, store,
-    views::{number, required_nullable},
-};
+use super::{proxy, store};
 
 /// A drain is separate from a saved pause. These assertions bind the explicit
 /// action to one runtime and its current paused policy, never a replacement.
-#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
+#[schema(as = ProxyRuntimeDrainRequest)]
 pub(super) struct Request {
-    pub(super) expected_node_id: String,
-    pub(super) expected_epoch: String,
-    pub(super) expected_revision: String,
-    pub(super) runtime_id: String,
-    pub(super) request_id: String,
-}
-
-impl Request {
-    pub(super) fn numbers(&self) -> io::Result<(u64, u64)> {
-        if !store::valid_id(&self.expected_node_id)
-            || !store::valid_id(&self.runtime_id)
-            || !store::valid_id(&self.request_id)
-        {
-            return Err(invalid_input());
-        }
-        Ok((
-            positive(&self.expected_epoch)?,
-            positive(&self.expected_revision)?,
-        ))
-    }
-}
-
-/// These states describe forwarding drivers, not worker destruction or receipt
-/// by a remote application. Long-lived tunnels can keep Draining indefinitely.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub(super) enum Phase {
-    Serving,
-    Draining,
-    Drained,
-    Interrupted,
-    Failed,
+    pub(super) expected_node_id: NodeId,
+    pub(super) expected_epoch: Revision,
+    pub(super) expected_revision: Revision,
+    pub(super) runtime_id: RuntimeId,
+    pub(super) request_id: DrainRequestId,
 }
 
 /// One runtime observation. A count is approximate admission ownership only;
 /// even zero cannot establish that HTTP/TLS/QUIC buffers have reached a peer.
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, Serialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
+#[schema(as = ProxyRuntimeState)]
 pub(super) struct Runtime {
-    pub(super) runtime_id: String,
-    pub(super) phase: Phase,
-    #[serde(deserialize_with = "required_nullable")]
+    pub(super) runtime_id: RuntimeId,
+    pub(super) phase: proxy::Phase,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    #[schema(required)]
     pub(super) request: Option<Request>,
-    #[serde(deserialize_with = "required_nullable")]
-    pub(super) active_operations: Option<String>,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    #[schema(required)]
+    pub(super) active_operations: Option<Counter>,
 }
 
 /// Current ownership and saved pause, independent of the optional actual
 /// runtime. A management-only node has no forwarding runtime to quiesce.
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, Serialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
+#[schema(as = ProxyRuntimeStatus)]
 pub(super) struct Status {
-    pub(super) node_id: String,
-    pub(super) ownership: Ownership,
-    pub(super) saved_revision: String,
+    pub(super) node_id: NodeId,
+    pub(super) ownership: store::Ownership,
+    pub(super) saved_revision: Revision,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    #[schema(required)]
+    pub(super) durable_applied_revision: Option<Revision>,
+    pub(super) running: bool,
     pub(super) saved_accepting: bool,
-    #[serde(deserialize_with = "required_nullable")]
+    pub(super) can_resume: bool,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    #[schema(required)]
     pub(super) runtime: Option<Runtime>,
 }
 
@@ -81,70 +63,62 @@ impl Status {
         saved: store::admission::Snapshot,
         view: Option<proxy::View>,
         active: Option<u64>,
+        running: bool,
+        can_resume: bool,
     ) -> Self {
         let runtime = view.map(|view| Runtime {
-            runtime_id: view.runtime_id.clone(),
-            phase: match view.phase {
-                proxy::Phase::Serving => Phase::Serving,
-                proxy::Phase::Draining => Phase::Draining,
-                proxy::Phase::Drained => Phase::Drained,
-                proxy::Phase::Interrupted => Phase::Interrupted,
-                proxy::Phase::Failed => Phase::Failed,
-            },
-            request: view.intent.map(|intent| Request {
-                expected_node_id: intent.node_id,
-                expected_epoch: intent.epoch.to_string(),
-                expected_revision: intent.revision.to_string(),
-                runtime_id: view.runtime_id,
-                request_id: intent.request_id,
-            }),
-            active_operations: active.map(|value| value.to_string()),
+            runtime_id: view.runtime_id,
+            phase: view.phase,
+            request: view.intent.map(|intent| intent.request),
+            active_operations: active.map(Counter),
         });
         Self {
             node_id: saved.node_id,
-            ownership: saved.ownership.into(),
-            saved_revision: saved.saved_revision.to_string(),
+            ownership: saved.ownership,
+            saved_revision: saved.saved_revision,
+            durable_applied_revision: saved.durable_applied_revision,
+            running,
             saved_accepting: saved.accepting,
+            can_resume: !saved.accepting && can_resume,
             runtime,
         }
     }
 
+    pub(super) fn matches(&self, runtime_id: &RuntimeId, request_id: &DrainRequestId) -> bool {
+        self.runtime.as_ref().is_some_and(|runtime| {
+            runtime.runtime_id == *runtime_id
+                && runtime
+                    .request
+                    .as_ref()
+                    .is_some_and(|request| request.request_id == *request_id)
+        })
+    }
+
     /// Validate node and namespace binding before a verified remote response is
     /// used. This is structural validation, never transport authentication.
-    pub(super) fn validate(&self, expected: &str) -> io::Result<()> {
-        let saved = positive(&self.saved_revision).map_err(|_| invalid_status())?;
-        let epoch = positive(&self.ownership.epoch).map_err(|_| invalid_status())?;
-        if !store::valid_id(expected)
-            || self.node_id != expected
+    pub(super) fn validate(&self, expected: &NodeId) -> io::Result<()> {
+        use proxy::Phase;
+        if self.node_id != *expected
             || self
-                .ownership
-                .controller_node_id
-                .as_deref()
-                .is_some_and(|id| !store::valid_id(id) || id == expected)
-            || number(&self.ownership.last_terminal_command).is_none_or(|v| v > i64::MAX as u64)
+                .durable_applied_revision
+                .is_some_and(|revision| revision > self.saved_revision)
+            || self.can_resume && self.saved_accepting
+            || self.ownership.controller_node_id.as_ref() == Some(expected)
         {
             return Err(invalid_status());
         }
         if let Some(runtime) = &self.runtime {
-            if !store::valid_id(&runtime.runtime_id)
-                || runtime.phase != Phase::Serving && self.saved_accepting
-                || runtime
-                    .active_operations
-                    .as_deref()
-                    .is_some_and(|value| number(value).is_none())
-            {
+            if runtime.phase != Phase::Serving && (self.saved_accepting || self.can_resume) {
                 return Err(invalid_status());
             }
             match (&runtime.phase, &runtime.request) {
                 (Phase::Serving, None) => {}
                 (Phase::Serving, Some(_)) | (_, None) => return Err(invalid_status()),
                 (_, Some(request)) => {
-                    let (original_epoch, revision) =
-                        request.numbers().map_err(|_| invalid_status())?;
-                    if request.expected_node_id != expected
+                    if request.expected_node_id != *expected
                         || request.runtime_id != runtime.runtime_id
-                        || original_epoch > epoch
-                        || revision > saved
+                        || request.expected_epoch > self.ownership.epoch
+                        || request.expected_revision > self.saved_revision
                     {
                         return Err(invalid_status());
                     }
@@ -186,18 +160,6 @@ impl fmt::Display for Error {
 }
 impl std::error::Error for Error {}
 
-fn positive(value: &str) -> io::Result<u64> {
-    number(value)
-        .filter(|value| *value != 0 && *value <= i64::MAX as u64)
-        .ok_or_else(invalid_input)
-}
-
-fn invalid_input() -> io::Error {
-    io::Error::new(
-        io::ErrorKind::InvalidInput,
-        "invalid proxy runtime assertion",
-    )
-}
 fn invalid_status() -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidData,

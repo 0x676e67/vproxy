@@ -5,6 +5,7 @@
 pub(super) mod config;
 pub(in crate::manage) mod inputs;
 
+use crate::manage::{NodeId, SnapshotId};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -25,7 +26,7 @@ const MAX_MANIFEST: usize = 64 * 1024;
 const MAX_ASSET: usize = 256 * 1024;
 const MAX_ASSETS: usize = 176;
 const MAX_TOTAL: usize = 40 * 1024 * 1024;
-const MANIFEST: &str = "manifest.json";
+const MANIFEST: &str = store::MANIFEST_NAME;
 
 /// Offline artifact operations. No branch constructs a server or issuer.
 #[derive(Subcommand)]
@@ -66,7 +67,6 @@ pub enum Command {
 struct Manifest {
     format_version: u8,
     platform: String,
-    snapshot_id: String,
     configuration_source: String,
     database: store::BackupManifest,
     configuration: Configuration,
@@ -85,17 +85,11 @@ struct Asset {
     sha256: String,
 }
 
-/// Secret bytes never derive Debug/Serialize and zeroize on early returns too.
-struct Payload {
-    record: Asset,
-    bytes: Zeroizing<Vec<u8>>,
-}
-
 /// Own the bounded asset set until the new database has been persistently
 /// quarantined. Early failures drop and zeroize all captured private bytes.
 #[derive(Default)]
 struct Capture {
-    files: BTreeMap<String, Payload>,
+    files: BTreeMap<String, Zeroizing<Vec<u8>>>,
     total: usize,
 }
 
@@ -115,12 +109,7 @@ impl Capture {
                 "snapshot asset inventory exceeds its bounds or repeats a name",
             ));
         }
-        let record = Asset {
-            name: name.into(),
-            bytes: bytes.len(),
-            sha256: hex(&bytes),
-        };
-        self.files.insert(name.into(), Payload { record, bytes });
+        self.files.insert(name.into(), bytes);
         self.total = total;
         Ok(())
     }
@@ -133,16 +122,20 @@ impl Capture {
     fn bytes(&self, name: &str) -> io::Result<&[u8]> {
         self.files
             .get(name)
-            .map(|file| file.bytes.as_slice())
+            .map(|file| file.as_slice())
             .ok_or_else(|| invalid("snapshot is missing a captured identity"))
     }
 
     fn write(self, directory: &Path) -> io::Result<Vec<Asset>> {
         files::create_directory(directory)?;
         let mut records = Vec::with_capacity(self.files.len());
-        for (_, file) in self.files {
-            files::write(directory, &file.record.name, &file.bytes)?;
-            records.push(file.record);
+        for (name, bytes) in self.files {
+            files::write(directory, &name, &bytes)?;
+            records.push(Asset {
+                name,
+                bytes: bytes.len(),
+                sha256: hex(&bytes),
+            });
         }
         Ok(records)
     }
@@ -152,19 +145,15 @@ impl Capture {
 /// and any key/account/order contents stay in the private package.
 #[derive(Debug, Serialize)]
 pub(super) struct Report {
-    node_id: String,
-    snapshot_id: String,
+    node_id: NodeId,
+    snapshot_id: SnapshotId,
     schema_version: u32,
     /// Logical database content only, not complete configuration or freshness.
-    /// Legacy identity archives report None and cannot supply this commitment.
-    database_content_sha256: Option<String>,
+    database_content_sha256: String,
     assets: usize,
     quarantined: bool,
     validation: &'static str,
     acme_cache_semantics: &'static str,
-    /// A binding checked locally, never a persistent freshness/activation permit.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    source_sequence: Option<String>,
 }
 
 pub(super) fn run(command: Command) -> io::Result<()> {
@@ -196,7 +185,7 @@ fn print_report(report: &impl Serialize) -> io::Result<()> {
 /// is not evidence that a running process uses the selected launch plan.
 #[derive(Debug, Serialize)]
 pub(super) struct ConfigurationReport {
-    node_id: String,
+    node_id: NodeId,
     data_dir: PathBuf,
     configuration: PathBuf,
     scope: &'static str,
@@ -263,19 +252,10 @@ fn create_from_configuration(
     }
     let author = Arc::new(store::lock(&source)?);
     let update = store::update_lock(&source)?;
-    let status = store::recovery::status(&source)?;
+    let (status, pin) = store::recovery::startup(&source)?;
     if status.node_id != configuration.expected_node_id {
         return Err(invalid(
             "snapshot source node ID does not match configuration",
-        ));
-    }
-    if status
-        .recovery
-        .as_ref()
-        .is_some_and(|record| record.phase != store::recovery::Phase::Ready)
-    {
-        return Err(invalid(
-            "pending recovery cannot be captured as a new identity snapshot",
         ));
     }
     let inputs::Prepared {
@@ -284,47 +264,39 @@ fn create_from_configuration(
         acme_cache,
         node_key_sha256,
     } = inputs::capture(&source, author.clone(), base, configuration)?;
-    if status
-        .recovery
-        .as_ref()
-        .is_some_and(|record| record.node_key_sha256 != node_key_sha256)
-    {
+    if pin.is_some_and(|pin| pin != node_key_sha256) {
         return Err(invalid(
             "captured node identity differs from its recovery pin",
         ));
     }
-    // The marker is persisted before copying SQL. Retained credentials and all
-    // private TLS material become a complete package only behind the SQL fence.
+    // Write private keys only after the database copy has been quarantined.
     files::create_directory(&output)?;
     let database = store::create_identity_snapshot(
-        &source,
-        &output.join("database"),
         &author,
         &update,
+        &output.join("database"),
         node_key_sha256,
     )?;
-    let record = store::recovery::status(&output.join("database"))?
-        .recovery
-        .ok_or_else(|| invalid("snapshot SQL fence is missing"))?;
     let assets = capture.write(&output.join("files"))?;
     let manifest = Manifest {
-        format_version: 1,
+        format_version: 2,
         platform: std::env::consts::OS.into(),
-        snapshot_id: record.id,
         configuration_source: "operator_declared".into(),
         database,
         configuration,
         acme_cache,
         assets,
     };
-    check_contents(&output, &manifest, Stage::Preparing)?;
+    check_entries(&output, ["database", "files"])?;
+    let report = check_contents(&output, &manifest)?;
+    manifest.database.check_files(&output.join("database"))?;
     let bytes = serde_json::to_vec_pretty(&manifest)
         .map_err(|_| io::Error::other("cannot encode private snapshot manifest"))?;
     if bytes.len() > MAX_MANIFEST {
         return Err(invalid("snapshot manifest exceeds its limit"));
     }
     files::write(&output, MANIFEST, &bytes)?;
-    verify(&output)
+    finish(&output, &bytes, report)
 }
 
 /// Verify exact private files and archived static configuration. Certificates
@@ -335,43 +307,9 @@ pub(super) fn verify(input: &Path) -> io::Result<Report> {
     let bytes = files::read(&input.join(MANIFEST), MAX_MANIFEST, true)?;
     let manifest: Manifest =
         serde_json::from_slice(&bytes).map_err(|_| invalid("invalid snapshot manifest"))?;
-    check_contents(input, &manifest, Stage::Complete)?;
-    if files::read(&input.join(MANIFEST), MAX_MANIFEST, true)?.as_slice() != bytes.as_slice() {
-        return Err(invalid("snapshot manifest changed while being verified"));
-    }
-    Ok(Report {
-        node_id: manifest.database.node_id,
-        snapshot_id: manifest.snapshot_id,
-        schema_version: manifest.database.schema_version,
-        database_content_sha256: manifest.database.database_content_sha256,
-        assets: manifest.assets.len(),
-        quarantined: true,
-        validation: "integrity_and_archived_static_configuration_not_activation",
-        acme_cache_semantics: if manifest.acme_cache.is_some() {
-            "preserved_for_separate_recovery_review"
-        } else {
-            "not_selected"
-        },
-        source_sequence: None,
-    })
-}
-
-#[derive(Clone, Copy, Eq, PartialEq)]
-enum Stage {
-    Preparing,
-    Complete,
-}
-
-fn check_contents(input: &Path, manifest: &Manifest, stage: Stage) -> io::Result<()> {
-    if !matches!(
-        (
-            manifest.format_version,
-            manifest.configuration.source.is_some()
-        ),
-        (1, false) | (2, true)
-    ) || manifest.configuration_source != "operator_declared"
+    if manifest.format_version != 2
+        || manifest.configuration_source != "operator_declared"
         || manifest.assets.len() > MAX_ASSETS
-        || !store::valid_id(&manifest.snapshot_id)
     {
         return Err(invalid("invalid snapshot format or identity"));
     }
@@ -383,41 +321,55 @@ fn check_contents(input: &Path, manifest: &Manifest, stage: Stage) -> io::Result
     }
     manifest.configuration.validate()?;
     let database = store::verify_backup(&input.join("database"))?;
-    if database != manifest.database || database.node_id != manifest.configuration.expected_node_id
-    {
+    if database != manifest.database {
         return Err(invalid(
             "snapshot database does not match its private manifest",
         ));
     }
-    let status = store::recovery::status(&input.join("database"))?;
-    let record = status
-        .recovery
-        .ok_or_else(|| invalid("identity snapshot is missing its SQL fence"))?;
-    if record.phase != store::recovery::Phase::PendingTakeover || record.id != manifest.snapshot_id
-    {
-        return Err(invalid("identity snapshot is not quarantined"));
+    let report = check_contents(input, &manifest)?;
+    finish(input, &bytes, report)
+}
+
+/// Publication and independent verification end with the same exact inventory
+/// and manifest bytes. No second SQL, TLS or asset decode is needed.
+fn finish(input: &Path, bytes: &[u8], report: Report) -> io::Result<Report> {
+    check_entries(input, ["database", "files", MANIFEST])?;
+    if files::read(&input.join(MANIFEST), MAX_MANIFEST, true)?.as_slice() != bytes {
+        return Err(invalid("snapshot manifest changed while being verified"));
     }
-    let expected_root = if stage != Stage::Preparing {
-        BTreeSet::from(["database", "files", MANIFEST])
-    } else {
-        BTreeSet::from(["database", "files"])
-    };
-    let mut root = BTreeSet::new();
-    for (index, entry) in fs::read_dir(input)?.enumerate() {
-        if index >= expected_root.len() {
-            return Err(invalid("snapshot contains too many root entries"));
+    Ok(report)
+}
+
+fn check_entries<'a>(directory: &Path, names: impl IntoIterator<Item = &'a str>) -> io::Result<()> {
+    let mut missing = names.into_iter().collect::<BTreeSet<_>>();
+    for entry in fs::read_dir(directory)? {
+        let name = entry?.file_name();
+        if !name.to_str().is_some_and(|name| missing.remove(name)) {
+            return Err(invalid("snapshot contains an unexpected file"));
         }
-        root.insert(
-            entry?
-                .file_name()
-                .into_string()
-                .map_err(|_| invalid("invalid snapshot filename"))?,
-        );
     }
-    if root.iter().map(String::as_str).collect::<BTreeSet<_>>() != expected_root {
-        return Err(invalid("snapshot contains unexpected root entries"));
+    if !missing.is_empty() {
+        return Err(invalid("snapshot is missing a required file"));
     }
-    files::check_directory(&input.join("files"), true)?;
+    Ok(())
+}
+
+fn check_contents(input: &Path, manifest: &Manifest) -> io::Result<Report> {
+    let store::BackupImage::Identity {
+        id,
+        node_key_sha256,
+        database_content_sha256,
+    } = &manifest.database.image
+    else {
+        return Err(invalid("a retained identity snapshot is required"));
+    };
+    if manifest.database.node_id != manifest.configuration.expected_node_id {
+        return Err(invalid(
+            "snapshot identity differs from its private manifest",
+        ));
+    }
+    let directory = input.join("files");
+    files::check_directory(&directory, true)?;
     let mut declared = BTreeSet::new();
     let mut total = 0_usize;
     for asset in &manifest.assets {
@@ -433,27 +385,10 @@ fn check_contents(input: &Path, manifest: &Manifest, stage: Stage) -> io::Result
         if total > MAX_TOTAL {
             return Err(invalid("snapshot assets exceed their total limit"));
         }
-        let bytes = files::read(&input.join("files").join(&asset.name), MAX_ASSET, true)?;
+        let bytes = files::read(&directory.join(&asset.name), MAX_ASSET, true)?;
         if bytes.len() != asset.bytes || hex(&bytes) != asset.sha256 {
             return Err(invalid("snapshot asset checksum differs"));
         }
-    }
-    let actual = fs::read_dir(input.join("files"))?
-        .enumerate()
-        .map(|(index, entry)| {
-            if index >= MAX_ASSETS {
-                return Err(invalid("snapshot contains too many asset entries"));
-            }
-            entry.and_then(|entry| {
-                entry
-                    .file_name()
-                    .into_string()
-                    .map_err(|_| invalid("invalid snapshot asset filename"))
-            })
-        })
-        .collect::<io::Result<BTreeSet<_>>>()?;
-    if actual.iter().map(String::as_str).collect::<BTreeSet<_>>() != declared {
-        return Err(invalid("snapshot asset set differs"));
     }
     let config = &manifest.configuration;
     let mut required = BTreeSet::from([
@@ -464,7 +399,7 @@ fn check_contents(input: &Path, manifest: &Manifest, stage: Stage) -> io::Result
     check_reference(&config.node.ca, "node-ca.pem")?;
     check_reference(&config.node.certificate, "node.pem")?;
     check_reference(&config.node.private_key, "node.key")?;
-    let at = database.created_at_unix_ms / 1000;
+    let at = manifest.database.created_at_unix_ms / 1000;
     let key = tls::archived_node_identity(
         &input.join(&config.node.ca),
         &input.join(&config.node.certificate),
@@ -472,7 +407,7 @@ fn check_contents(input: &Path, manifest: &Manifest, stage: Stage) -> io::Result
         &origin_name(&config.node.origin)?,
         at,
     )?;
-    if key != record.node_key_sha256 {
+    if key != *node_key_sha256 {
         return Err(invalid(
             "snapshot identity differs from its persistent key pin",
         ));
@@ -524,12 +459,30 @@ fn check_contents(input: &Path, manifest: &Manifest, stage: Stage) -> io::Result
         required.insert("health.json".into());
         super::api::check_health_configuration(&input.join(path))?;
     }
-    if required.iter().map(String::as_str).collect::<BTreeSet<_>>() != declared {
+    if !required
+        .iter()
+        .map(String::as_str)
+        .eq(declared.iter().copied())
+    {
         return Err(invalid(
             "snapshot configuration does not exactly cover its assets",
         ));
     }
-    Ok(())
+    check_entries(&directory, declared)?;
+    Ok(Report {
+        node_id: manifest.database.node_id.clone(),
+        snapshot_id: id.clone(),
+        schema_version: manifest.database.schema_version,
+        database_content_sha256: database_content_sha256.clone(),
+        assets: manifest.assets.len(),
+        quarantined: true,
+        validation: "integrity_and_archived_static_configuration_not_activation",
+        acme_cache_semantics: if manifest.acme_cache.is_some() {
+            "preserved_for_separate_recovery_review"
+        } else {
+            "not_selected"
+        },
+    })
 }
 
 fn check_reference(path: &Path, name: &str) -> io::Result<()> {
@@ -582,10 +535,7 @@ fn origin_name(origin: &str) -> io::Result<String> {
 }
 
 fn hex(bytes: &[u8]) -> String {
-    Sha256::digest(bytes)
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    store::encode_sha256(&Sha256::digest(bytes))
 }
 fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)

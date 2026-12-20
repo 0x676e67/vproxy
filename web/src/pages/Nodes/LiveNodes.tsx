@@ -1,3 +1,4 @@
+import { resourcesHref, scopeHref, trafficHref } from "../../routing/scope";
 import { PageContainer, ProCard } from "@ant-design/pro-components";
 import { Link } from "@umijs/max";
 import {
@@ -27,22 +28,24 @@ import {
   type ManagementClient,
   type NodeView,
 } from "../../api/client";
-import { errorMessage } from "../../api/messages";
+import { errorMessage, policyState } from "../../api/messages";
 import { canonicalId, targetFilter, type PolicyStatus } from "../../api/proxy";
-import { trafficHref } from "../../api/traffic";
+import { fieldRule } from "../../components/fieldRule";
 import {
-  deliveryAction,
-  resourcesHref,
-  usersHref,
-  type Owner,
+  TARGET_PAGE_SIZE,
+  type TargetState,
+  targetEligible,
+  policyOwner,
   type Target,
   type TargetPage,
 } from "../../api/targets";
+import { queries, schemas } from "../../api/contract";
 import { useManagement } from "../../auth/context";
-import type { Intent, Scope, Token } from "../../auth/node-changes";
-import ManagementGate from "../../components/ManagementGate";
+import type { Intent, Scope } from "../../auth/node-changes";
+import type { SessionWork } from "../../auth/session";
 import { useMessages } from "../../hooks/useMessages";
 import TargetForm from "./TargetForm";
+import CursorPager, { useCursorPages } from "../../components/CursorPager";
 import CapabilityButton from "../../components/Presets/Capability";
 import EndpointButton from "../../components/Connections/Endpoints";
 import NodeSetupGuide from "./NodeSetupGuide";
@@ -51,15 +54,38 @@ import NodeOperations from "./NodeOperations";
 import CertificateStatus from "./CertificateStatus";
 import MaintenanceStatus from "./MaintenanceStatus";
 import RuntimeStatus from "./RuntimeStatus";
-import CommandHistory from "./CommandHistory";
 import ChangeReview from "./ChangeReview";
 
-type Work<T = unknown> = (
+type ControlEdit = Extract<Intent, { kind: "owner" | "target" }>;
+const targetAction = {
+  active: "pause",
+  paused: "resume",
+  retired: "reactivate",
+} as const satisfies Record<TargetState, string>;
+
+type Confirmation =
+  | { action: "takeover"; expectedEpoch: string }
+  | { action: (typeof targetAction)[TargetState] | "retire"; target: Target };
+type Editor =
+  | { kind: "setup"; target: Target | null }
+  | { kind: "configure"; target: Target }
+  | { kind: "grant"; expectedEpoch: string }
+  | ({ kind: "confirm" } & Confirmation);
+
+async function readController(
   client: ManagementClient,
-  csrf: string,
   signal: AbortSignal,
-) => Promise<T>;
-function CurrentNodes() {
+  expectedNodeId?: string,
+) {
+  const node = await client.node(signal);
+  if (expectedNodeId !== undefined && node.node_id !== expectedNodeId)
+    throw new ApiError("format");
+  const policy = await client.policy(null, signal);
+  if (policy.node_id !== node.node_id) throw new ApiError("format");
+  return { node, policy };
+}
+
+export default function LiveNodes() {
   const { controller, state } = useManagement();
   const { t } = useMessages();
   const epoch = controller.generation();
@@ -69,14 +95,14 @@ function CurrentNodes() {
   const [view, setView] = useState<{
     node: NodeView | null;
     policy: PolicyStatus | null;
-    owner: Owner | null;
     targets: TargetPage | null;
     loading: boolean;
-  }>({ node: null, policy: null, owner: null, targets: null, loading: true });
+  }>({ node: null, policy: null, targets: null, loading: true });
   const [error, setError] = useState<ApiError | null>(null);
   const [busy, setBusy] = useState(false);
   const [includeRetired, setIncludeRetired] = useState(false);
-  const [cursors, setCursors] = useState<(string | undefined)[]>([undefined]);
+  const pages = useCursorPages();
+  const { reset } = pages;
   const [search, setSearch] = useState({
     epoch,
     draft: "",
@@ -86,43 +112,14 @@ function CurrentNodes() {
   // A changed session cannot send a prior administrator's filter/cursor before
   // the reset effect runs. Draft edits alone never request another page.
   const filter = search.epoch === epoch ? search.value : "";
-  const [form, setForm] = useState<{
-    target: Target | null;
-    epoch: number;
-    id: number;
-  } | null>(null);
-  const [setup, setSetup] = useState<{
-    target: Target | null;
-    epoch: number;
-    id: number;
-  } | null>(null);
-  const [grant, setGrant] = useState<{
-    expected: string;
-    epoch: number;
-    id: number;
-  } | null>(null);
-  const [confirmation, setConfirmation] = useState<{
-    title:
-      | "control.pause"
-      | "control.resume"
-      | "control.reactivate"
-      | "control.retire"
-      | "control.takeover";
-    detail:
-      | "control.pauseHint"
-      | "control.reactivateHint"
-      | "control.retireHint"
-      | "control.takeoverHint";
-    work: Work;
-    intent: Intent;
-    epoch: number;
-    id: number;
-  } | null>(null);
+  const [dialog, setDialog] = useState<
+    (Editor & { epoch: number; id: number }) | null
+  >(null);
+  const editor = dialog?.epoch === epoch && !state.busy ? dialog : null;
   const [grantForm] = Form.useForm();
   const read = useRef<AbortController | null>(null);
   const write = useRef<AbortController | null>(null);
-  const sequence = useRef(0);
-  const editor = useRef(0);
+  const editorId = useRef(0);
   const mounted = useRef(false);
   const lastNode = useRef<string | null>(null);
   const nodeId = view.node?.node_id ?? lastNode.current;
@@ -134,20 +131,18 @@ function CurrentNodes() {
         }
       : null;
   const change = scope ? changes.find(scope) : null;
+  const drains = scope ? changes.pendingDrains(scope) : [];
   const pendingTarget = change
     ? "targetId" in change.intent
       ? change.intent.targetId
       : null
     : undefined;
   const storageIssue = changes.issue();
-  function closeEditors() {
-    editor.current++;
-    setForm(null);
-    setSetup(null);
-    setGrant(null);
-    setConfirmation(null);
+  function closeEditor() {
+    editorId.current++;
+    setDialog(null);
   }
-  function beginEditor(): number | null {
+  function openEditor(selection: Editor) {
     if (
       !scope ||
       !mounted.current ||
@@ -160,11 +155,11 @@ function CurrentNodes() {
       write.current ||
       !changes.available(scope)
     )
-      return null;
-    closeEditors();
-    return editor.current;
+      return;
+    if (selection.kind === "grant") grantForm.resetFields();
+    setDialog({ ...selection, epoch, id: ++editorId.current });
   }
-  const cursor = search.epoch === epoch ? cursors.at(-1) : undefined;
+  const cursor = search.epoch === epoch ? pages.cursor : undefined;
   const refresh = useCallback(
     (preserveError = false) => {
       const session = state.session;
@@ -179,7 +174,6 @@ function CurrentNodes() {
       read.current?.abort();
       const request = new AbortController();
       read.current = request;
-      const id = ++sequence.current;
       if (!preserveError) {
         setError(null);
       }
@@ -188,28 +182,22 @@ function CurrentNodes() {
         .resource(
           session,
           async (client, _csrf, signal) => {
-            const node = await client.node(signal);
-            const policy = await client.policy(signal);
-            const owner = await client.owner(signal);
+            const { node, policy } = await readController(client, signal);
             const targets = await client.targets(
               {
                 after: cursor,
-                limit: 25,
+                limit: TARGET_PAGE_SIZE,
                 include_retired: includeRetired,
                 q: filter || undefined,
               },
               signal,
             );
-            return { node, policy, owner, targets };
+            return { node, policy, targets };
           },
           request.signal,
         )
         .then((result) => {
-          if (
-            !request.signal.aborted &&
-            id === sequence.current &&
-            epoch === controller.generation()
-          ) {
+          if (!request.signal.aborted && epoch === controller.generation()) {
             // A remounted page learns its node only after this read. Its ordinary
             // listing must not preserve an earlier precise review of a change.
             const prior = changes.find({
@@ -222,16 +210,11 @@ function CurrentNodes() {
           }
         })
         .catch((error) => {
-          if (
-            !request.signal.aborted &&
-            id === sequence.current &&
-            epoch === controller.generation()
-          ) {
+          if (!request.signal.aborted && epoch === controller.generation()) {
             setError(apiError(error));
             setView({
               node: null,
               policy: null,
-              owner: null,
               targets: null,
               loading: false,
             });
@@ -255,24 +238,23 @@ function CurrentNodes() {
   useEffect(() => {
     refresh();
     return () => {
-      sequence.current++;
       read.current?.abort();
     };
   }, [refresh]);
   useEffect(() => {
     mounted.current = true;
-    closeEditors();
+    closeEditor();
     setSearch({ epoch, draft: "", value: "", invalid: false });
-    setCursors([undefined]);
+    reset();
     return () => {
       mounted.current = false;
-      editor.current++;
+      editorId.current++;
       write.current?.abort();
     };
-  }, [epoch]);
+  }, [epoch, reset]);
   const runChange = async <T,>(
-    intent: Intent,
-    work: Work<T>,
+    intent: ControlEdit,
+    work: SessionWork<T>,
     id: number,
     external?: AbortSignal,
   ): Promise<T | undefined> => {
@@ -286,73 +268,36 @@ function CurrentNodes() {
       read.current ||
       write.current ||
       !mounted.current ||
-      id !== editor.current ||
+      id !== editorId.current ||
       epoch !== controller.generation() ||
       external?.aborted
     )
       return undefined;
     const request = new AbortController();
-    const cancel = () => request.abort();
-    external?.addEventListener("abort", cancel, { once: true });
+    const signal = external
+      ? AbortSignal.any([request.signal, external])
+      : request.signal;
     write.current = request;
     const current = () =>
       mounted.current &&
       write.current === request &&
-      !request.signal.aborted &&
-      !external?.aborted &&
       controller.generation() === epoch &&
-      controller.snapshot().session === session &&
-      !controller.snapshot().busy &&
-      editor.current === id &&
+      editorId.current === id &&
       lastNode.current === scope.nodeId;
-    let token: Token | null = null;
-    let admitted = false;
-    const cancelled = () => {
-      if (!token) return;
-      if (admitted) changes.fail(token, new ApiError("network"));
-      else changes.notStarted(token);
-    };
-    request.signal.addEventListener("abort", cancelled, { once: true });
     setBusy(true);
     setError(null);
     try {
-      token = await changes.begin(scope, intent, current);
-      if (!token) return undefined;
-      const active = token;
-      if (!current()) {
-        changes.notStarted(active);
-        return undefined;
-      }
-      const result = await controller.resource(
+      return await controller.submitNode(
         session,
-        async (client, csrf, signal) => {
-          admitted = true;
-          signal.addEventListener("abort", cancelled, { once: true });
-          try {
-            return await work(client, csrf, signal);
-          } catch (failure) {
-            changes.fail(active, apiError(failure));
-            throw failure;
-          } finally {
-            signal.removeEventListener("abort", cancelled);
-          }
-        },
-        request.signal,
+        { scope, intent, signal, current },
+        work,
       );
-      if (!current()) throw new DOMException("Aborted", "AbortError");
-      return changes.succeed(active) ? result : undefined;
     } catch (failure) {
-      // Unmount/check cancellation fences the response, not the server commit.
-      // Keep this non-secret note in the provider even if this page is gone.
-      if (token) {
-        if (admitted) changes.fail(token, apiError(failure));
-        else changes.notStarted(token);
-      }
+      // The journal owns the error for a dispatched write.
+      if (current() && !signal.aborted && !changes.find(scope))
+        setError(apiError(failure));
       return undefined;
     } finally {
-      external?.removeEventListener("abort", cancel);
-      request.signal.removeEventListener("abort", cancelled);
-      if (token) changes.release(token);
       if (write.current === request) {
         write.current = null;
         if (mounted.current) setBusy(false);
@@ -360,21 +305,53 @@ function CurrentNodes() {
     }
   };
   const mutate = async (
-    intent: Intent,
-    work: Work,
+    intent: ControlEdit,
+    work: SessionWork,
     id: number,
   ): Promise<boolean> => {
     const result = await runChange(intent, work, id);
     if (
       result === undefined ||
       !mounted.current ||
-      id !== editor.current ||
+      id !== editorId.current ||
       epoch !== controller.generation()
     )
       return false;
-    closeEditors();
+    closeEditor();
     refresh();
     return true;
+  };
+  const submitConfirmation = (proposal: Confirmation & { id: number }) => {
+    const { action, id } = proposal;
+    if (action === "takeover")
+      return mutate(
+        {
+          kind: "owner",
+          action,
+          controllerId: null,
+          expectedEpoch: proposal.expectedEpoch,
+        },
+        (client, csrf, signal) =>
+          client.setOwner(null, proposal.expectedEpoch, csrf, signal),
+        id,
+      );
+    const { target } = proposal;
+    const next =
+      action === "retire"
+        ? "retired"
+        : action === "pause"
+          ? "paused"
+          : "active";
+    return mutate(
+      {
+        kind: "target",
+        action,
+        targetId: target.node_id,
+        expectedRevision: target.revision,
+      },
+      (client, csrf, signal) => client.targetState(target, next, csrf, signal),
+      id,
+    );
   };
   const reviewCurrent = async () => {
     const session = state.session;
@@ -389,22 +366,23 @@ function CurrentNodes() {
       epoch !== controller.generation()
     )
       return;
-    closeEditors();
+    closeEditor();
     changes.invalidateObservation(change.token);
     const targetId =
       change.intent.kind === "target" ? change.intent.targetId : null;
     const request = new AbortController();
     read.current = request;
-    const id = ++sequence.current;
     setError(null);
     setView((current) => ({ ...current, loading: true }));
     try {
       const observation = await controller.resource(
         session,
         async (client, _csrf, signal) => {
-          const node = await client.node(signal);
-          if (node.node_id !== scope.nodeId) throw new ApiError("format");
-          const owner = await client.owner(signal);
+          const { node, policy } = await readController(
+            client,
+            signal,
+            scope.nodeId,
+          );
           let target: Target | null = null;
           if (targetId !== null) {
             try {
@@ -419,13 +397,18 @@ function CurrentNodes() {
                 throw error;
             }
           }
-          return { generation: epoch, owner, target, node };
+          return {
+            generation: epoch,
+            owner: policyOwner(policy),
+            policy,
+            target,
+            node,
+          };
         },
         request.signal,
       );
       if (
         !request.signal.aborted &&
-        id === sequence.current &&
         epoch === controller.generation() &&
         changes.find(scope)?.token === change.token
       ) {
@@ -433,7 +416,7 @@ function CurrentNodes() {
         setView((current) => ({
           ...current,
           node: observation.node,
-          owner: observation.owner,
+          policy: observation.policy,
           loading: false,
           targets:
             current.targets && targetId !== null
@@ -451,11 +434,7 @@ function CurrentNodes() {
         }));
       }
     } catch (failure) {
-      if (
-        !request.signal.aborted &&
-        id === sequence.current &&
-        epoch === controller.generation()
-      ) {
+      if (!request.signal.aborted && epoch === controller.generation()) {
         setError(apiError(failure));
         setView((current) => ({ ...current, loading: false }));
       }
@@ -479,7 +458,7 @@ function CurrentNodes() {
       return;
     const request = new AbortController();
     write.current = request;
-    const id = editor.current;
+    const id = editorId.current;
     const current = () =>
       mounted.current &&
       write.current === request &&
@@ -487,13 +466,13 @@ function CurrentNodes() {
       controller.generation() === epoch &&
       controller.snapshot().session === session &&
       !controller.snapshot().busy &&
-      editor.current === id &&
+      editorId.current === id &&
       lastNode.current === scope.nodeId;
     setBusy(true);
     try {
       if (await changes.continue(change.token, epoch, current)) {
         if (!current()) return;
-        closeEditors();
+        closeEditor();
         setError(null);
       }
     } finally {
@@ -511,6 +490,33 @@ function CurrentNodes() {
     !view.node ||
     !scope ||
     !changes.available(scope);
+  function searchTargets(value: string, retired = includeRetired) {
+    if (
+      readDisabled ||
+      read.current ||
+      write.current ||
+      epoch !== controller.generation()
+    )
+      return;
+    let query: string;
+    try {
+      query = targetFilter(value);
+    } catch {
+      setSearch({
+        epoch,
+        value: filter,
+        draft: value,
+        invalid: true,
+      });
+      return;
+    }
+    closeEditor();
+    setIncludeRetired(retired);
+    setSearch({ epoch, value: query, draft: query, invalid: false });
+    reset();
+    if (query === filter && pages.page === 1 && retired === includeRetired)
+      refresh();
+  }
   const notice = change?.error ? (
     <Alert
       type="error"
@@ -523,7 +529,7 @@ function CurrentNodes() {
       )}
     />
   ) : null;
-  const owner = view.owner;
+  const owner = view.policy && policyOwner(view.policy);
   return (
     <PageContainer
       className="management-page"
@@ -541,10 +547,7 @@ function CurrentNodes() {
           <Button
             type="primary"
             disabled={disabled || !view.node}
-            onClick={() => {
-              const id = beginEditor();
-              if (id !== null) setSetup({ target: null, epoch, id });
-            }}
+            onClick={() => openEditor({ kind: "setup", target: null })}
           >
             {t("setup.title")}
           </Button>
@@ -571,20 +574,30 @@ function CurrentNodes() {
             action={<Link to="/service">{t("service.inspect")}</Link>}
           />
         )}
-        {(change?.intent.kind === "maintenance" ||
-          change?.intent.kind === "runtime-drain") && (
+        {drains.length > 0 && (
           <Alert
             type="warning"
             showIcon
-            title={t(
-              change.intent.kind === "runtime-drain"
-                ? "runtime.retained"
-                : "maintenance.retained",
-            )}
+            title={t("runtime.retained")}
             description={
-              <Typography.Text className="managed-identifier">
-                {change.intent.targetId ?? change.scope.nodeId}
-              </Typography.Text>
+              <Space wrap>
+                {drains.map((peer) =>
+                  peer === null ? (
+                    <Typography.Text key="local" className="managed-identifier">
+                      {nodeId}
+                    </Typography.Text>
+                  ) : (
+                    <Button
+                      key={peer}
+                      disabled={readDisabled}
+                      onClick={() => searchTargets(peer, true)}
+                    >
+                      {t("runtime.locate")}{" "}
+                      <span className="managed-identifier">{peer}</span>
+                    </Button>
+                  ),
+                )}
+              </Space>
             }
           />
         )}
@@ -635,7 +648,7 @@ function CurrentNodes() {
               title={t("node.local")}
               variant="outlined"
             >
-              <FirstUse policy={null} owner={null} unavailable />
+              <FirstUse policy={null} unavailable />
             </ProCard>
           )}
           {view.node && (
@@ -661,18 +674,7 @@ function CurrentNodes() {
                     {
                       key: "runtime",
                       label: t("users.proxyState"),
-                      children: view.policy
-                        ? t(
-                            view.policy.proxy_running
-                              ? view.policy.applied_revision === null
-                                ? "users.degraded"
-                                : view.policy.applied_revision ===
-                                    view.policy.saved_revision
-                                  ? "users.running"
-                                  : "users.pending"
-                              : "users.apiOnly",
-                          )
-                        : "—",
+                      children: view.policy ? t(policyState(view.policy)) : "—",
                     },
                     {
                       key: "server-ip",
@@ -695,13 +697,12 @@ function CurrentNodes() {
                   />
                   <Link to="/users">{t("control.manageUsers")}</Link>
                   <Link to={resourcesHref()}>{t("control.manageIps")}</Link>
-                  <Link to={trafficHref({ kind: "node", id: null })}>
+                  <Link to={trafficHref({ kind: "node" })}>
                     {t("traffic.open")}
                   </Link>
                 </div>
                 <FirstUse
                   policy={view.policy}
-                  owner={owner}
                   unavailable={disabled || !!error}
                 />
                 <NodeOperations
@@ -813,16 +814,13 @@ function CurrentNodes() {
                             <Space wrap>
                               <Button
                                 disabled={disabled || !owner}
-                                onClick={() => {
-                                  const id = beginEditor();
-                                  if (id === null || !owner) return;
-                                  grantForm.resetFields();
-                                  setGrant({
-                                    expected: owner.epoch,
-                                    epoch,
-                                    id,
-                                  });
-                                }}
+                                onClick={() =>
+                                  owner &&
+                                  openEditor({
+                                    kind: "grant",
+                                    expectedEpoch: owner.epoch,
+                                  })
+                                }
                               >
                                 {t("control.grant")}
                               </Button>
@@ -831,29 +829,14 @@ function CurrentNodes() {
                                 disabled={
                                   disabled || !owner?.controller_node_id
                                 }
-                                onClick={() => {
-                                  const id = beginEditor();
-                                  if (id === null || !owner) return;
-                                  setConfirmation({
-                                    title: "control.takeover",
-                                    detail: "control.takeoverHint",
-                                    epoch,
-                                    id,
-                                    intent: {
-                                      kind: "owner",
-                                      action: "takeover",
-                                      controllerId: null,
-                                      expectedEpoch: owner.epoch,
-                                    },
-                                    work: (client, csrf, signal) =>
-                                      client.setOwner(
-                                        null,
-                                        owner.epoch,
-                                        csrf,
-                                        signal,
-                                      ),
-                                  });
-                                }}
+                                onClick={() =>
+                                  owner &&
+                                  openEditor({
+                                    kind: "confirm",
+                                    action: "takeover",
+                                    expectedEpoch: owner.epoch,
+                                  })
+                                }
                               >
                                 {t("control.takeover")}
                               </Button>
@@ -881,7 +864,7 @@ function CurrentNodes() {
             placeholder={t("control.searchNodes")}
             enterButton={t("users.searchSubmit")}
             allowClear
-            maxLength={256}
+            maxLength={queries["/targets"].q.maxLength}
             value={search.epoch === epoch ? search.draft : ""}
             disabled={readDisabled}
             status={
@@ -898,38 +881,14 @@ function CurrentNodes() {
                 invalid: false,
               }));
             }}
-            onSearch={(value) => {
-              if (
-                readDisabled ||
-                read.current ||
-                write.current ||
-                epoch !== controller.generation()
-              )
-                return;
-              let query: string;
-              try {
-                query = targetFilter(value);
-              } catch {
-                setSearch({
-                  epoch,
-                  value: filter,
-                  draft: value,
-                  invalid: true,
-                });
-                return;
-              }
-              closeEditors();
-              setSearch({ epoch, value: query, draft: query, invalid: false });
-              setCursors([undefined]);
-              if (query === filter && cursors.length === 1) refresh();
-            }}
+            onSearch={(value) => searchTargets(value)}
           />
           <Checkbox
             checked={includeRetired}
             disabled={readDisabled}
             onChange={(event) => {
               setIncludeRetired(event.target.checked);
-              setCursors([undefined]);
+              reset();
             }}
           >
             {t("control.includeRetired")}
@@ -954,11 +913,7 @@ function CurrentNodes() {
                   {t(
                     target.rollback_detected
                       ? "control.rollback"
-                      : target.retired
-                        ? "control.retired"
-                        : target.active
-                          ? "control.configured"
-                          : "control.paused",
+                      : `control.${target.state}`,
                   )}
                 </Tag>
               }
@@ -994,23 +949,24 @@ function CurrentNodes() {
                   <EndpointButton
                     peer={target.node_id}
                     nodeId={target.node_id}
-                    disabled={disabled || !target.active || target.retired}
+                    disabled={disabled || !targetEligible(target)}
                   />
-                  <Link to={usersHref(target.node_id)}>
+                  <Link to={scopeHref("/users", target.node_id)}>
                     {t("control.manageUsers")}
                   </Link>
                   <Link to={resourcesHref(target.node_id)}>
                     {t("control.manageIps")}
                   </Link>
-                  <Link
-                    to={trafficHref({ kind: "node", id: null }, target.node_id)}
-                  >
+                  <Link to={trafficHref({ kind: "node" }, target.node_id)}>
                     {t("traffic.open")}
                   </Link>
                 </div>
                 <NodeOperations
                   identity={`${epoch}:${target.node_id}`}
-                  pending={pendingTarget === target.node_id}
+                  pending={
+                    pendingTarget === target.node_id ||
+                    drains.includes(target.node_id)
+                  }
                 >
                   <Typography.Text type="secondary">
                     {t("control.egressHint")}
@@ -1031,13 +987,6 @@ function CurrentNodes() {
                       unavailable={
                         busy || state.busy || view.loading || !!error
                       }
-                    />
-                  )}
-                  {view.node && (
-                    <CommandHistory
-                      localNodeId={view.node.node_id}
-                      targetId={target.node_id}
-                      disabled={busy || state.busy || view.loading}
                     />
                   )}
                   <Collapse
@@ -1068,13 +1017,13 @@ function CurrentNodes() {
                                 {
                                   key: "epoch",
                                   label: t("control.observedEpoch"),
-                                  children: target.observed_epoch ?? "—",
+                                  children: target.observed?.epoch ?? "—",
                                 },
                                 {
                                   key: "policy",
                                   label: t("control.observedPolicy"),
                                   children:
-                                    target.observed_policy_revision ?? "—",
+                                    target.observed?.policy_revision ?? "—",
                                 },
                               ]}
                             />
@@ -1082,87 +1031,42 @@ function CurrentNodes() {
                             <Space wrap>
                               <Button
                                 disabled={disabled || !view.node}
-                                onClick={() => {
-                                  const id = beginEditor();
-                                  if (id !== null)
-                                    setSetup({ target, epoch, id });
-                                }}
+                                onClick={() =>
+                                  openEditor({ kind: "setup", target })
+                                }
                               >
                                 {t("setup.continue")}
                               </Button>
                               <Button
                                 disabled={disabled}
-                                onClick={() => {
-                                  const id = beginEditor();
-                                  if (id !== null)
-                                    setForm({ target, epoch, id });
-                                }}
+                                onClick={() =>
+                                  openEditor({ kind: "configure", target })
+                                }
                               >
                                 {t("control.editTarget")}
                               </Button>
-                              <Button
-                                disabled={disabled}
-                                onClick={() => {
-                                  const id = beginEditor();
-                                  if (id === null) return;
-                                  setConfirmation({
-                                    epoch,
-                                    id,
-                                    intent: {
-                                      kind: "target",
-                                      action: deliveryAction(target),
-                                      targetId: target.node_id,
-                                      expectedRevision: target.revision,
-                                    },
-                                    title: `control.${deliveryAction(target)}`,
-                                    detail: target.retired
-                                      ? "control.reactivateHint"
-                                      : "control.pauseHint",
-                                    work: (client, csrf, signal) =>
-                                      client.targetState(
-                                        target.node_id,
-                                        target.revision,
-                                        !target.active,
-                                        false,
-                                        csrf,
-                                        signal,
-                                      ),
-                                  });
-                                }}
-                              >
-                                {t(`control.${deliveryAction(target)}`)}
-                              </Button>
-                              <Button
-                                danger
-                                disabled={disabled || target.retired}
-                                onClick={() => {
-                                  const id = beginEditor();
-                                  if (id === null) return;
-                                  setConfirmation({
-                                    epoch,
-                                    id,
-                                    intent: {
-                                      kind: "target",
-                                      action: "retire",
-                                      targetId: target.node_id,
-                                      expectedRevision: target.revision,
-                                    },
-                                    title: "control.retire",
-                                    detail: "control.retireHint",
-                                    work: (client, csrf, signal) =>
-                                      client.targetState(
-                                        target.node_id,
-                                        target.revision,
-                                        false,
-                                        true,
-                                        csrf,
-                                        signal,
-                                      ),
-                                  });
-                                }}
-                              >
-                                {t("control.retire")}
-                              </Button>
+                              {(
+                                [targetAction[target.state], "retire"] as const
+                              ).map((action) => (
+                                <Button
+                                  key={action}
+                                  danger={action === "retire"}
+                                  disabled={
+                                    disabled ||
+                                    (action === "retire" &&
+                                      target.state === "retired")
+                                  }
+                                  onClick={() =>
+                                    openEditor({
+                                      kind: "confirm",
+                                      action,
+                                      target,
+                                    })
+                                  }
+                                >
+                                  {t(`control.${action}`)}
+                                </Button>
+                              ))}
                               <CapabilityButton
                                 peer={target.node_id}
                                 disabled={disabled}
@@ -1184,31 +1088,17 @@ function CurrentNodes() {
             description={t("control.searchEmpty")}
           />
         )}
-        <Space wrap>
-          <Button
-            disabled={readDisabled || cursors.length <= 1}
-            onClick={() => setCursors((value) => value.slice(0, -1))}
-          >
-            {t("users.previous")}
-          </Button>
-          <Typography.Text>
-            {t("users.page", { page: cursors.length })}
-          </Typography.Text>
-          <Button
-            disabled={readDisabled || !view.targets?.next_cursor}
-            onClick={() =>
-              setCursors((value) => [...value, view.targets!.next_cursor!])
-            }
-          >
-            {t("users.next")}
-          </Button>
-        </Space>
+        <CursorPager
+          pages={pages}
+          next={view.targets?.next_cursor}
+          disabled={readDisabled}
+        />
       </Space>
-      {setup && setup.epoch === epoch && !state.busy && view.node && (
+      {editor?.kind === "setup" && view.node && (
         <NodeSetupGuide
-          key={`${epoch}:${view.node.node_id}:${setup.target?.node_id ?? "new"}:${setup.target?.revision ?? "new"}`}
+          key={`${view.node.node_id}:${editor.id}`}
           node={view.node}
-          target={setup.target}
+          target={editor.target}
           controllerAvailable={view.targets?.controller_available ?? false}
           register={(value, signal) =>
             runChange(
@@ -1218,73 +1108,55 @@ function CurrentNodes() {
                 targetId: value.node_id,
                 expectedRevision: null,
               },
-              async (client, csrf, request) => {
-                const target = await client.configureTarget(
-                  value.node_id,
-                  value.origin,
-                  value.active,
-                  null,
-                  csrf,
-                  request,
-                  value.server_ip,
-                );
-                if (
-                  target.origin !== value.origin ||
-                  target.active !== value.active ||
-                  target.retired
-                )
-                  throw new ApiError("format");
-                return target;
-              },
-              setup.id,
+              (client, csrf, request) =>
+                client.configureTarget(value, null, csrf, request),
+              editor.id,
               signal,
             )
           }
-          close={closeEditors}
+          close={closeEditor}
           registered={() => refresh()}
         />
       )}
-      {form && form.epoch === epoch && !state.busy && (
+      {editor?.kind === "configure" && (
         <TargetForm
-          target={form.target}
+          key={editor.id}
+          target={editor.target}
           busy={busy}
           blocked={!!change}
           notice={notice}
-          close={() => !busy && closeEditors()}
+          close={() => !busy && closeEditor()}
           submit={(value) =>
             mutate(
               {
                 kind: "target",
-                action: form.target ? "configure" : "register",
+                action: "configure",
                 targetId: value.node_id,
-                expectedRevision: form.target?.revision ?? null,
+                expectedRevision: editor.target.revision,
               },
               (client, csrf, signal) =>
                 client.configureTarget(
-                  value.node_id,
-                  value.origin,
-                  value.active,
-                  form.target?.revision ?? null,
+                  value,
+                  editor.target.revision,
                   csrf,
                   signal,
-                  value.server_ip,
                 ),
-              form.id,
+              editor.id,
             )
           }
         />
       )}
-      {grant && grant.epoch === epoch && !state.busy && (
+      {editor?.kind === "grant" && (
         <Modal
           open
-          maskClosable={false}
+          mask={{ closable: false }}
           title={t("control.grant")}
           okText={t("users.confirm")}
           cancelText={t("users.cancel")}
           confirmLoading={busy}
           okButtonProps={{ disabled: !!change }}
           closable={!busy}
-          onCancel={() => !busy && closeEditors()}
+          onCancel={() => !busy && closeEditor()}
           onOk={() => grantForm.submit()}
           destroyOnHidden
         >
@@ -1301,62 +1173,50 @@ function CurrentNodes() {
                   kind: "owner",
                   action: "grant",
                   controllerId: controller_node_id,
-                  expectedEpoch: grant.expected,
+                  expectedEpoch: editor.expectedEpoch,
                 },
                 (client, csrf, signal) =>
                   client.setOwner(
                     controller_node_id,
-                    grant.expected,
+                    editor.expectedEpoch,
                     csrf,
                     signal,
                   ),
-                grant.id,
+                editor.id,
               )
             }
           >
             <Form.Item
               name="controller_node_id"
               label={t("control.nodeId")}
-              rules={[
-                {
-                  validator: (_, value) =>
-                    canonicalId(value)
-                      ? Promise.resolve()
-                      : Promise.reject(new Error(t("control.idRule"))),
-                },
-              ]}
+              rules={[fieldRule(canonicalId, t("control.idRule"))]}
             >
-              <Input maxLength={22} autoComplete="off" />
+              <Input maxLength={schemas.Id.maxLength} autoComplete="off" />
             </Form.Item>
           </Form>
         </Modal>
       )}
-      {confirmation && confirmation.epoch === epoch && !state.busy && (
+      {editor?.kind === "confirm" && (
         <Modal
           open
-          maskClosable={false}
-          title={t(confirmation.title)}
+          mask={{ closable: false }}
+          title={t(`control.${editor.action}`)}
           okText={t("users.confirm")}
           cancelText={t("users.cancel")}
           confirmLoading={busy}
           okButtonProps={{ disabled: !!change }}
           closable={!busy}
-          onCancel={() => !busy && closeEditors()}
-          onOk={() =>
-            void mutate(confirmation.intent, confirmation.work, confirmation.id)
-          }
+          onCancel={() => !busy && closeEditor()}
+          onOk={() => void submitConfirmation(editor)}
         >
           {notice}
-          <Typography.Paragraph>{t(confirmation.detail)}</Typography.Paragraph>
+          <Typography.Paragraph>
+            {t(
+              `control.${editor.action === "resume" ? "pause" : editor.action}Hint`,
+            )}
+          </Typography.Paragraph>
         </Modal>
       )}
     </PageContainer>
-  );
-}
-export default function LiveNodes() {
-  return (
-    <ManagementGate>
-      <CurrentNodes />
-    </ManagementGate>
   );
 }

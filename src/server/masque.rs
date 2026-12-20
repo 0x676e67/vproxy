@@ -1429,7 +1429,9 @@ mod cancellation_tests {
                     if let Some(reader) = &_managed {
                         let mut disabled = crate::access::tests::routed_policy(2, 1);
                         disabled.users[0].active = false;
-                        reader.publish(disabled).unwrap();
+                        reader
+                            .publish(crate::access::compile(disabled).unwrap())
+                            .unwrap();
                         let mut denied = sender
                             .send_request(
                                 Request::get("https://localhost/probe")
@@ -1445,7 +1447,10 @@ mod cancellation_tests {
                         );
                         denied.finish().await.unwrap();
                         reader
-                            .publish(crate::access::tests::routed_policy(3, 1))
+                            .publish(
+                                crate::access::compile(crate::access::tests::routed_policy(3, 1))
+                                    .unwrap(),
+                            )
                             .unwrap();
                     }
                 }
@@ -1789,10 +1794,7 @@ mod traffic_tests {
     //! UDP/QUIC relay. They do not call a counter directly or replace the handler.
     use std::{future::poll_fn, net::SocketAddr, sync::Arc, time::Duration};
 
-    use base64::{
-        Engine as _,
-        engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
-    };
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
     use bytes::{Buf, Bytes, BytesMut};
     use h3::{
         error::Code,
@@ -1834,14 +1836,14 @@ mod traffic_tests {
             let mut policy = access::tests::policy(1, 1);
             if users == 2 {
                 let mut user = policy.users[0].clone();
-                user.id = URL_SAFE_NO_PAD.encode([8; 16]);
-                user.name = "Other managed MASQUE user".into();
+                user.id = access::Id::from_bytes([8; 16]);
+                user.name = "Other managed MASQUE user".parse().unwrap();
                 let mut credential = policy.credentials[0].clone();
-                credential.id = URL_SAFE_NO_PAD.encode([9; 16]);
-                credential.user_id = user.id.clone();
-                credential.login = "vp2_09090909090909090909090909090909".into();
+                credential.metadata.id = access::Id::from_bytes([9; 16]);
+                credential.metadata.user_id = user.id.clone();
+                credential.metadata.login = "vp2_09090909090909090909090909090909".into();
                 credential.secret_digest =
-                    access::digest_secret(&credential.id, &access::tests::secret());
+                    access::digest_secret(&credential.metadata.id, &access::tests::secret());
                 policy
                     .routing
                     .permissions
@@ -1923,16 +1925,9 @@ mod traffic_tests {
         }
 
         fn value(&self, user: usize) -> Snapshot {
-            let expected = if user == 0 {
-                URL_SAFE_NO_PAD.encode([2; 16])
-            } else {
-                URL_SAFE_NO_PAD.encode([9; 16])
-            };
-            let expected_user = if user == 0 {
-                URL_SAFE_NO_PAD.encode([1; 16])
-            } else {
-                URL_SAFE_NO_PAD.encode([8; 16])
-            };
+            let (user, credential) = if user == 0 { (1, 2) } else { (8, 9) };
+            let expected = crate::access::Id::from_bytes([credential; 16]);
+            let expected_user = crate::access::Id::from_bytes([user; 16]);
             let values = self.reader.traffic_registry().snapshot().unwrap();
             for value in &values {
                 if value.protocol != crate::access::traffic::Protocol::Masque {
@@ -1949,11 +1944,11 @@ mod traffic_tests {
             let value = values
                 .iter()
                 .find(|value| {
-                    value.credential_id.as_ref() == expected
+                    value.credential_id == expected
                         && value.protocol == crate::access::traffic::Protocol::Masque
                 })
                 .unwrap();
-            assert_eq!(value.user_id.as_ref(), expected_user);
+            assert_eq!(value.user_id, expected_user);
             value.value
         }
 

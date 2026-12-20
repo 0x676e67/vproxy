@@ -1,12 +1,6 @@
 // @vitest-environment jsdom
-import {
-  cleanup,
-  fireEvent,
-  render,
-  screen,
-  within,
-} from "@testing-library/react";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { fireEvent, render, screen, within } from "@testing-library/react";
+import { beforeEach, expect, it, vi } from "vitest";
 import { ConsoleThemeProvider, THEME_STORAGE_KEY } from "../../theme";
 import en from "../../locales/en-US";
 import zh from "../../locales/zh-CN";
@@ -29,22 +23,9 @@ vi.mock("../../hooks/useMessages", () => ({
 }));
 beforeEach(() => {
   fixture.setLocale.mockReset();
-  window.localStorage.clear();
-  vi.stubGlobal(
-    "ResizeObserver",
-    class {
-      observe() {}
-      unobserve() {}
-      disconnect() {}
-    },
-  );
-});
-afterEach(() => {
-  cleanup();
-  vi.unstubAllGlobals();
 });
 
-it("orders desktop tools as project, theme and language without an overflow trigger", () => {
+it("exposes the public project safely alongside desktop theme and language controls", () => {
   fixture.locale = "en-US";
   render(
     <ConsoleThemeProvider>
@@ -62,6 +43,10 @@ it("orders desktop tools as project, theme and language without an overflow trig
     "Interface language: English",
   ]);
   expect(screen.queryByRole("button", { name: "Tools" })).toBeNull();
+  const link = within(group).getByRole("link", { name: "GitHub repository" });
+  expect(link.getAttribute("href")).toBe("https://github.com/0x676e67/vproxy");
+  expect(link.getAttribute("target")).toBe("_blank");
+  expect(link.getAttribute("rel")).toBe("noopener noreferrer");
 });
 
 it.each(["en-US", "zh-CN"])(
@@ -82,13 +67,11 @@ it.each(["en-US", "zh-CN"])(
       screen.getByRole("button", { name: messages["app.tools"] }),
     );
     let menu = await screen.findByRole("menu", { name: messages["app.tools"] });
-    const project = within(menu).getByRole("link", {
-      name: messages["app.projectRepository"],
-    });
-    expect(project.getAttribute("href")).toBe(
-      "https://github.com/0x676e67/vproxy",
-    );
-    expect(project.getAttribute("rel")).toBe("noopener noreferrer");
+    expect(
+      within(menu).getByRole("link", {
+        name: messages["app.projectRepository"],
+      }),
+    ).toBeTruthy();
     expect(within(menu).queryByRole("button")).toBeNull();
     fireEvent.click(
       within(menu).getByRole("menuitem", { name: messages["theme.dark"] }),

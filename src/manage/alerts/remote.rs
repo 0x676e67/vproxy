@@ -3,53 +3,12 @@
 
 use super::*;
 use crate::manage::{
-    observations,
+    observations::{self, Failure},
     store::alerts::{Target, history::Binding},
 };
 
-const SELF_CODES: &[&str] = &[
-    "egress_address_unavailable",
-    "egress_connection_refused",
-    "egress_timed_out",
-    "egress_permission_denied",
-    "egress_network_unreachable",
-    "egress_failed",
-    "egress_family_mismatch",
-    "health_catalog_unavailable",
-    "health_catalog_stale",
-    "https_identity_unavailable",
-    "https_identity_expiring",
-    "https_identity_expired",
-    "https_identity_not_yet_valid",
-    "https_identity_metadata_unavailable",
-    "acme_attempt_unavailable",
-    "acme_review_required",
-    "acme_worker_stopped",
-    "node_tls_identity_unavailable",
-    "node_tls_identity_expiring",
-    "node_tls_identity_expired",
-    "node_tls_identity_not_yet_valid",
-    "node_tls_identity_metadata_unavailable",
-    "proxy_tls_identity_unavailable",
-    "proxy_tls_identity_expiring",
-    "proxy_tls_identity_expired",
-    "proxy_tls_identity_not_yet_valid",
-    "proxy_tls_identity_metadata_unavailable",
-    "proxy_not_running",
-    "policy_publication_unavailable",
-    "policy_not_applied",
-    "proxy_drain_failed",
-    "proxy_drain_interrupted",
-    "traffic_checkpoint_failed",
-    "traffic_checkpoint_stale",
-    "traffic_loss_possible",
-    "traffic_history_gap",
-    "traffic_time_uncertain",
-];
-
 impl Runner {
-    /// Enable only after startup has required schema22 and the configured node
-    /// controller. Existing/legacy monitors keep their original behavior.
+    /// Called once when the node controller supplies a remote observer.
     pub(in crate::manage) fn enable_remote_observation(&mut self, handle: observations::Handle) {
         self.observations = Some(handle);
         self.shared
@@ -76,7 +35,7 @@ impl Runner {
         let sources = snapshot
             .sources
             .iter()
-            .map(|source| (source.peer_id.as_str(), source))
+            .map(|source| (&source.peer_id, source))
             .collect::<BTreeMap<_, _>>();
         frame.complete.insert(Kind::RemoteObservation);
         for target in targets {
@@ -88,51 +47,39 @@ impl Runner {
                 peer_id: target.id.clone(),
                 target_revision: target.revision,
                 authorization_revision: target.authorization_revision,
-                active: target.active,
-                retired: target.retired,
+                state: target.state,
                 rollback: target.rollback,
                 peer_active: target.peer_active,
             });
-            if !target.active || target.retired || !target.peer_active {
+            if !target.state.is_active() || !target.peer_active {
                 frame.remote_complete.insert(target.id.clone());
                 continue;
             }
-            let source = sources.get(target.id.as_str()).copied();
-            let mut failure = source.and_then(|source| source.failure);
+            let source = sources.get(&target.id).copied();
             let observation = source.and_then(|source| source.observation.as_deref());
-            if target.rollback
+            let sample = if target.rollback
                 || source.is_some_and(|source| source.target_revision != target.revision)
                 || observation.is_some_and(|observation| {
                     observation.proof.target_revision != target.revision
                         || observation.proof.authorization.authorization_revision
                             != target.authorization_revision
                         || observation.proof.authorization.node_id != target.id
-                })
-            {
-                failure = Some(observations::Failure::Changed);
-            }
-            if failure.is_none() {
-                failure = match observation {
-                    None => Some(observations::Failure::Pending),
-                    Some(observation) if observation.collection_error => {
-                        Some(observations::Failure::Incomplete)
-                    }
-                    Some(observation) if !observation.complete(now.into_std()) => {
-                        Some(if observation.dropped != 0 {
-                            observations::Failure::Incomplete
-                        } else {
-                            observations::Failure::Stale
-                        })
-                    }
-                    Some(_) => None,
-                };
-                if failure.is_none() && observation.is_some_and(|value| value.dropped != 0) {
-                    failure = Some(observations::Failure::Incomplete);
-                }
-            }
+                }) {
+                Err(Failure::Changed)
+            } else {
+                source
+                    .ok_or(Failure::Pending)
+                    .and_then(|source| source.sample(now.into_std()))
+            };
+            // A gap in retained history still permits importing fresh active evidence.
+            let failure = match sample {
+                Err(reason) => Some(reason),
+                Ok(value) if value.dropped != 0 => Some(Failure::Incomplete),
+                Ok(_) => None,
+            };
             // A new source has no failure episode yet. Its missing first
             // observation still makes aggregate zero counts unconfirmed.
-            if failure == Some(observations::Failure::Pending) {
+            if failure == Some(Failure::Pending) {
                 frame.error = true;
             }
             frame.facts.push(Fact {
@@ -141,24 +88,18 @@ impl Runner {
                 stamp: format!(
                     "{}:{}",
                     source.map_or(0, |source| source.sequence),
-                    failure.map_or("ready", observations::Failure::code)
+                    failure.map_or("ready", Failure::code)
                 ),
                 sequence: None,
                 check: None,
                 target: None,
                 outcome: match failure {
-                    Some(observations::Failure::Pending) => Outcome::Unknown,
+                    Some(Failure::Pending) => Outcome::Unknown,
                     Some(failure) => Outcome::Failure(failure.code()),
                     None => Outcome::Success,
                 },
             });
-            let import_allowed = failure.is_none()
-                || failure == Some(observations::Failure::Incomplete)
-                    && observation.is_some_and(|value| value.complete(now.into_std()));
-            if !import_allowed {
-                continue;
-            }
-            let Some(observation) = observation else {
+            let Ok(observation) = sample else {
                 continue;
             };
             let mut facts = Vec::with_capacity(observation.active.len() + observation.recent.len());
@@ -167,24 +108,18 @@ impl Runner {
                 .iter()
                 .chain(&observation.recent)
                 .all(|item| {
-                    let Some(code) = SELF_CODES.iter().copied().find(|code| *code == item.code)
+                    let Some(code) = item
+                        .kind
+                        .observation(
+                            &item.code,
+                            item.resource_id.as_ref(),
+                            item.check,
+                            item.target,
+                        )
+                        .map(|(code, _)| code)
                     else {
                         return false;
                     };
-                    let id = item
-                        .id
-                        .parse::<u64>()
-                        .ok()
-                        .filter(|id| *id > 0 && id.to_string() == item.id);
-                    if id.is_none()
-                        || item.origin_node_id != target.id
-                        || matches!(
-                            item.kind,
-                            Kind::RemoteTraffic | Kind::RemoteJob | Kind::RemoteObservation
-                        )
-                    {
-                        return false;
-                    }
                     // Explicit Unmonitored is represented by absence from this
                     // complete set, never translated to a healthy observation.
                     if item.status == Status::Unmonitored {
@@ -192,8 +127,7 @@ impl Runner {
                     }
                     let sequence = item
                         .evidence_sequence
-                        .as_deref()
-                        .and_then(|value| value.parse::<u64>().ok())
+                        .map(Counter::get)
                         .filter(|sequence| *sequence > 0);
                     // Item age measures the last distinct evidence, not the
                     // source monitor's latest confirmation. A still-loaded
@@ -206,7 +140,7 @@ impl Runner {
                         key: collect::key(
                             item.kind,
                             &target.id,
-                            item.resource_id.as_deref(),
+                            item.resource_id.clone(),
                             &format!("source:{}:{}", observation.boot_id, item.id),
                         ),
                         lineage: format!(
@@ -217,8 +151,8 @@ impl Runner {
                             item.id
                         ),
                         stamp: format!(
-                            "{}:{}:{}",
-                            item.evidence_sequence.as_deref().unwrap_or("none"),
+                            "{:?}:{}:{}",
+                            item.evidence_sequence.map(Counter::get),
                             item.code,
                             if item.status == Status::Active {
                                 "active"

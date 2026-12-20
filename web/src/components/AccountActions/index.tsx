@@ -9,7 +9,7 @@ export default function AccountActions() {
   const { controller, state } = useManagement();
   const { t } = useMessages();
   const [passwordOpen, setPasswordOpen] = useState(false);
-  if (state.phase !== "authenticated" || !state.session) return null;
+  if (!state.session) return null;
   const username = state.session.administrator.username;
   const label = t("auth.accountMenu", { username });
   return (

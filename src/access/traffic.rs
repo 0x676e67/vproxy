@@ -12,29 +12,32 @@ use std::{
 
 use crate::traffic::{Counter, Snapshot};
 
-use super::{MAX_CREDENTIALS, MAX_USERS, Policy, routing::MAX_POOLS, valid_id};
+use super::{
+    CredentialId, Id, MAX_CREDENTIALS, MAX_USERS, Policy, PoolId, UserId, routing::MAX_POOLS,
+};
 
-/// Accounting identity, separate from the backwards-compatible user permission.
-/// Slots 0..2 retain their durable meaning. Slot 0 is never used for new flows:
-/// old HTTP-family bytes cannot retrospectively identify proxy TLS transport.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, serde::Serialize, serde::Deserialize)]
+/// The HTTP permission covers both transports. Metering keeps them separate.
+/// The discriminants are also the persistent and node snapshot slot indices.
+#[derive(
+    Clone, Copy, Debug, Eq, PartialEq, Hash, serde::Serialize, serde::Deserialize, utoipa::ToSchema,
+)]
 #[serde(rename_all = "snake_case")]
+#[repr(u8)]
+#[schema(as = TrafficProtocol)]
 pub(crate) enum Protocol {
-    HttpLegacy,
-    Socks5,
-    Masque,
-    Http,
-    Https,
+    Http = 0,
+    Https = 1,
+    Socks5 = 2,
+    Masque = 3,
 }
 
-pub(crate) const PROTOCOL_COUNT: usize = 5;
-pub(crate) const PROTOCOLS: [Protocol; PROTOCOL_COUNT] = [
-    Protocol::HttpLegacy,
-    Protocol::Socks5,
-    Protocol::Masque,
+pub(crate) const PROTOCOLS: [Protocol; 4] = [
     Protocol::Http,
     Protocol::Https,
+    Protocol::Socks5,
+    Protocol::Masque,
 ];
+pub(crate) const PROTOCOL_COUNT: usize = PROTOCOLS.len();
 
 impl From<super::Protocol> for Protocol {
     fn from(value: super::Protocol) -> Self {
@@ -46,23 +49,6 @@ impl From<super::Protocol> for Protocol {
     }
 }
 
-/// Compatibility projection only: older read protocols have one HTTP-family
-/// position. Never write this combined value back into the historical slot.
-pub(crate) fn legacy_values(values: [Snapshot; PROTOCOL_COUNT]) -> [Snapshot; 3] {
-    [
-        values[0].sum(values[3]).sum(values[4]),
-        values[1],
-        values[2],
-    ]
-}
-
-pub(crate) fn legacy_window(values: [Option<Snapshot>; PROTOCOL_COUNT]) -> [Option<Snapshot>; 3] {
-    let http = [values[0], values[3], values[4]]
-        .into_iter()
-        .flatten()
-        .reduce(Snapshot::sum);
-    [http, values[1], values[2]]
-}
 const MAX_SERIES: usize = MAX_CREDENTIALS * PROTOCOLS.len();
 const ZERO: Snapshot = Snapshot {
     upload: 0,
@@ -70,76 +56,80 @@ const ZERO: Snapshot = Snapshot {
     saturated: false,
 };
 
-/// Restored absolute values, not a delta or a claim that old traffic was zero.
-/// Storage validates durable provenance; this boundary additionally rejects
-/// duplicate series, invalid identities, reassignment and excessive capacity.
-pub(crate) struct Seed {
-    pub(crate) user_id: String,
-    pub(crate) credential_id: String,
-    pub(crate) protocol: Protocol,
-    pub(crate) value: Snapshot,
+/// The whole node has no resource ID. Only totals accept a credential scope.
+#[derive(Clone, Eq, PartialEq, serde::Serialize, serde::Deserialize, utoipa::ToSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[schema(as = TrafficScope)]
+pub(crate) enum Scope {
+    Node,
+    User { id: UserId },
+    Credential { id: CredentialId },
+    Pool { id: PoolId },
 }
 
-/// One sampled cumulative lower bound. It contains stable identity only, never
-/// login text, secret/verifier material, session labels or a policy snapshot.
+/// Restored rows and live samples share the same canonical identities.
 pub(crate) struct SeriesSnapshot {
-    pub(crate) user_id: Arc<str>,
-    pub(crate) credential_id: Arc<str>,
+    pub(crate) user_id: UserId,
+    pub(crate) credential_id: CredentialId,
     pub(crate) protocol: Protocol,
     pub(crate) value: Snapshot,
 }
 
-/// Restored selected-pool totals, separate from primary credential totals.
-pub(crate) struct PoolSeed {
-    pub(crate) pool_id: String,
-    pub(crate) protocol: Protocol,
-    pub(crate) value: Snapshot,
-}
-
-/// Stable actual pool selection, not inferred from a potentially shared IP.
+/// Actual pool selection, distinct from a credential's contribution to node totals.
 pub(crate) struct PoolSnapshot {
-    pub(crate) pool_id: Arc<str>,
+    pub(crate) pool_id: PoolId,
     pub(crate) protocol: Protocol,
     pub(crate) value: Snapshot,
 }
 
+pub(super) type Counters = [Arc<Counter>; PROTOCOL_COUNT];
+
+#[derive(Clone)]
 struct CredentialMeters {
-    user_id: Arc<str>,
-    credential_id: Arc<str>,
-    values: [Arc<Counter>; PROTOCOL_COUNT],
+    user_id: UserId,
+    values: Counters,
 }
 
-struct PoolMeters {
-    id: Arc<str>,
-    values: [Arc<Counter>; PROTOCOL_COUNT],
+fn counters(values: [Option<Snapshot>; PROTOCOL_COUNT]) -> Counters {
+    values.map(|value| Arc::new(Counter::new(value.unwrap_or(ZERO))))
 }
 
 /// Permanent identity capacity bounds retained meters, including deleted or
 /// revoked credentials and writes whose last flow has already disappeared.
 /// This owner must outlive the final durable checkpoint, not just active flows.
 pub(crate) struct Registry {
-    credentials: Mutex<HashMap<String, CredentialMeters>>,
-    pools: Mutex<HashMap<String, PoolMeters>>,
+    credentials: Mutex<HashMap<CredentialId, CredentialMeters>>,
+    pools: Mutex<HashMap<PoolId, Counters>>,
 }
 
 impl Registry {
-    /// Restore at most 8192 credentials / 40960 protocol series. Missing protocol
-    /// rows start at zero; duplicate rows and changing a credential's user fail.
-    /// Construction performs no I/O and returns no partially initialized owner.
-    pub(crate) fn new(seed: Vec<Seed>) -> io::Result<Arc<Self>> {
+    /// Restore both families before publishing the registry. Reject duplicate
+    /// series and credential reassignment. Missing protocols start at zero.
+    pub(crate) fn new(
+        seed: Vec<SeriesSnapshot>,
+        pools: Vec<PoolSnapshot>,
+    ) -> io::Result<Arc<Self>> {
+        let credentials = Self::restore_credentials(seed)?;
+        let pools = Self::restore_pools(pools)?;
+        Ok(Arc::new(Self {
+            credentials: Mutex::new(credentials),
+            pools: Mutex::new(pools),
+        }))
+    }
+
+    fn restore_credentials(
+        seed: Vec<SeriesSnapshot>,
+    ) -> io::Result<HashMap<CredentialId, CredentialMeters>> {
         if seed.len() > MAX_SERIES {
             return Err(invalid("traffic seed exceeds its series capacity"));
         }
         struct Pending {
-            user_id: String,
+            user_id: UserId,
             values: [Option<Snapshot>; PROTOCOL_COUNT],
         }
-        let mut pending: HashMap<String, Pending> = HashMap::new();
+        let mut pending = HashMap::new();
         let mut users = HashSet::new();
         for value in seed {
-            if !valid_id(&value.user_id) || !valid_id(&value.credential_id) {
-                return Err(invalid("invalid traffic seed identity"));
-            }
             users.insert(value.user_id.clone());
             let entry = pending
                 .entry(value.credential_id)
@@ -158,36 +148,24 @@ impl Registry {
                 return Err(invalid("traffic seed exceeds its identity capacity"));
             }
         }
-        let credentials = pending
+        Ok(pending
             .into_iter()
             .map(|(id, pending)| {
                 let meters = CredentialMeters {
-                    user_id: Arc::from(pending.user_id),
-                    credential_id: Arc::from(id.as_str()),
-                    values: pending
-                        .values
-                        .map(|value| Arc::new(Counter::new(value.unwrap_or(ZERO)))),
+                    user_id: pending.user_id,
+                    values: counters(pending.values),
                 };
                 (id, meters)
             })
-            .collect();
-        Ok(Arc::new(Self {
-            credentials: Mutex::new(credentials),
-            pools: Mutex::new(HashMap::new()),
-        }))
+            .collect())
     }
 
-    /// Restore both bounded sets without exposing a partial registry. Missing
-    /// protocols start at zero; invalid IDs, duplicates or >128 pools fail.
-    pub(crate) fn with_pools(seed: Vec<Seed>, pools: Vec<PoolSeed>) -> io::Result<Arc<Self>> {
+    fn restore_pools(pools: Vec<PoolSnapshot>) -> io::Result<HashMap<PoolId, Counters>> {
         if pools.len() > MAX_POOLS * PROTOCOLS.len() {
             return Err(invalid("traffic pool seed exceeds capacity"));
         }
-        let mut pending: HashMap<String, [Option<Snapshot>; PROTOCOL_COUNT]> = HashMap::new();
+        let mut pending = HashMap::new();
         for pool in pools {
-            if !valid_id(&pool.pool_id) {
-                return Err(invalid("invalid traffic pool identity"));
-            }
             let values = pending
                 .entry(pool.pool_id)
                 .or_insert([None; PROTOCOL_COUNT]);
@@ -201,85 +179,68 @@ impl Registry {
                 return Err(invalid("traffic pool seed exceeds capacity"));
             }
         }
-        let registry = Self::new(seed)?;
-        let values = pending
+        Ok(pending
             .into_iter()
-            .map(|(id, values)| {
-                let entry = PoolMeters {
-                    id: Arc::from(id.as_str()),
-                    values: values.map(|value| Arc::new(Counter::new(value.unwrap_or(ZERO)))),
-                };
-                (id, entry)
-            })
-            .collect();
-        *registry.pools.lock().map_err(|_| unavailable())? = values;
-        Ok(registry)
+            .map(|(id, values)| (id, counters(values)))
+            .collect())
     }
 
-    /// Sample pool groupings separately: adding these rows to credential rows
-    /// when calculating a node total would count the same payload twice.
+    /// Sample a single display scope without sorting or expanding unrelated
+    /// meters. Pool samples must never be added to node or user totals.
+    pub(crate) fn totals(&self, scope: &Scope) -> io::Result<[Snapshot; PROTOCOL_COUNT]> {
+        let one = match scope {
+            Scope::Pool { id } => self
+                .pools
+                .lock()
+                .map_err(|_| unavailable())?
+                .get(id)
+                .cloned(),
+            Scope::Credential { id } => self
+                .credentials
+                .lock()
+                .map_err(|_| unavailable())?
+                .get(id)
+                .map(|entry| entry.values.clone()),
+            Scope::Node | Scope::User { .. } => {
+                let selected: Vec<_> = self
+                    .credentials
+                    .lock()
+                    .map_err(|_| unavailable())?
+                    .values()
+                    .filter(|entry| !matches!(scope, Scope::User { id } if &entry.user_id != id))
+                    .map(|entry| entry.values.clone())
+                    .collect();
+                let mut totals = [ZERO; PROTOCOL_COUNT];
+                for values in selected {
+                    for (total, counter) in totals.iter_mut().zip(values) {
+                        *total = total.sum(counter.snapshot());
+                    }
+                }
+                return Ok(totals);
+            }
+        };
+        Ok(one.map_or([ZERO; PROTOCOL_COUNT], |values| {
+            values.map(|counter| counter.snapshot())
+        }))
+    }
+
+    /// Snapshot the two projections separately. Each payload contributes once
+    /// to credentials and at most once to its selected pool.
     pub(crate) fn pool_snapshot(&self) -> io::Result<Vec<PoolSnapshot>> {
-        let handles = {
-            let pools = self.pools.lock().map_err(|_| unavailable())?;
-            let mut handles = Vec::with_capacity(pools.len() * PROTOCOLS.len());
-            for entry in pools.values() {
-                for (index, protocol) in PROTOCOLS.into_iter().enumerate() {
-                    handles.push((entry.id.clone(), protocol, entry.values[index].clone()));
-                }
-            }
-            handles
-        };
-        let mut values: Vec<_> = handles
-            .into_iter()
-            .map(|(pool_id, protocol, value)| PoolSnapshot {
-                pool_id,
-                protocol,
-                value: value.snapshot(),
-            })
-            .collect();
-        values.sort_unstable_by(|left, right| {
-            left.pool_id
-                .cmp(&right.pool_id)
-                .then_with(|| protocol_index(left.protocol).cmp(&protocol_index(right.protocol)))
-        });
-        Ok(values)
+        sample(&self.pools, |id, counters, protocol| PoolSnapshot {
+            pool_id: id.clone(),
+            protocol,
+            value: counters[protocol_index(protocol)].snapshot(),
+        })
     }
 
-    /// Sample all bounded series in stable identity/protocol order. A short
-    /// mutex copies small handles only; atomics are loaded after unlocking.
-    /// Poison is an error, never zero traffic. This does not advance a durable
-    /// watermark or reset values that race with persistence.
     pub(crate) fn snapshot(&self) -> io::Result<Vec<SeriesSnapshot>> {
-        let handles = {
-            let credentials = self.credentials.lock().map_err(|_| unavailable())?;
-            let mut handles = Vec::with_capacity(credentials.len() * PROTOCOLS.len());
-            for entry in credentials.values() {
-                for (index, protocol) in PROTOCOLS.into_iter().enumerate() {
-                    handles.push((
-                        entry.user_id.clone(),
-                        entry.credential_id.clone(),
-                        protocol,
-                        entry.values[index].clone(),
-                    ));
-                }
-            }
-            handles
-        };
-        let mut values: Vec<_> = handles
-            .into_iter()
-            .map(|(user_id, credential_id, protocol, value)| SeriesSnapshot {
-                user_id,
-                credential_id,
-                protocol,
-                value: value.snapshot(),
-            })
-            .collect();
-        values.sort_unstable_by(|left, right| {
-            left.credential_id
-                .cmp(&right.credential_id)
-                .then_with(|| protocol_index(left.protocol).cmp(&protocol_index(right.protocol)))
-        });
-        Ok(values)
+        sample(&self.credentials, |id, entry, protocol| SeriesSnapshot {
+            user_id: entry.user_id.clone(),
+            credential_id: id.clone(),
+            protocol,
+            value: entry.values[protocol_index(protocol)].snapshot(),
+        })
     }
 
     /// Called only for a fully validated candidate, before it is published.
@@ -291,14 +252,11 @@ impl Registry {
         // Both complete preflights precede mutation of either identity set.
         let mut pools = self.pools.lock().map_err(|_| unavailable())?;
         let mut additional = 0usize;
-        let mut users: HashSet<&str> = credentials
-            .values()
-            .map(|value| value.user_id.as_ref())
-            .collect();
+        let mut users: HashSet<_> = credentials.values().map(|value| &value.user_id).collect();
         for candidate in policy.credentials.values() {
-            users.insert(&candidate.record.user_id);
-            if let Some(previous) = credentials.get(&candidate.record.id) {
-                if previous.user_id.as_ref() != candidate.record.user_id {
+            users.insert(&candidate.user_id);
+            if let Some(previous) = credentials.get(&candidate.id) {
+                if previous.user_id != candidate.user_id {
                     return Err(invalid("traffic credential cannot change its user"));
                 }
             } else {
@@ -315,9 +273,9 @@ impl Registry {
             return Err(invalid("traffic registry exceeds its identity capacity"));
         }
         let additional_pools = policy
-            .pool_ids
-            .iter()
-            .filter(|id| !pools.contains_key(id.as_ref()))
+            .pool_traffic
+            .keys()
+            .filter(|id| !pools.contains_key(*id))
             .count();
         let total_pools = pools
             .len()
@@ -336,46 +294,50 @@ impl Registry {
         pools.try_reserve(additional_pools).map_err(|_| {
             io::Error::new(io::ErrorKind::OutOfMemory, "traffic pool allocation failed")
         })?;
-        policy
-            .pool_traffic
-            .try_reserve(policy.pool_ids.len())
-            .map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::OutOfMemory,
-                    "traffic pool binding allocation failed",
-                )
-            })?;
         for candidate in policy.credentials.values_mut() {
-            let entry = credentials
-                .entry(candidate.record.id.clone())
-                .or_insert_with(|| CredentialMeters {
-                    user_id: Arc::from(candidate.record.user_id.as_str()),
-                    credential_id: candidate.id.clone(),
-                    values: std::array::from_fn(|_| Arc::new(Counter::new(ZERO))),
-                });
+            let entry =
+                credentials
+                    .entry(candidate.id.clone())
+                    .or_insert_with(|| CredentialMeters {
+                        user_id: candidate.user_id.clone(),
+                        values: counters([None; PROTOCOL_COUNT]),
+                    });
             candidate.traffic = Some(entry.values.clone());
         }
-        for id in &policy.pool_ids {
-            let entry = pools.entry(id.to_string()).or_insert_with(|| PoolMeters {
-                id: id.clone(),
-                values: std::array::from_fn(|_| Arc::new(Counter::new(ZERO))),
-            });
-            policy
-                .pool_traffic
-                .insert(id.to_string(), entry.values.clone());
+        for (id, slot) in &mut policy.pool_traffic {
+            let values = pools
+                .entry(id.clone())
+                .or_insert_with(|| counters([None; PROTOCOL_COUNT]));
+            *slot = Some(values.clone());
         }
         Ok(())
     }
 }
 
-pub(crate) const fn protocol_index(protocol: Protocol) -> usize {
-    match protocol {
-        Protocol::HttpLegacy => 0,
-        Protocol::Socks5 => 1,
-        Protocol::Masque => 2,
-        Protocol::Http => 3,
-        Protocol::Https => 4,
+/// Copy one handle per identity under the lock. Sort only those identities,
+/// then read protocol counters in storage order after releasing the mutex.
+fn sample<K, M: Clone, T>(
+    entries: &Mutex<HashMap<Id<K>, M>>,
+    row: impl Fn(&Id<K>, &M, Protocol) -> T,
+) -> io::Result<Vec<T>> {
+    let mut handles: Vec<_> = entries
+        .lock()
+        .map_err(|_| unavailable())?
+        .iter()
+        .map(|(id, meters)| (id.clone(), meters.clone()))
+        .collect();
+    handles.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    let mut rows = Vec::with_capacity(handles.len() * PROTOCOL_COUNT);
+    for (id, meters) in handles {
+        for protocol in PROTOCOLS {
+            rows.push(row(&id, &meters, protocol));
+        }
     }
+    Ok(rows)
+}
+
+pub(crate) const fn protocol_index(protocol: Protocol) -> usize {
+    protocol as usize
 }
 
 fn invalid(message: &'static str) -> io::Error {
@@ -399,12 +361,12 @@ mod tests {
         traffic::Direction,
     };
 
-    fn value(registry: &Registry, credential: &str, protocol: Protocol) -> Snapshot {
+    fn value(registry: &Registry, credential: &CredentialId, protocol: Protocol) -> Snapshot {
         registry
             .snapshot()
             .unwrap()
             .into_iter()
-            .find(|row| row.credential_id.as_ref() == credential && row.protocol == protocol)
+            .find(|row| &row.credential_id == credential && row.protocol == protocol)
             .unwrap()
             .value
     }
@@ -412,18 +374,21 @@ mod tests {
     #[test]
     fn restored_meters_keep_protocol_identity_across_rotation_deletion_and_final_drop() {
         let initial = policy(1, 8);
-        let credential = initial.credentials[0].id.clone();
+        let credential = initial.credentials[0].metadata.id.clone();
         let user = initial.users[0].id.clone();
-        let registry = Registry::new(vec![Seed {
-            user_id: user,
-            credential_id: credential.clone(),
-            protocol: Protocol::Http,
-            value: Snapshot {
-                upload: 7,
-                download: 11,
-                saturated: false,
-            },
-        }])
+        let registry = Registry::new(
+            vec![SeriesSnapshot {
+                user_id: user,
+                credential_id: credential.clone(),
+                protocol: Protocol::Http,
+                value: Snapshot {
+                    upload: 7,
+                    download: 11,
+                    saturated: false,
+                },
+            }],
+            Vec::new(),
+        )
         .unwrap();
         let reader = Reader::with_traffic(initial, registry.clone()).unwrap();
         let old = reader
@@ -436,10 +401,12 @@ mod tests {
         other.lease.meter(Direction::Download).add(5);
         let mut rotated = policy(2, 8);
         let new_secret = URL_SAFE_NO_PAD.encode([9; 32]);
-        rotated.credentials[0].verifier_revision = 2;
+        rotated.credentials[0].metadata.verifier_revision = rotated.revision;
         rotated.credentials[0].secret_digest =
             crate::access::digest_secret(&credential, new_secret.as_bytes());
-        reader.publish(rotated).unwrap();
+        reader
+            .publish(crate::access::compile(rotated).unwrap())
+            .unwrap();
         let current = reader
             .authenticate(LOGIN, new_secret.as_bytes(), AccessProtocol::Http)
             .unwrap();
@@ -447,8 +414,11 @@ mod tests {
         let mut deleted = policy(3, 8);
         deleted.users[0].deleted = true;
         deleted.users[0].active = false;
-        deleted.credentials[0].revoked = true;
-        reader.publish(deleted).unwrap();
+        deleted.credentials[0].metadata.active = false;
+        deleted.credentials[0].metadata.revoked = true;
+        reader
+            .publish(crate::access::compile(deleted).unwrap())
+            .unwrap();
         old.lease.meter(Direction::Upload).add(17);
         drop((old, other, current, reader));
         assert_eq!(
@@ -474,21 +444,23 @@ mod tests {
     fn explicit_overlapping_pool_selection_keeps_old_flow_group_without_double_counting() {
         use crate::access::{
             routing::{AddressFamily, PoolRecord, ResourceState},
-            tests::routed_policy,
+            tests::{ROUTE_BYTES, ROUTED_LOGIN, routed_policy},
         };
         let mut initial = routed_policy(1, 8);
-        let credential = initial.credentials[0].id.clone();
+        let credential = initial.credentials[0].metadata.id.clone();
         let address = initial.routing.addresses[0].id.clone();
-        let pool_a = URL_SAFE_NO_PAD.encode([30; 16]);
-        let pool_b = URL_SAFE_NO_PAD.encode([31; 16]);
+        // The same selector bytes identify different assets for exit and pool.
+        let pool_a = PoolId::from_bytes(ROUTE_BYTES);
+        let pool_login = ROUTED_LOGIN.replace("-exit-", "-pool-");
+        let pool_b = PoolId::from_bytes([31; 16]);
         for id in [&pool_a, &pool_b] {
             initial.routing.pools.push(PoolRecord {
                 id: id.clone(),
-                name: "Overlapping source".into(),
+                name: "Overlapping source".parse().unwrap(),
                 family: AddressFamily::V4,
                 members: vec![address.clone()],
                 state: ResourceState::Active,
-                revision: 1,
+                revision: crate::access::Revision::INITIAL,
             });
             initial.routing.permissions[0].pools.push(id.clone());
             initial
@@ -496,9 +468,9 @@ mod tests {
                 .pools
                 .push(crate::access::presets::PoolPreset::native(id.clone()));
         }
-        let registry = Registry::with_pools(
+        let registry = Registry::new(
             Vec::new(),
-            vec![PoolSeed {
+            vec![PoolSnapshot {
                 pool_id: pool_a.clone(),
                 protocol: Protocol::Http,
                 value: Snapshot {
@@ -511,11 +483,7 @@ mod tests {
         .unwrap();
         let reader = Reader::with_traffic(initial.clone(), registry.clone()).unwrap();
         let a = reader
-            .authenticate(
-                &format!("{LOGIN}-pool-{}", "1e".repeat(16)),
-                &secret(),
-                AccessProtocol::Http,
-            )
+            .authenticate(&pool_login, &secret(), AccessProtocol::Http)
             .unwrap();
         let b = reader
             .authenticate(
@@ -525,37 +493,27 @@ mod tests {
             )
             .unwrap();
         let exit = reader
-            .authenticate(
-                &format!("{LOGIN}-exit-{}", "14".repeat(16)),
-                &secret(),
-                AccessProtocol::Http,
-            )
+            .authenticate(ROUTED_LOGIN, &secret(), AccessProtocol::Http)
             .unwrap();
         assert_eq!(a.source, b.source);
         assert_eq!(a.source, exit.source);
         let secure = reader
-            .authenticate_http(
-                &format!("{LOGIN}-pool-{}", "1e".repeat(16)),
-                &secret(),
-                true,
-            )
+            .authenticate_http(&pool_login, &secret(), true)
             .unwrap();
         assert_eq!(secure.source, a.source);
         secure.lease.meter(Direction::Upload).add(17);
         a.lease.meter(Direction::Upload).add(3);
         b.lease.meter(Direction::Upload).add(11);
         exit.lease.meter(Direction::Upload).add(13);
-        initial.revision = 2;
+        initial.revision = initial.revision.next().unwrap();
         initial.routing.pools[0].state = ResourceState::Draining;
-        initial.routing.pools[0].revision = 2;
-        reader.publish(initial).unwrap();
+        initial.routing.pools[0].revision = initial.revision;
+        reader
+            .publish(crate::access::compile(initial).unwrap())
+            .unwrap();
         assert!(
             reader
-                .authenticate(
-                    &format!("{LOGIN}-pool-{}", "1e".repeat(16)),
-                    &secret(),
-                    AccessProtocol::Http
-                )
+                .authenticate(&pool_login, &secret(), AccessProtocol::Http)
                 .is_err()
         );
         a.lease.meter(Direction::Upload).add(5);
@@ -563,32 +521,20 @@ mod tests {
         assert_eq!(value(&registry, &credential, Protocol::Http).upload, 32);
         assert_eq!(value(&registry, &credential, Protocol::Https).upload, 17);
         let values = registry.pool_snapshot().unwrap();
-        assert_eq!(
-            values
+        for (pool, protocol, expected) in [
+            (&pool_a, Protocol::Https, 17),
+            (&pool_a, Protocol::Http, 15),
+            (&pool_b, Protocol::Http, 11),
+        ] {
+            let stored = values
                 .iter()
-                .find(|v| v.pool_id.as_ref() == pool_a && v.protocol == Protocol::Https)
-                .unwrap()
-                .value
-                .upload,
-            17
-        );
-        assert_eq!(
-            values
-                .iter()
-                .find(|v| v.pool_id.as_ref() == pool_a && v.protocol == Protocol::Http)
-                .unwrap()
-                .value
-                .upload,
-            15
-        );
-        assert_eq!(
-            values
-                .iter()
-                .find(|v| v.pool_id.as_ref() == pool_b && v.protocol == Protocol::Http)
-                .unwrap()
-                .value
-                .upload,
-            11
-        );
+                .find(|v| &v.pool_id == pool && v.protocol == protocol)
+                .unwrap();
+            let live = registry.totals(&Scope::Pool { id: pool.clone() }).unwrap();
+            assert_eq!(stored.value.upload, expected);
+            assert_eq!(live[protocol_index(protocol)], stored.value);
+        }
+        let node = registry.totals(&Scope::Node).unwrap();
+        assert_eq!(node[protocol_index(Protocol::Http)].upload, 32);
     }
 }

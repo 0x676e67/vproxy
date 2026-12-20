@@ -1,6 +1,5 @@
 import { Descriptions } from "antd";
-import type { AlertCoverage } from "../../api/alerts";
-import type { NodeAlertCoverage } from "../../api/nodeAlerts";
+import type { AlertCoverage, NodeAlertCoverage } from "../../api/alerts";
 import { useMessages } from "../../hooks/useMessages";
 
 export default function ObservationCoverage({

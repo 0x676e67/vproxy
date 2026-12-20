@@ -10,11 +10,12 @@ import {
   Typography,
 } from "antd";
 import { Link } from "@umijs/max";
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { apiError, type ApiError } from "../../api/client";
 import { errorMessage } from "../../api/messages";
 import { useManagement } from "../../auth/context";
 import { useMessages } from "../../hooks/useMessages";
+import { pollVisible } from "../../hooks/pollVisible";
 import { scopeHref } from "../../routing/scope";
 import ObservationCoverage from "./ObservationCoverage";
 import {
@@ -35,130 +36,86 @@ export default function FleetAlerts() {
   const epoch = controller.generation(),
     session = state.session;
   const [run, setRun] = useState<{
-      epoch: number;
-      session: NonNullable<typeof session>;
-    } | null>(null),
-    [view, setView] = useState<{
-      epoch: number;
-      session: typeof session;
-      rows: FleetRow[];
-      loading: boolean;
-      error: ApiError | null;
-      completed: number | null;
-    } | null>(null);
-  const currentRun = useRef(run);
-  currentRun.current = run;
+    epoch: number;
+    request: AbortController;
+  } | null>(null);
+  const [view, setView] = useState<{
+    epoch: number;
+    rows: FleetRow[];
+    loading: boolean;
+    error: ApiError | null;
+    completed: number | null;
+  } | null>(null);
   const [visible, setVisible] = useState(
     () => document.visibilityState !== "hidden",
   );
+  const stop = useCallback(() => {
+    run?.request.abort();
+    setRun(null);
+  }, [run]);
+
   useEffect(() => {
-    const change = () => {
-      setVisible(document.visibilityState !== "hidden");
-      if (document.visibilityState === "hidden") {
-        currentRun.current = null;
-        setRun(null);
-      }
-    };
-    document.addEventListener("visibilitychange", change);
-    return () => document.removeEventListener("visibilitychange", change);
-  }, []);
-  useEffect(() => {
-    if (!session || state.phase !== "authenticated" || state.busy || !visible) {
-      currentRun.current = null;
-      setRun(null);
-      return;
-    }
-    if (!run) return;
-    if (run.epoch !== epoch || run.session !== session) {
-      currentRun.current = null;
-      setRun(null);
-      return;
-    }
-    let disposed = false,
-      pending: AbortController | null = null,
-      timer: ReturnType<typeof setTimeout> | undefined;
-    const belongs = () =>
-      !disposed &&
-      currentRun.current === run &&
-      controller.generation() === epoch &&
-      controller.snapshot().session === session &&
-      !controller.snapshot().busy &&
-      document.visibilityState !== "hidden";
-    const round = async () => {
-      if (!belongs() || pending) return;
-      const request = new AbortController();
-      pending = request;
-      const current = () => belongs() && !request.signal.aborted;
+    const round = async (visibility: AbortSignal) => {
+      if (!session || state.busy || run?.epoch !== epoch) return null;
+      const signal = AbortSignal.any([visibility, run.request.signal]);
+      const current = () =>
+        !signal.aborted && controller.generation() === epoch;
+      if (!current()) return null;
       setView((previous) => ({
         epoch,
-        session,
-        rows:
-          previous?.epoch === epoch && previous.session === session
-            ? previous.rows
-            : [],
+        rows: previous?.epoch === epoch ? previous.rows : [],
         loading: true,
         error: null,
-        completed:
-          previous?.epoch === epoch && previous.session === session
-            ? previous.completed
-            : null,
+        completed: previous?.epoch === epoch ? previous.completed : null,
       }));
       try {
         const rows = await controller.resource(
           session,
-          (client, _csrf, signal) =>
-            readFleet(client, signal, current, (rows) => {
-              if (current())
-                setView({
-                  epoch,
-                  session,
-                  rows: rows.map((row) => ({ ...row })),
-                  loading: true,
-                  error: null,
-                  completed: null,
-                });
+          (client, _csrf, active) =>
+            readFleet(client, active, (rows) => {
+              // Workers update their own rows while the UI shows the initial roster.
+              setView({
+                epoch,
+                rows: rows.map((row) => ({ ...row })),
+                loading: true,
+                error: null,
+                completed: null,
+              });
             }),
-          request.signal,
+          signal,
         );
-        if (current())
-          setView({
-            epoch,
-            session,
-            rows,
-            loading: false,
-            error: null,
-            completed: Date.now(),
-          });
+        if (!current()) return null;
+        setView({
+          epoch,
+          rows,
+          loading: false,
+          error: null,
+          completed: Date.now(),
+        });
+        return FLEET_POLL_MS;
       } catch (failure) {
         if (current()) {
           setView((previous) => ({
             epoch,
-            session,
             rows: previous?.rows ?? [],
             loading: false,
             error: apiError(failure),
             completed: null,
           }));
-          currentRun.current = null;
-          setRun(null);
+          stop();
         }
-      } finally {
-        if (pending === request) pending = null;
-        if (current()) timer = setTimeout(() => void round(), FLEET_POLL_MS);
+        return null;
       }
     };
-    void round();
-    return () => {
-      disposed = true;
-      pending?.abort();
-      if (timer !== undefined) clearTimeout(timer);
-    };
-  }, [controller, epoch, session, state.phase, state.busy, visible, run]);
-  const current =
-    view?.epoch === epoch && view.session === session ? view : null;
-  const started =
-      run !== null && run.epoch === epoch && run.session === session,
-    reading = started && !!current?.loading;
+    return pollVisible(round, (hidden) => {
+      setVisible(!hidden);
+      if (hidden) stop();
+    });
+  }, [controller, epoch, session, state.busy, run, stop]);
+
+  const current = view?.epoch === epoch ? view : null;
+  const started = run?.epoch === epoch;
+  const reading = started && !!current?.loading;
   const now = performance.now();
   const expiry =
     current?.rows.reduce<number | null>((earliest, row) => {
@@ -202,9 +159,7 @@ export default function FleetAlerts() {
       />
       <Space wrap>
         <Button
-          disabled={
-            started || state.busy || state.phase !== "authenticated" || !visible
-          }
+          disabled={started || state.busy || !session || !visible}
           onClick={() => {
             if (
               !session ||
@@ -214,20 +169,12 @@ export default function FleetAlerts() {
               document.visibilityState === "hidden"
             )
               return;
-            const next = Object.freeze({ epoch, session });
-            currentRun.current = next;
-            setRun(next);
+            setRun({ epoch, request: new AbortController() });
           }}
         >
           {t("fleet.start")}
         </Button>
-        <Button
-          disabled={!started}
-          onClick={() => {
-            currentRun.current = null;
-            setRun(null);
-          }}
-        >
+        <Button disabled={!started} onClick={stop}>
           {t("fleet.stop")}
         </Button>
         <Typography.Text>

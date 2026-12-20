@@ -2,7 +2,6 @@
 // @vitest-environment-options {"url":"https://manager.example/"}
 import {
   act,
-  cleanup,
   fireEvent,
   render,
   screen,
@@ -12,7 +11,7 @@ import {
 import { ConfigProvider } from "antd";
 import { useState } from "react";
 import { MemoryRouter } from "react-router-dom";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
   eventPageFixture,
   episodeFixture,
@@ -20,32 +19,19 @@ import {
   EVENT_NODE,
   EVENT_OTHER,
 } from "../../api/alertEvents.fixtures";
-import { jsonResponse, sessionFixture } from "../../api/client.fixtures";
+import {
+  nodeFixture,
+  jsonResponse,
+  sessionFixture,
+} from "../../api/client.fixtures";
 import { ManagementProvider, useManagement } from "../../auth/context";
 import ManagementGate from "../../components/ManagementGate";
 import AlertInbox, { ALERT_SUMMARY_POLL_MS } from "../../components/AlertInbox";
 import messages from "../../locales/en-US";
 import EventHistory from "./EventHistory";
 
-vi.mock("@umijs/max", async () => ({
-  Link: (await import("react-router-dom")).Link,
-}));
-vi.mock("../../hooks/useMessages", async () => {
-  const captions = (await import("../../locales/en-US")).default;
-  return {
-    useMessages: () => ({
-      intl: { locale: "en-US" },
-      t: (
-        id: keyof typeof captions,
-        values?: Record<string, string | number>,
-      ) =>
-        Object.entries(values ?? {}).reduce(
-          (text, [key, value]) => text.replaceAll(`{${key}}`, String(value)),
-          captions[id],
-        ),
-    }),
-  };
-});
+vi.mock("@umijs/max", () => import("../../test/umi"));
+
 let requests: {
   path: string;
   method: string;
@@ -63,40 +49,8 @@ beforeEach(() => {
     get: () => visibility,
   });
   vi.stubGlobal(
-    "ResizeObserver",
-    class {
-      observe() {}
-      unobserve() {}
-      disconnect() {}
-    },
-  );
-  vi.stubGlobal("matchMedia", (media: string) => ({
-    matches: false,
-    media,
-    onchange: null,
-    addListener() {},
-    removeListener() {},
-    addEventListener() {},
-    removeEventListener() {},
-    dispatchEvent: () => false,
-  }));
-  const computed = window.getComputedStyle.bind(window);
-  vi.spyOn(window, "getComputedStyle").mockImplementation((element) =>
-    computed(element),
-  );
-  reply = async (path, method) =>
-    path === "/alert-episodes/1/acknowledge"
-      ? jsonResponse(episodeFixture(true))
-      : path === "/alert-episodes/1"
-        ? jsonResponse(episodeFixture())
-        : path === "/alert-summary"
-          ? jsonResponse(summaryFixture())
-          : method === "GET" && path.startsWith("/alert-events")
-            ? jsonResponse(eventPageFixture())
-            : Promise.reject(new Error("Unexpected fixture request"));
-  vi.stubGlobal(
     "fetch",
-    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    async (input: RequestInfo | URL, init?: RequestInit) => {
       const path = String(input).replace(/^\/api\/v1/, ""),
         method = init?.method ?? "GET";
       requests.push({
@@ -105,29 +59,12 @@ beforeEach(() => {
         body: init?.body ? JSON.parse(String(init.body)) : null,
         signal: init?.signal ?? null,
       });
-      if (path === "/auth/session")
-        return jsonResponse({
-          ...sessionFixture(),
-          expires_at: Math.floor(Date.now() / 1000) + 3600,
-        });
+      if (path === "/auth/session") return jsonResponse(sessionFixture());
       if (path === "/node")
-        return jsonResponse({
-          node_id: EVENT_NODE,
-          name: "Local",
-          version: "test",
-          os: "linux",
-          arch: "x86_64",
-          capabilities: [],
-        });
+        return jsonResponse(nodeFixture(EVENT_NODE, { name: "Local" }));
       return reply(path, method);
-    }),
+    },
   );
-});
-afterEach(() => {
-  cleanup();
-  vi.restoreAllMocks();
-  vi.unstubAllGlobals();
-  vi.useRealTimers();
 });
 function Host({ badge = false }: { badge?: boolean | "with-history" }) {
   const { controller } = useManagement(),
@@ -158,12 +95,10 @@ function mount(badge: boolean | "with-history" = false) {
 const posts = () => requests.filter((row) => row.method === "POST");
 const click = (key: keyof typeof messages) =>
   fireEvent.click(screen.getByRole("button", { name: messages[key] }));
-async function openEpisode() {
+async function acknowledgeEpisode() {
   await screen.findByText(messages["alerts.code.policy_not_applied"]);
   click("alertEvents.openEpisode");
   await screen.findByText(messages["alertEvents.episodeHint"]);
-}
-async function acknowledge() {
   click("alertEvents.ack");
   const modal = await screen.findByRole("dialog", {
     name: messages["alertEvents.confirm"],
@@ -202,22 +137,6 @@ describe("durable event history and original acknowledgement outcomes", () => {
     );
     expect(screen.queryByText(messages["alerts.status.recovered"])).toBeNull();
   });
-  it("reads local history only, acknowledges one exact state and keeps health status independent", async () => {
-    mount();
-    await openEpisode();
-    await acknowledge();
-    await screen.findByText(messages["alertEvents.acknowledged"]);
-    expect(posts()).toHaveLength(1);
-    expect(posts()[0]).toMatchObject({
-      path: "/alert-episodes/1/acknowledge",
-      body: { expected_node_id: EVENT_NODE, expected_transition_sequence: "1" },
-    });
-    expect(screen.getByText(messages["alerts.status.active"])).toBeTruthy();
-    expect(screen.queryByText(messages["alerts.status.recovered"])).toBeNull();
-    expect(requests.some((row) => row.path.startsWith("/targets/"))).toBe(
-      false,
-    );
-  });
   it("restores an unknown POST after remount, reads only the original episode and ends review explicitly without replay", async () => {
     let acknowledged = false;
     reply = async (path, method) => {
@@ -232,19 +151,14 @@ describe("durable event history and original acknowledgement outcomes", () => {
       return jsonResponse(eventPageFixture());
     };
     const first = mount();
-    await openEpisode();
-    await acknowledge();
+    await acknowledgeEpisode();
     await screen.findAllByText(messages["alertEvents.unknown"]);
     expect(posts()).toHaveLength(1);
     first.unmount();
     acknowledged = true;
     mount();
     await screen.findAllByText(messages["alertEvents.unknown"]);
-    fireEvent.click(
-      screen.getByRole("button", {
-        name: messages["alertEvents.readOriginal"],
-      }),
-    );
+    click("alertEvents.readOriginal");
     await screen.findByText(messages["alertEvents.covered"]);
     expect(posts()).toHaveLength(1);
     expect(
@@ -271,31 +185,15 @@ describe("durable event history and original acknowledgement outcomes", () => {
     expect(posts()).toHaveLength(1);
   });
   it("allows explicit local review completion only after the original exact episode has a typed 404, not a busy or generic missing response", async () => {
-    let outcome: "available" | "busy" | "generic" | "missing" = "available";
+    let episode = jsonResponse(episodeFixture());
     reply = async (path, method) => {
       if (method === "POST")
         throw new TypeError("synthetic first response lost");
-      if (path === "/alert-episodes/1")
-        return outcome === "available"
-          ? jsonResponse(episodeFixture())
-          : outcome === "busy"
-            ? jsonResponse({ error: { code: "policy_busy" } }, 503)
-            : jsonResponse(
-                {
-                  error: {
-                    code:
-                      outcome === "missing"
-                        ? "alert_history_not_queryable"
-                        : "resource_not_found",
-                  },
-                },
-                404,
-              );
+      if (path === "/alert-episodes/1") return episode;
       return jsonResponse(eventPageFixture());
     };
     mount();
-    await openEpisode();
-    await acknowledge();
+    await acknowledgeEpisode();
     await screen.findAllByText(messages["alertEvents.unknown"]);
     const readOriginal = () =>
       fireEvent.click(
@@ -303,29 +201,27 @@ describe("durable event history and original acknowledgement outcomes", () => {
           name: messages["alertEvents.readOriginal"],
         })[0],
       );
-    outcome = "busy";
-    readOriginal();
-    await screen.findByText(messages["users.busy"]);
-    expect(
-      screen.queryByText(messages["alertEvents.missingReview"]),
-    ).toBeNull();
-    expect(
-      screen
-        .getByRole("button", { name: messages["alertEvents.finish"] })
-        .hasAttribute("disabled"),
-    ).toBe(true);
-    outcome = "generic";
-    readOriginal();
-    await screen.findByText(messages["users.notFound"]);
-    expect(
-      screen.queryByText(messages["alertEvents.missingReview"]),
-    ).toBeNull();
-    expect(
-      screen
-        .getByRole("button", { name: messages["alertEvents.finish"] })
-        .hasAttribute("disabled"),
-    ).toBe(true);
-    outcome = "missing";
+    for (const [response, error] of [
+      [jsonResponse({ error: { code: "policy_busy" } }, 503), "users.busy"],
+      [
+        jsonResponse({ error: { code: "resource_not_found" } }, 404),
+        "users.notFound",
+      ],
+    ] as const) {
+      episode = response;
+      readOriginal();
+      await screen.findByText(messages[error]);
+      expect(
+        screen.queryByText(messages["alertEvents.missingReview"]),
+      ).toBeNull();
+      expect(
+        screen.getByRole("button", { name: messages["alertEvents.finish"] }),
+      ).toHaveProperty("disabled", true);
+    }
+    episode = jsonResponse(
+      { error: { code: "alert_history_not_queryable" } },
+      404,
+    );
     readOriginal();
     await screen.findByText(messages["alertEvents.missingReview"]);
     expect(posts()).toHaveLength(1);
@@ -347,10 +243,7 @@ describe("durable event history and original acknowledgement outcomes", () => {
     expect(posts()).toHaveLength(1);
   });
   it("does not allow a late exact-episode 404 from a previous origin view to clear an unknown acknowledgement", async () => {
-    let resolve!: (response: Response) => void;
-    const late = new Promise<Response>((accept) => {
-      resolve = accept;
-    });
+    const { promise: late, resolve } = Promise.withResolvers<Response>();
     let delayed = false;
     reply = async (path, method) => {
       if (method === "POST")
@@ -363,8 +256,7 @@ describe("durable event history and original acknowledgement outcomes", () => {
       });
     };
     mount();
-    await openEpisode();
-    await acknowledge();
+    await acknowledgeEpisode();
     await screen.findAllByText(messages["alertEvents.unknown"]);
     delayed = true;
     fireEvent.click(
@@ -372,14 +264,11 @@ describe("durable event history and original acknowledgement outcomes", () => {
         name: messages["alertEvents.readOriginal"],
       })[0],
     );
-    await waitFor(() =>
-      expect(
-        requests.filter((row) => row.path === "/alert-episodes/1"),
-      ).toHaveLength(2),
-    );
-    const original = requests.filter(
-      (row) => row.path === "/alert-episodes/1",
-    )[1];
+    const original = await waitFor(() => {
+      const reads = requests.filter((row) => row.path === "/alert-episodes/1");
+      expect(reads).toHaveLength(2);
+      return reads[1];
+    });
     fireEvent.click(screen.getByRole("button", { name: "test.origin" }));
     await screen.findByText(messages["alertEvents.empty"]);
     expect(original.signal?.aborted).toBe(true);
@@ -398,10 +287,7 @@ describe("durable event history and original acknowledgement outcomes", () => {
     expect(posts()).toHaveLength(1);
   });
   it("fences an origin/session change and never turns a missing record into an empty successful history", async () => {
-    let resolve!: (response: Response) => void;
-    const late = new Promise<Response>((accept) => {
-      resolve = accept;
-    });
+    const { promise: late, resolve } = Promise.withResolvers<Response>();
     reply = (path) =>
       path.includes("origin_node_id")
         ? Promise.resolve(jsonResponse({ ...eventPageFixture(), items: [] }))
@@ -452,8 +338,7 @@ describe("durable event history and original acknowledgement outcomes", () => {
     await screen.findByRole("button", {
       name: messages["alertEvents.badge"].replace("{count}", "1"),
     });
-    await openEpisode();
-    await acknowledge();
+    await acknowledgeEpisode();
     await screen.findByText(messages["alertEvents.acknowledged"]);
     const bell = await screen.findByRole("button", {
       name: messages["alertEvents.badge"].replace("{count}", "0"),
@@ -461,7 +346,15 @@ describe("durable event history and original acknowledgement outcomes", () => {
     expect(bell.querySelector(".ant-badge-count")).toBeNull();
     expect(bell.querySelector("svg")).not.toBeNull();
     expect(posts()).toHaveLength(1);
-    expect(posts()[0].path).toBe("/alert-episodes/1/acknowledge");
+    expect(posts()[0]).toMatchObject({
+      path: "/alert-episodes/1/acknowledge",
+      body: { expected_node_id: EVENT_NODE, expected_transition_sequence: "1" },
+    });
+    expect(screen.getByText(messages["alerts.status.active"])).toBeTruthy();
+    expect(screen.queryByText(messages["alerts.status.recovered"])).toBeNull();
+    expect(requests.some((row) => row.path.startsWith("/targets/"))).toBe(
+      false,
+    );
     expect(screen.getByText(messages["alertEvents.warning"])).toBeTruthy();
   });
   it("polls only the visible local summary at thirty seconds and reports failures as unknown", async () => {
@@ -592,15 +485,11 @@ describe("durable event history and original acknowledgement outcomes", () => {
     ).toBe(true);
   });
   it("retains unknown batch results on close and never resubmits when the inbox is reopened", async () => {
-    let finish!: (response: Response) => void;
-    let accepted = false;
+    const { promise, resolve: finish } = Promise.withResolvers<Response>();
     reply = async (path, method) => {
       if (path === "/alert-summary") return jsonResponse(summaryFixture());
       if (path === "/alert-episodes/acknowledge" && method === "POST") {
-        accepted = true;
-        return new Promise((resolve) => {
-          finish = resolve;
-        });
+        return promise;
       }
       return jsonResponse({
         node_id: EVENT_NODE,
@@ -621,7 +510,8 @@ describe("durable event history and original acknowledgement outcomes", () => {
     fireEvent.click(
       within(inbox).getByRole("button", { name: messages["inbox.markAll"] }),
     );
-    await waitFor(() => expect(accepted).toBe(true));
+    await waitFor(() => expect(posts()).toHaveLength(1));
+    expect(posts()[0].path).toBe("/alert-episodes/acknowledge");
     fireEvent.click(within(inbox).getByRole("button", { name: "Close" }));
     await act(async () =>
       finish(

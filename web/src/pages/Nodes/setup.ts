@@ -1,6 +1,7 @@
 import { ApiError, type ManagementClient } from "../../api/client";
 import { canonicalId } from "../../api/proxy";
-import type { RemotePolicy, Target } from "../../api/targets";
+import type { PolicyStatus } from "../../api/proxy";
+import { targetEligible, type Target } from "../../api/targets";
 
 /** A fixed local admission reason, not a manufactured remote status/code.
  * ApiError inheritance preserves it across the session's safe error boundary. */
@@ -96,19 +97,16 @@ function sameDestination(current: Target, expected: Target): void {
     current.revision !== expected.revision
   )
     throw new SetupIssue("setup.changed");
-  if (!current.active || current.retired || current.rollback_detected)
-    throw new SetupIssue("setup.inactive");
+  if (!targetEligible(current)) throw new SetupIssue("setup.inactive");
 }
 
-/** One explicit policy read, bracketed by local registry reads. The existing
- * backend checks the selected node's exact DER and wire-envelope node_id before
- * returning RemotePolicy; that DTO intentionally has no caller-trusted ID. */
+/** Only accept a matching policy while the inspected registration stays unchanged. */
 export async function verifySetup(
-  client: Pick<ManagementClient, "target" | "targetPolicy">,
+  client: Pick<ManagementClient, "target" | "policy">,
   expected: Target,
   controllerId: string,
   signal: AbortSignal,
-): Promise<RemotePolicy> {
+): Promise<PolicyStatus> {
   if (!canonicalId(controllerId) || expected.node_id === controllerId)
     throw new ApiError("format");
   const active = () => {
@@ -118,7 +116,7 @@ export async function verifySetup(
   const before = await client.target(expected.node_id, signal);
   active();
   sameDestination(before, expected);
-  const policy = await client.targetPolicy(expected.node_id, signal);
+  const policy = await client.policy(expected.node_id, signal);
   active();
   if (policy.controller_node_id !== controllerId)
     throw new SetupIssue("setup.ownerMismatch");

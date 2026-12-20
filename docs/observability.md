@@ -12,22 +12,53 @@ A registered server IP is a label, not an egress measurement. Missing or expired
 observations should remain unknown; zero traffic and unavailable traffic are
 different states.
 
+Read address observations with `GET /api/v1/proxy/health` or
+`GET /api/v1/targets/{id}/proxy/health`. Pages contain up to 16 entries in
+address ID order. Pass a non-null `next_cursor` as `after` to read the next page.
+
 ## Traffic
 
-Traffic views separate node, user, credential, protocol and pool scopes. Retain
-meter epochs and history-gap or loss indicators when comparing samples. Restarts,
-retention and unavailable observations can make an interval incomplete.
+vproxy counts accepted proxy payload separately for HTTP, HTTPS, SOCKS5 and
+MASQUE. Totals exclude wire overhead and cannot prove remote delivery.
+The client-to-proxy connection determines the protocol. For example,
+a CONNECT tunnel to an HTTPS destination through an HTTP proxy counts as HTTP.
+The same HTTP access permission covers both HTTP and HTTPS proxies.
 
-HTTP and HTTPS are counted separately by the client-to-proxy transport: an HTTP
-proxy remains HTTP when CONNECT tunnels to an HTTPS destination. Both use the
-same existing HTTP-family access permission. Pre-upgrade combined counters stay
-under **Legacy HTTP/HTTPS**; they cannot be split retrospectively. An older node
-that does not distinguish them reports only the combined data, not two zeroes.
+Use a browser administrator session to read totals and history. The same
+`protocol` filter accepts `http`, `https`, `socks5` or `masque` on all four routes.
 
-Managed traffic counts accepted proxy payload. It is not a billable wire-byte
-measurement, and a successful local write does not prove every byte reached the
-remote application. A normal shutdown and an interrupted accounting history have
-different evidence.
+| Data | Local node | Registered target |
+| --- | --- | --- |
+| Totals | `GET /api/v1/proxy/traffic` | `GET /api/v1/targets/{id}/proxy/traffic` |
+| History | `GET /api/v1/proxy/traffic/buckets` | `GET /api/v1/targets/{id}/proxy/traffic/buckets` |
+
+The default scope is the whole node. Add `scope=user` or `scope=pool` with
+the corresponding `id` for a narrower view. Totals also accept `scope=credential`
+with a credential ID. In a response, the whole-node scope is
+`{"kind":"node"}`. Each narrower scope includes its `id`. Update the
+controller and target together, as node traffic reports use the same format.
+For hourly HTTPS history, use
+`GET /api/v1/proxy/traffic/buckets?protocol=https&resolution=hour`.
+History retains up to 60 one-minute windows, 48 hourly windows and 30 daily
+windows, aligned to UTC.
+
+For each scope and resolution, `retention_floor` gives the earliest recorded
+window still available, in Unix milliseconds. It stays the same across pages
+of the same snapshot, even on an empty last page or when `protocol` matches
+no rows. If the cache holds no windows for that resolution, it reports the
+node's explicit expiry cutoff when available. Otherwise an empty history
+has a null floor. `retention_gap` is true when `after` precedes the reported
+floor. Windows between readings may still be missing.
+
+Check `meter_epoch`, `history_gap`, `loss_possible` and `time_uncertain` when
+comparing intervals. A missing row or unavailable reading differs from an
+explicit zero. Local live totals can overlap the last saved checkpoint, so
+adding the two can count bytes twice. Remote node totals and history come
+from the controller's cache. Check the status and age of a reading. Pausing a
+registration or revoking access can leave earlier readings visible. If the
+controller detects a rollback or quarantines the meter, it reports that
+condition first. Narrower target queries contact the target directly and
+return saved counters.
 
 ## Alerts and history
 
@@ -45,9 +76,13 @@ alerts describe current observations; persistent history retains earlier episode
 and acknowledgements across normal restarts. An acknowledgement records review;
 it does not fix the resource or restart a service.
 
-Remote collection can fail independently of the remote service. Keep collection
-errors visible instead of treating an unreachable target as healthy or inventing
-a successful observation.
+Remote collection can fail independently of the remote service. An unreachable
+target has unknown health. With node mTLS configured, add `--observe-target-alerts`
+to `manage serve` to collect active targets' own observations in the background.
+The controller retains their source and records collection problems separately.
+It does not import the target's event history.
+Check [direct change results](nodes.md#apply-a-remote-change) on the affected
+resource.
 
 ## Webhook notifications
 

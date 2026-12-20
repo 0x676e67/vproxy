@@ -1,6 +1,8 @@
 //! Explicit local node authorization operations. These commands do not contact
 //! a remote node except for the separately TLS-verified identity probe.
 
+use crate::access::{Name, Revision};
+use crate::manage::NodeId;
 use std::{
     io::{self, Write},
     path::PathBuf,
@@ -25,9 +27,9 @@ pub enum Command {
         data_dir: Option<PathBuf>,
         /// Stable ID obtained through a trusted channel, not inferred from its name
         #[arg(long)]
-        node_id: String,
+        node_id: NodeId,
         #[arg(long)]
-        name: String,
+        name: Name,
         /// Explicit CA roots for chain and certificate-purpose validation
         #[arg(long)]
         ca: PathBuf,
@@ -39,7 +41,7 @@ pub enum Command {
         server_name: String,
         /// Omit for a new peer; required for all changes to an existing peer
         #[arg(long)]
-        expected_revision: Option<u64>,
+        expected_revision: Option<Revision>,
     },
     /// Disable a peer without forgetting certificates or permanent revocations
     Disable(RevisionArgs),
@@ -53,7 +55,7 @@ pub enum Command {
         #[arg(long)]
         certificate: PathBuf,
         #[arg(long)]
-        expected_revision: u64,
+        expected_revision: Revision,
     },
     /// Verify a registered peer over mTLS before reading its node identity
     Probe(node::ProbeArgs),
@@ -66,9 +68,9 @@ pub struct RevisionArgs {
     #[arg(long)]
     data_dir: Option<PathBuf>,
     #[arg(long)]
-    node_id: String,
+    node_id: NodeId,
     #[arg(long)]
-    expected_revision: u64,
+    expected_revision: Revision,
 }
 
 /// Run synchronous offline operations on the CLI thread. Only `Probe` starts

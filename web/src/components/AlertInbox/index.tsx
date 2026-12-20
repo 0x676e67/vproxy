@@ -9,6 +9,7 @@ import {
 } from "react";
 import type { AlertSummary } from "../../api/alertEvents";
 import { useManagement } from "../../auth/context";
+import { pollVisible } from "../../hooks/pollVisible";
 import { useMessages } from "../../hooks/useMessages";
 const UnreadNotifications = lazy(() => import("./UnreadNotifications"));
 
@@ -20,80 +21,41 @@ export default function AlertInbox() {
     { t } = useMessages();
   const epoch = controller.generation(),
     session = state.session;
-  const [opened, setOpened] = useState<{
-    epoch: number;
-    session: typeof session;
-  } | null>(null);
-  const open = opened?.epoch === epoch && opened.session === session;
+  const [opened, setOpened] = useState<number | null>(null);
+  const open = opened === epoch;
   const notes = useSyncExternalStore(
     controller.alertAcknowledgements.subscribe,
     controller.alertAcknowledgements.snapshot,
   );
   const [view, setView] = useState<{
     epoch: number;
-    session: typeof session;
-    summary: AlertSummary | null;
+    summary: AlertSummary;
   } | null>(null);
   useEffect(() => {
-    if (!session || state.phase !== "authenticated" || state.busy || open)
-      return;
-    let disposed = false,
-      pending: AbortController | null = null,
-      timer: ReturnType<typeof setTimeout> | undefined;
-    const visible = () => document.visibilityState !== "hidden";
-    const stop = () => {
-      if (timer !== undefined) clearTimeout(timer);
-      timer = undefined;
-      pending?.abort();
-      pending = null;
-    };
-    const read = async () => {
-      if (disposed || !visible() || pending) return;
-      const request = new AbortController();
-      pending = request;
-      const belongs = () =>
-        !disposed &&
-        !request.signal.aborted &&
-        controller.generation() === epoch &&
-        controller.snapshot().session === session;
-      try {
-        const summary = await controller.resource(
-          session,
-          (client, _csrf, signal) => client.alertSummary(signal),
-          request.signal,
-        );
-        if (belongs()) setView({ epoch, session, summary });
-      } catch {
-        if (belongs()) setView({ epoch, session, summary: null });
-      } finally {
-        if (pending === request) pending = null;
-        if (belongs() && visible())
-          timer = setTimeout(() => {
-            timer = undefined;
-            void read();
-          }, ALERT_SUMMARY_POLL_MS);
-      }
-    };
-    const visibility = () => {
-      if (visible()) void read();
-      else {
-        stop();
-        setView({ epoch, session, summary: null });
-      }
-    };
-    document.addEventListener("visibilitychange", visibility);
-    void read();
-    return () => {
-      disposed = true;
-      stop();
-      document.removeEventListener("visibilitychange", visibility);
-    };
-  }, [controller, epoch, session, state.phase, state.busy, notes, open]);
-  if (!session || state.phase !== "authenticated") return null;
-  const summary =
-    view?.epoch === epoch && view.session === session && !state.busy
-      ? view.summary
-      : null;
+    if (!session || state.busy || open) return;
+    return pollVisible(
+      async (signal) => {
+        const current = () =>
+          !signal.aborted && epoch === controller.generation();
+        try {
+          const summary = await controller.resource(
+            session,
+            (client, _csrf, signal) => client.alertSummary(signal),
+            signal,
+          );
+          if (current()) setView({ epoch, summary });
+        } catch {
+          if (current()) setView(null);
+        }
+        return current() ? ALERT_SUMMARY_POLL_MS : null;
+      },
+      (hidden) => {
+        if (hidden) setView(null);
+      },
+    );
+  }, [controller, epoch, session, state.busy, notes, open]);
+  if (!session) return null;
+  const summary = view?.epoch === epoch && !state.busy ? view.summary : null;
   const label = summary
     ? t("alertEvents.badge", { count: summary.unacknowledged_count })
     : t("alertEvents.badgeUnknown");
@@ -106,7 +68,7 @@ export default function AlertInbox() {
         aria-haspopup="dialog"
         aria-expanded={open}
         disabled={state.busy}
-        onClick={() => setOpened({ epoch, session })}
+        onClick={() => setOpened(epoch)}
         title={label}
       >
         <Badge

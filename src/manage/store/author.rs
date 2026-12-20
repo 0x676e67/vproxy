@@ -48,16 +48,9 @@ pub(in crate::manage) struct UpdateGuard {
 }
 
 impl UpdateGuard {
-    /// Rejects using one directory's token for a different durable store.
-    pub(super) fn ensure(&self, directory: &Path) -> io::Result<()> {
-        validate_directory(directory)?;
-        if fs::canonicalize(directory)? != self.directory {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "management update guard belongs to another directory",
-            ));
-        }
-        Ok(())
+    /// All reads and writes in an update use the location already locked.
+    pub(in crate::manage) fn directory(&self) -> &Path {
+        &self.directory
     }
 }
 
@@ -89,7 +82,7 @@ pub(in crate::manage) fn lock(directory: &Path) -> io::Result<Guard> {
 
 /// Only internal constant leaf names are passed here, never caller-selected paths.
 fn locked_file(directory: &Path, name: &str) -> io::Result<File> {
-    super::reject_snapshot_directory(directory)?;
+    super::reject_archive_directory(directory)?;
     validate_directory(directory)?;
     let path = directory.join(name);
     match fs::symlink_metadata(&path) {

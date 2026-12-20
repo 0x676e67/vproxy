@@ -14,12 +14,10 @@ export default {
   "alertEvents.storeCapacity":
     "历史存储已达到容量上限，请先核对原确认结果，再进行后续操作。",
   "alertEvents.scope":
-    "读取本管理节点的持久记录，包含启用后台采集后留存的观察。来源 ID 表示被观察节点；选择来源只筛选本地记录，不会联系该节点或读取其历史。",
-  "alertEvents.warning":
-    "历史不能证明当前健康。确认仅标记某次状态已查看，不会修复问题。",
+    "这里只显示本机留存的事件。按来源筛选不会连接远端，按 ID 查找会搜索所有来源。",
+  "alertEvents.warning": "历史记录不代表当前健康状态。标记已读不会修复问题。",
   "alertEvents.refresh": "读取最新事件",
   "alertEvents.eventId": "原始事件 ID",
-  "alertEvents.exactHint": "原事件 ID 在本管理节点的全部来源中精确查询。",
   "alertEvents.observer": "观察管理节点",
   "alertEvents.lookup": "查找事件",
   "alertEvents.invalidId": "请输入无前导零的正十进制事件 ID。",

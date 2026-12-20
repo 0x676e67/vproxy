@@ -10,7 +10,7 @@ export default {
   "runtime.wait":
     "Long-lived UDP associations, tunnels or keepalive connections can keep draining indefinitely. This page never force-stops them or retries the POST.",
   "runtime.boundary":
-    "Drained means the local forwarding drivers and their owners finished. It does not confirm peer receipt, empty remote buffers or settled traffic accounting. A zero lease count is not completion proof.",
+    "Drained means the forwarding drivers and their owners have finished on the selected node. Peer receipt, empty remote buffers and settled traffic accounting still need separate confirmation. Draining can continue with zero leases.",
   "runtime.pausedRequired":
     "Save a pause for new proxy operations before draining.",
   "runtime.restart":
@@ -18,11 +18,10 @@ export default {
   "runtime.resumeBlocked":
     "Resume is blocked: a serving runtime has not been confirmed. Check forwarding state; a drained instance needs an explicit restart.",
   "runtime.unavailable": "No forwarding runtime is available on this node.",
-  "runtime.unsupported": "This node does not support runtime observations.",
   "runtime.originalUnknown":
     "The original runtime/request could not be found. Its outcome remains unknown. A new runtime or current-state read cannot claim that result. Do not submit it again.",
-  "runtime.retained":
-    "An original drain request is retained. Open its node card to review it.",
+  "runtime.retained": "Drain requests awaiting review",
+  "runtime.locate": "Find node",
   "runtime.pending": "Submitting this drain request…",
   "runtime.unknown":
     "Keep the original request for review. A 202 means accepted, not drained. Read its exact result; refreshing current state does not establish the original outcome.",
@@ -36,7 +35,7 @@ export default {
   "runtime.active": "Observed admission leases",
   "runtime.serving": "Serving",
   "runtime.draining": "Draining",
-  "runtime.drained": "Local drain finished",
+  "runtime.drained": "Drained",
   "runtime.interrupted": "Drain interrupted",
   "runtime.failed": "Drain failed",
   "runtime.ownerBlocked":

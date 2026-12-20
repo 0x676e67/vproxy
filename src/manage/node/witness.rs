@@ -3,7 +3,10 @@
 //! There is no remote enrollment, retirement or takeover endpoint.
 
 use super::*;
-use crate::manage::witness::{Error, Transition};
+use crate::manage::{
+    BindingId,
+    witness::{Error, Transition},
+};
 use axum::{
     Extension, Json, Router,
     extract::{Path, State},
@@ -17,12 +20,6 @@ pub(super) fn routes() -> Router<Arc<AppState>> {
         .route("/node/v1/witness/confirm", post(confirm))
 }
 
-fn coordinator(state: &AppState) -> Result<&Arc<Coordinator>, ApiError> {
-    state
-        .policy
-        .as_ref()
-        .ok_or_else(|| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "witness_unavailable"))
-}
 fn no_query(uri: &http::Uri) -> Result<(), ApiError> {
     if uri.query().is_some() {
         return Err(ApiError::new(StatusCode::BAD_REQUEST, "invalid_query"));
@@ -35,7 +32,6 @@ fn error(error: io::Error) -> ApiError {
             Error::Invalid => (StatusCode::BAD_REQUEST, "witness_invalid"),
             Error::Conflict => (StatusCode::CONFLICT, "witness_conflict"),
             Error::Denied => (StatusCode::FORBIDDEN, "witness_denied"),
-            Error::UpgradeRequired => (StatusCode::SERVICE_UNAVAILABLE, "witness_upgrade_required"),
             Error::Capacity => (StatusCode::CONFLICT, "witness_capacity"),
         };
         return ApiError::new(status, code);
@@ -52,15 +48,15 @@ fn error(error: io::Error) -> ApiError {
 
 async fn inspect(
     State(state): State<Arc<AppState>>,
-    Extension(peer): Extension<VerifiedPeer>,
-    path: Result<Path<String>, axum::extract::rejection::PathRejection>,
+    Extension(authorization): Extension<RemoteAuthorization>,
+    path: Result<Path<BindingId>, axum::extract::rejection::PathRejection>,
     uri: http::Uri,
 ) -> Result<Response, ApiError> {
     no_query(&uri)?;
     let Path(binding) =
         path.map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "witness_invalid"))?;
-    let authorization = peer.authorization();
-    let value = coordinator(&state)?
+    let value = state
+        .policy
         .witness_inspect(authorization, binding)
         .await
         .map_err(error)?;
@@ -69,17 +65,17 @@ async fn inspect(
 
 async fn reserve(
     State(state): State<Arc<AppState>>,
-    Extension(peer): Extension<VerifiedPeer>,
+    Extension(authorization): Extension<RemoteAuthorization>,
     request: Request,
 ) -> Result<Response, ApiError> {
-    transition(state, peer, request, false).await
+    transition(state, authorization, request, false).await
 }
 async fn confirm(
     State(state): State<Arc<AppState>>,
-    Extension(peer): Extension<VerifiedPeer>,
+    Extension(authorization): Extension<RemoteAuthorization>,
     request: Request,
 ) -> Result<Response, ApiError> {
-    transition(state, peer, request, true).await
+    transition(state, authorization, request, true).await
 }
 
 /// Cancellation before admission submits nothing. After admission the blocking
@@ -87,28 +83,15 @@ async fn confirm(
 /// a timeout may therefore have an unknown result, resolved by the exact tuple.
 async fn transition(
     state: Arc<AppState>,
-    peer: VerifiedPeer,
+    authorization: RemoteAuthorization,
     request: Request,
     confirm: bool,
 ) -> Result<Response, ApiError> {
     no_query(request.uri())?;
-    let mut types = request.headers().get_all(header::CONTENT_TYPE).iter();
-    if !types
-        .next()
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.split(';').next())
-        .is_some_and(|v| v.trim().eq_ignore_ascii_case("application/json"))
-        || types.next().is_some()
-    {
-        return Err(ApiError::new(
-            StatusCode::UNSUPPORTED_MEDIA_TYPE,
-            "json_required",
-        ));
-    }
-    let input: Transition = api::json(request).await?;
+    let input: Transition = control::request_json(request).await?;
     input.validate().map_err(error)?;
-    let authorization = peer.authorization();
-    let value = coordinator(&state)?
+    let value = state
+        .policy
         .witness_transition(authorization, input, confirm)
         .await
         .map_err(error)?;

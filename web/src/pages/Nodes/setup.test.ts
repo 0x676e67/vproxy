@@ -1,37 +1,28 @@
+import { policyFixture, targetFixture } from "../../api/client.fixtures";
 import { describe, expect, it, vi } from "vitest";
 import { ApiError } from "../../api/client";
-import type { RemotePolicy, Target } from "../../api/targets";
+import type { PolicyStatus } from "../../api/proxy";
+import type { Target } from "../../api/targets";
 import { SetupIssue, setupCommands, verifySetup } from "./setup";
 
 const controller = "A".repeat(22);
 const child = "Q".repeat(22);
-const destination = (): Target => ({
-  node_id: child,
-  name: "child",
-  origin: "https://child.example:9443",
-  server_ip: null,
-  active: true,
-  retired: false,
-  revision: "5",
-  observed_epoch: null,
-  observed_command: null,
-  observed_policy_revision: null,
-  rollback_detected: false,
-});
-const policy = (): RemotePolicy => ({
-  controller_node_id: controller,
-  controller_epoch: "27",
-  last_terminal_command: "0",
-  saved_revision: "9",
-  applied_revision: null,
-  durable_applied_revision: null,
-  proxy_running: false,
-  user_count: 0,
-  credential_count: 0,
-});
+const destination = (): Target =>
+  targetFixture({
+    node_id: child,
+    name: "child",
+    origin: "https://child.example:9443",
+    revision: "5",
+  });
+const policy = (): PolicyStatus =>
+  policyFixture(child, {
+    controller_node_id: controller,
+    controller_epoch: "27",
+    saved_revision: "9",
+  });
 const client = () => ({
   target: vi.fn(async () => destination()),
-  targetPolicy: vi.fn(async () => policy()),
+  policy: vi.fn(async () => policy()),
 });
 
 describe("node setup command and verification boundaries", () => {
@@ -114,12 +105,12 @@ describe("node setup command and verification boundaries", () => {
       [child, signal],
       [child, signal],
     ]);
-    expect(api.targetPolicy.mock.calls).toEqual([[child, signal]]);
+    expect(api.policy.mock.calls).toEqual([[child, signal]]);
   });
 
   it.each([
-    { active: false },
-    { active: false, retired: true },
+    { state: "paused" as const },
+    { state: "retired" as const },
     { rollback_detected: true },
     { node_id: "g".repeat(22) },
     { origin: "https://changed.example:9443" },
@@ -137,7 +128,7 @@ describe("node setup command and verification boundaries", () => {
           new AbortController().signal,
         ),
       ).rejects.toBeInstanceOf(SetupIssue);
-      expect(api.targetPolicy).not.toHaveBeenCalled();
+      expect(api.policy).not.toHaveBeenCalled();
     },
   );
 
@@ -150,7 +141,7 @@ describe("node setup command and verification boundaries", () => {
       verifySetup(api, destination(), controller, new AbortController().signal),
     ).rejects.toMatchObject({ messageKey: "setup.changed" });
     const wrongOwner = client();
-    wrongOwner.targetPolicy.mockResolvedValue({
+    wrongOwner.policy.mockResolvedValue({
       ...policy(),
       controller_node_id: null,
     });
@@ -175,10 +166,10 @@ describe("node setup command and verification boundaries", () => {
     await expect(
       verifySetup(api, destination(), controller, request.signal),
     ).rejects.toMatchObject({ name: "AbortError" });
-    expect(api.targetPolicy).not.toHaveBeenCalled();
+    expect(api.policy).not.toHaveBeenCalled();
     const afterPolicy = client();
     const second = new AbortController();
-    afterPolicy.targetPolicy.mockImplementation(async () => {
+    afterPolicy.policy.mockImplementation(async () => {
       second.abort();
       return policy();
     });
@@ -190,11 +181,11 @@ describe("node setup command and verification boundaries", () => {
 
   it("preserves denied/unsupported API errors rather than guessing which node missed enrollment", async () => {
     for (const failure of [
-      new ApiError("server", "peer_not_authorized", 502),
-      new ApiError("server", "management_upgrade_required", 503),
+      new ApiError("server", "peer_not_authorized", 403),
+      new ApiError("server", "node_protocol_unsupported", 502),
     ]) {
       const api = client();
-      api.targetPolicy.mockRejectedValue(failure);
+      api.policy.mockRejectedValue(failure);
       await expect(
         verifySetup(
           api,

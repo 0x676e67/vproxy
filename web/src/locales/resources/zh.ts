@@ -1,17 +1,11 @@
 export default {
+  "resources.remoteScope": "所选节点的资源",
   "menu.resources": "IP 资源",
   "resources.title": "IP 资源",
   "resources.description": "管理所选节点的有限出口地址与共享地址池。",
   "resources.localOnly": "仅限本机节点",
-  "resources.remoteScope": "所选目标的资源",
-  "resources.remoteScopeHint":
-    "登记不等于控制授权，子节点必须明确授予本控制节点 owner。读取失败或版本不支持时，不会回退操作本机资源。",
-  "resources.remoteWriteHint":
-    "写入需要 IPAM v2、子节点当前 owner 授权、目标处于启用状态且没有未决命令；检查回执后需刷新当前策略。",
-  "resources.remoteIntentHint":
-    "已保存的意图仍可能执行，不要换新命令重复创建。请查看持久任务并刷新当前策略；资源 ID 可从任务恢复，但不会重建历史实体。",
-  "resources.upgradeTarget":
-    "目标不支持 IPAM v2，请先升级；本页保持只读，不会回退操作本机资源。",
+  "resources.remoteWriteHint": "请先启用目标节点，并确认该节点已授权本机管理。",
+  "resources.upgradeTarget": "此节点不支持当前管理接口。",
   "resources.inventoryHint":
     "登记不会配置网卡或路由，也不证明地址所有权或健康；具体源地址必须已能在本机使用。",
   "resources.prefixes": "前缀",
@@ -24,7 +18,6 @@ export default {
   "resources.lookupReading": "正在读取该地址的目录记录…",
   "resources.lookupCancelled": "已取消读取，当前不显示地址记录。",
   "resources.lookupTargetFailed": "无法核实所选节点，尚未读取地址。",
-  "resources.lookupUnsupported": "该节点不支持按 ID 读取地址。",
   "resources.lookupNotFound": "所选节点未返回该 ID 的地址记录。",
   "resources.lookupFailed": "地址读取失败，请重新读取以确认当前记录。",
   "resources.lookupReadOnly":
@@ -91,8 +84,6 @@ export default {
     "当前已关闭旧版 / 默认路由，也未授权地址或地址池；这会拒绝该用户所有新的路由请求，现有流仍继续使用原出口。",
   "resources.permissionUnknown":
     "路由权限未知，请成功刷新后再编辑；不会默认授予兼容路由。",
-  "resources.remoteUnsupported":
-    "C3 v1 的 IP 资源权限仅支持本机，请到目标节点自身管理。",
   "resources.observations": "健康观测",
   "resources.observationHint":
     "成功仅代表表中这次本地绑定或指定数值 TCP 目标建连成功；仅绑定不能证明公网、UDP、QUIC 或整个前缀健康。缺失或过期的观测保持未知，检查不会修改路由策略。",
@@ -154,25 +145,4 @@ export default {
   "resources.failed": "检查失败",
   "resources.family_mismatch": "地址族不匹配",
   "resources.cancelled": "检查已取消",
-  "resources.changePending": "正在提交资源变更",
-  "resources.changePendingHint":
-    "正在等待回复。离开页面或检查会话不能撤销已保存的变更。",
-  "resources.changeWaitingHint":
-    "任务已受理。请先核对原任务及当前资源，再开始新的变更。",
-  "resources.changeRejectedHint":
-    "请求在写入前被拒绝。读取当前状态后，可明确开始新操作。",
-  "resources.changeObservationHint":
-    "这是当前状态，不会自动确认或重发旧请求。同名资源不能证明是这次创建的结果。",
-  "resources.changeNotReady": "当前状态尚不允许新的变更。",
-  "resources.changeTicketChanged":
-    "当前任务与保留的原任务不同，不能据此确认上次结果。",
-  "resources.readChangeState": "读取当前资源状态",
-  "resources.changeNewResource": "新资源，ID 尚未确认",
-  "resources.changeMemberId": "成员地址 ID",
-  "resources.changeMemoryHint":
-    "浏览器保留一份不含秘密的核对记录，但不能找回丢失的回复或密码，也不会授权重发请求。",
-  "resources.changeRestored": "资源变更需要核对",
-  "resources.changeRestoredHint":
-    "已恢复浏览器记录。开始新变更前，请先读取当前状态。其中的任务 ID 仅供参考，不能据此重试或终止任务。",
-  "resources.changeCapacity": "待核对的节点已达上限，请先处理现有变更。",
 };

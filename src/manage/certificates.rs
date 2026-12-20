@@ -6,6 +6,7 @@
 //! revocation status, listener readiness or reachability. No private key,
 //! filesystem path, certificate name or issuer text enters this projection.
 
+use crate::manage::{ListenerId, NodeId};
 use std::{
     io,
     sync::{Arc, OnceLock},
@@ -96,7 +97,7 @@ impl Descriptor {
 /// TLS observation together. Plaintext listeners carry Disabled, not Pending.
 #[derive(Clone, Debug)]
 pub(super) struct ProxyIdentity {
-    pub(super) id: String,
+    pub(super) id: ListenerId,
     pub(super) protocol: proxy::Protocol,
     pub(super) state: State,
     pub(super) source: Source,
@@ -115,7 +116,7 @@ pub(super) enum ManagementSource {
 pub(super) struct Entry {
     pub(super) role: Role,
     pub(super) source: Source,
-    pub(super) id: Option<String>,
+    pub(super) id: Option<ListenerId>,
     pub(super) protocol: Option<proxy::Protocol>,
     pub(super) state: State,
     pub(super) valid_now: Option<bool>,
@@ -125,7 +126,7 @@ pub(super) struct Entry {
 /// successful TLS handshake is inferred from a certificate's validity interval.
 #[derive(Clone, Debug)]
 pub(super) struct Snapshot {
-    pub(super) node_id: String,
+    pub(super) node_id: NodeId,
     pub(super) observed_at_unix_s: Option<i64>,
     pub(super) entries: Vec<Entry>,
 }
@@ -140,7 +141,7 @@ pub(super) struct Coverage {
 }
 
 struct Inventory {
-    node_id: String,
+    node_id: NodeId,
     management: ManagementSource,
     node: State,
     proxies: proxy::Certificates,
@@ -154,17 +155,15 @@ pub(super) struct Handle(Arc<Inventory>);
 
 impl Handle {
     pub(super) fn new(
-        node_id: String,
+        node_id: NodeId,
         management: ManagementSource,
         node: State,
         proxies: proxy::Certificates,
     ) -> io::Result<Self> {
-        if !super::store::valid_id(&node_id)
-            || matches!(
-                &management,
-                ManagementSource::Manual(State::Disabled | State::Pending)
-            )
-            || matches!(&node, State::Pending)
+        if matches!(
+            &management,
+            ManagementSource::Manual(State::Disabled | State::Pending)
+        ) || matches!(&node, State::Pending)
         {
             return Err(unavailable());
         }
@@ -231,7 +230,7 @@ impl Handle {
             now,
         ));
         for proxy in proxies {
-            if !super::store::valid_id(&proxy.id) || matches!(proxy.state, State::Pending) {
+            if matches!(proxy.state, State::Pending) {
                 return Err(unavailable());
             }
             entries.push(entry(
@@ -254,7 +253,7 @@ impl Handle {
 fn entry(
     role: Role,
     source: Source,
-    id: Option<String>,
+    id: Option<ListenerId>,
     protocol: Option<proxy::Protocol>,
     state: State,
     now: Option<i64>,

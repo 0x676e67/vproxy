@@ -1,153 +1,79 @@
 import type { ManagementClient } from "./client";
+import type { WriteResult } from "./contract";
 import { ApiError } from "./error";
-import { userInput, type ChangeResult } from "./proxy";
-import {
-  nextCommand,
-  type Mutation,
-  type RemotePolicy,
-  type Owner,
-  type Submission,
-  type Target,
-} from "./targets";
+import type { PolicyStatus } from "./proxy";
+import { targetEligible, type Target } from "./targets";
 
-export type ProxyScope =
-  { kind: "local" } | { kind: "target"; target: Target; policy: RemotePolicy };
-/** Remote ownership restricts local writes, not non-secret local inspection. */
-export function scopeAccess(
-  scope: ProxyScope | null,
-  owner: Owner | null,
-  blocked: boolean,
+export interface PolicyContext {
+  policy: PolicyStatus;
+  target: Target | null;
+  localNodeId: string;
+}
+
+export interface ChangeScope {
+  target: Target | null;
+  node: string;
+  epoch: string;
+  revision: string;
+}
+export type Saved = Pick<WriteResult<"/proxy/changes">, "revision" | "applied">;
+
+export function policyWritable(context: PolicyContext | null): boolean {
+  return (
+    !!context &&
+    controlsProxy(
+      context.target,
+      context.policy.controller_node_id,
+      context.localNodeId,
+    )
+  );
+}
+export function controlsProxy(
+  target: Target | null,
+  owner: string | null,
+  localNodeId: string,
 ) {
-  const readDisabled = blocked || !scope;
+  if (!target) return owner === null;
+  return targetEligible(target) && owner === localNodeId;
+}
+/** The settings revision belongs to the endpoint list. Other edits use the policy revision. */
+export function policyScope(
+  context: PolicyContext,
+  revision = context.policy.saved_revision,
+): ChangeScope {
+  if (!policyWritable(context))
+    throw new ApiError("server", "node_control_denied", 403);
   return {
-    readDisabled,
-    writeDisabled:
-      readDisabled ||
-      (scope?.kind === "local" && owner?.controller_node_id !== null),
+    target: context.target,
+    node: context.policy.node_id,
+    epoch: context.policy.controller_epoch,
+    revision,
   };
 }
-export interface ScopeChange extends Omit<ChangeResult, "revision"> {
-  revision: string | null;
-  submission: Submission | null;
-}
-type Operation =
-  | "createUser"
-  | "updateUser"
-  | "userState"
-  | "deleteUser"
-  | "createCredential"
-  | "credentialState"
-  | "rotateCredential"
-  | "revokeCredential";
-/** A small fixed protocol adapter, not an arbitrary request/CRUD framework. */
-export type ProxyOperations = {
-  [K in Operation]: (
-    ...args: Parameters<ManagementClient[K]>
-  ) => Promise<ScopeChange>;
-};
 
-export function proxyOperations(
+export async function readPolicyContext(
   client: ManagementClient,
-  scope: ProxyScope,
-): ProxyOperations {
-  const local = async (
-    result: Promise<ChangeResult>,
-  ): Promise<ScopeChange> => ({ ...(await result), submission: null });
-  const remote = async (
-    mutation: Mutation,
-    revision: string,
-    csrf: string,
-    signal: AbortSignal,
-  ): Promise<ScopeChange> => {
-    if (scope.kind !== "target") throw new ApiError("format");
-    // A credential page can have moved ahead of the last verified policy read.
-    // Do not invent a new command sequence from stale browser state.
-    if (scope.policy.saved_revision !== revision)
-      throw new ApiError("server", "policy_conflict", 409);
-    const submitted = await client.targetCommand(
-      scope.target.node_id,
-      {
-        expected_target_revision: scope.target.revision,
-        controller_epoch: scope.policy.controller_epoch,
-        command_id: nextCommand(scope.policy.last_terminal_command),
-        expected_policy_revision: revision,
-        mutation,
-      },
-      csrf,
-      signal,
-    );
-    const response = submitted.response;
-    const result: ScopeChange = {
-      revision: response?.receipt.policy_revision ?? null,
-      user: response?.user ?? null,
-      credential: response?.credential ?? null,
-      secret: response?.secret ?? null,
-      submission: submitted,
-    };
-    // Secret UI owns the sole retained reference; metadata/ticket views do not.
-    if (response) {
-      response.secret = null;
-      response.secret_available = false;
-    }
-    return result;
-  };
-  return {
-    createUser: (input, revision, csrf, signal) =>
-      scope.kind === "local"
-        ? local(client.createUser(input, revision, csrf, signal))
-        : remote(
-            { ...userInput(input), action: "create_user" },
-            revision,
-            csrf,
-            signal,
-          ),
-    updateUser: (id, input, revision, csrf, signal) =>
-      scope.kind === "local"
-        ? local(client.updateUser(id, input, revision, csrf, signal))
-        : remote(
-            { ...userInput(input), action: "update_user", id },
-            revision,
-            csrf,
-            signal,
-          ),
-    userState: (id, active, revision, csrf, signal) =>
-      scope.kind === "local"
-        ? local(client.userState(id, active, revision, csrf, signal))
-        : remote(
-            { action: "set_user_active", id, active },
-            revision,
-            csrf,
-            signal,
-          ),
-    deleteUser: (id, revision, csrf, signal) =>
-      scope.kind === "local"
-        ? local(client.deleteUser(id, revision, csrf, signal))
-        : remote({ action: "delete_user", id }, revision, csrf, signal),
-    createCredential: (user_id, revision, csrf, signal) =>
-      scope.kind === "local"
-        ? local(client.createCredential(user_id, revision, csrf, signal))
-        : remote(
-            { action: "create_credential", user_id },
-            revision,
-            csrf,
-            signal,
-          ),
-    credentialState: (id, active, revision, csrf, signal) =>
-      scope.kind === "local"
-        ? local(client.credentialState(id, active, revision, csrf, signal))
-        : remote(
-            { action: "set_credential_active", id, active },
-            revision,
-            csrf,
-            signal,
-          ),
-    rotateCredential: (id, revision, csrf, signal) =>
-      scope.kind === "local"
-        ? local(client.rotateCredential(id, revision, csrf, signal))
-        : remote({ action: "rotate_credential", id }, revision, csrf, signal),
-    revokeCredential: (id, revision, csrf, signal) =>
-      scope.kind === "local"
-        ? local(client.revokeCredential(id, revision, csrf, signal))
-        : remote({ action: "revoke_credential", id }, revision, csrf, signal),
-  };
+  peer: string | null,
+  signal: AbortSignal,
+): Promise<PolicyContext> {
+  const localNodeId =
+    peer === null ? null : (await client.node(signal)).node_id;
+  const target = peer === null ? null : await client.target(peer, signal);
+  const policy = await client.policy(peer, signal);
+  return { target, policy, localNodeId: localNodeId ?? policy.node_id };
+}
+
+/** A separately paged resource must still belong to the policy being edited. */
+export async function readPolicyView<T extends { revision: string }>(
+  client: ManagementClient,
+  peer: string | null,
+  signal: AbortSignal,
+  read: () => Promise<T>,
+  conflict = "policy_conflict",
+) {
+  const context = await readPolicyContext(client, peer, signal);
+  const data = await read();
+  if (data.revision !== context.policy.saved_revision)
+    throw new ApiError("server", conflict, 409);
+  return { context, data };
 }

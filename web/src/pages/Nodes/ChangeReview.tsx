@@ -23,7 +23,6 @@ export default function ChangeReview({
 }) {
   const { t } = useMessages();
   if (
-    change.intent.kind === "maintenance" ||
     change.intent.kind === "runtime-drain" ||
     change.intent.kind === "proxy-service"
   )
@@ -148,14 +147,8 @@ export default function ChangeReview({
                         },
                         {
                           key: "state",
-                          label: t("control.deliveryEnabled"),
-                          children: t(
-                            observed.target.retired
-                              ? "control.retired"
-                              : observed.target.active
-                                ? "control.configured"
-                                : "control.paused",
-                          ),
+                          label: t("control.managementEnabled"),
+                          children: t(`control.${observed.target.state}`),
                         },
                       ]
                     : []),

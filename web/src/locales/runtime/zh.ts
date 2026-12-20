@@ -10,17 +10,17 @@ export default {
   "runtime.wait":
     "长时间 UDP 关联、隧道或 keepalive 连接可能一直等待。本页不会强制停止，也不会重发 POST。",
   "runtime.boundary":
-    "排空完成表示本机转发驱动及其拥有者已结束，不证明对端收到数据、远端缓冲区为空或流量已结清。租约计数为零也不能证明完成。",
+    "排空完成只表示所选节点的转发任务及其驱动都已结束。对端是否收到数据、远端缓冲区是否清空、流量是否结清仍需另行确认。租约数为零也可能仍在排空。",
   "runtime.pausedRequired": "请先保存暂停新代理任务的设置，再执行排空。",
   "runtime.restart":
     "此实例已离开服务状态。恢复监听需要显式重启转发；修改已保存准入设置无法恢复这些监听。",
   "runtime.resumeBlocked":
     "尚未确认可继续服务的实例，不能恢复准入。请检查转发状态；已排空实例需要显式重启。",
   "runtime.unavailable": "此节点没有可用的转发实例。",
-  "runtime.unsupported": "此节点不支持运行态观测。",
   "runtime.originalUnknown":
     "未找到原运行实例或请求，原结果仍然未知。新实例或当前状态不能认领这个结果，请勿再次提交。",
-  "runtime.retained": "已保留原排空请求，请打开对应节点卡片审阅。",
+  "runtime.retained": "待审阅的排空请求",
+  "runtime.locate": "查找节点",
   "runtime.pending": "正在提交本次排空请求……",
   "runtime.unknown":
     "请保留原请求以便审阅。202 只表示已接受，不表示排空完成。请精确查询原请求；刷新当前状态不能证明原结果。",
@@ -33,7 +33,7 @@ export default {
   "runtime.active": "观测准入租约数",
   "runtime.serving": "正在服务",
   "runtime.draining": "正在排空",
-  "runtime.drained": "本机排空完成",
+  "runtime.drained": "排空完成",
   "runtime.interrupted": "排空已中断",
   "runtime.failed": "排空失败",
   "runtime.ownerBlocked":

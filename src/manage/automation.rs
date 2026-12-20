@@ -6,6 +6,7 @@
 //! file, before storage may commit it. Neither metadata output nor errors contain
 //! the header, token, credential digest or SQL diagnostics.
 
+use crate::manage::PrincipalId;
 use std::{
     fs::{self, File, Metadata, OpenOptions},
     io::{self, Write},
@@ -14,27 +15,19 @@ use std::{
 
 use clap::{Subcommand, ValueEnum};
 
-use super::store;
+use super::store::{
+    self,
+    automation::{MAX_VALID_SECONDS, Scope},
+};
+use crate::access::{Name, Revision};
 
-const MAX_VALID_FOR_SECONDS: u64 = 90 * 24 * 60 * 60;
+impl ValueEnum for Scope {
+    fn value_variants<'a>() -> &'a [Self] {
+        &[Self::UsersRead, Self::UsersWrite]
+    }
 
-/// Issuance is explicit: rotation has no scope selector and cannot elevate an
-/// existing identity. Keep CLI spelling separate from the storage authority.
-#[derive(Clone, Copy, Default, ValueEnum)]
-pub enum Scope {
-    #[default]
-    #[value(name = "users:read")]
-    UsersRead,
-    #[value(name = "users:write")]
-    UsersWrite,
-}
-
-impl From<Scope> for store::automation::Scope {
-    fn from(scope: Scope) -> Self {
-        match scope {
-            Scope::UsersRead => Self::UsersRead,
-            Scope::UsersWrite => Self::UsersWrite,
-        }
+    fn to_possible_value(&self) -> Option<clap::builder::PossibleValue> {
+        Some(clap::builder::PossibleValue::new(self.as_str()))
     }
 }
 
@@ -48,12 +41,12 @@ pub enum Command {
         data_dir: Option<PathBuf>,
         /// Public display name, not a username or password
         #[arg(long)]
-        name: String,
+        name: Name,
         /// Local user access; writes exclude credentials and remote control
         #[arg(long, value_enum, default_value = "users:read")]
         scope: Scope,
         /// Required validity in seconds, from 60 to 7,776,000 (90 days)
-        #[arg(long, value_parser = clap::value_parser!(u64).range(60..=MAX_VALID_FOR_SECONDS))]
+        #[arg(long, value_parser = clap::value_parser!(u64).range(60..=MAX_VALID_SECONDS))]
         valid_for: u64,
         /// New private header file for `curl --header @FILE`; never overwritten
         #[arg(long)]
@@ -69,11 +62,11 @@ pub enum Command {
         #[arg(long)]
         data_dir: Option<PathBuf>,
         #[arg(long)]
-        id: String,
+        id: PrincipalId,
         #[arg(long)]
-        expected_generation: u64,
+        expected_generation: Revision,
         /// Required validity in seconds, from 60 to 7,776,000 (90 days)
-        #[arg(long, value_parser = clap::value_parser!(u64).range(60..=MAX_VALID_FOR_SECONDS))]
+        #[arg(long, value_parser = clap::value_parser!(u64).range(60..=MAX_VALID_SECONDS))]
         valid_for: u64,
         /// A different new private file; the old header is never replaced
         #[arg(long)]
@@ -84,9 +77,9 @@ pub enum Command {
         #[arg(long)]
         data_dir: Option<PathBuf>,
         #[arg(long)]
-        id: String,
+        id: PrincipalId,
         #[arg(long)]
-        expected_generation: u64,
+        expected_generation: Revision,
     },
 }
 
@@ -107,12 +100,11 @@ pub(super) fn run(command: Command) -> io::Result<()> {
             output,
         } => {
             let directory = super::directory(data_dir)?;
-            let mut header = HeaderOutput::claim(&output)?;
-            let view =
-                store::automation::create(&directory, &name, scope.into(), valid_for, |token| {
-                    header.deliver(token)
-                })
-                .map_err(issuance_error)?;
+            let header = HeaderOutput::claim(&output)?;
+            let view = store::automation::create(&directory, name, scope, valid_for, |token| {
+                header.deliver(token)
+            })
+            .map_err(issuance_error)?;
             write_view(&mut io::stdout().lock(), &view).map_err(saved_output_error)
         }
         Command::List { data_dir } => {
@@ -132,7 +124,7 @@ pub(super) fn run(command: Command) -> io::Result<()> {
             output,
         } => {
             let directory = super::directory(data_dir)?;
-            let mut header = HeaderOutput::claim(&output)?;
+            let header = HeaderOutput::claim(&output)?;
             let view = store::automation::rotate(
                 &directory,
                 &id,
@@ -163,7 +155,6 @@ struct HeaderOutput {
     file: File,
     #[cfg(unix)]
     parent: File,
-    attempted: bool,
 }
 
 impl HeaderOutput {
@@ -235,19 +226,12 @@ impl HeaderOutput {
             file,
             #[cfg(unix)]
             parent,
-            attempted: false,
         })
     }
 
     /// Storage invokes this once before commit. A failed or partial delivery may
     /// not be retried on the same handle, and the caller must retain the file.
-    fn deliver(&mut self, token: &str) -> io::Result<()> {
-        if std::mem::replace(&mut self.attempted, true) {
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                "automation header delivery was already attempted",
-            ));
-        }
+    fn deliver(mut self, token: &str) -> io::Result<()> {
         let result = (|| {
             validate_file(&self.file.metadata()?)?;
             write_header(&mut self.file, token)?;
@@ -311,18 +295,9 @@ pub(super) fn validate_file(metadata: &Metadata) -> io::Result<()> {
 }
 
 /// Write without constructing a second formatted copy of the one-time token.
-/// Validation prevents a future storage bug from injecting a second header.
+/// The only producer builds a canonical token from a node-issued ID, decimal
+/// generation and a base64url secret inside the issuance transaction.
 fn write_header(output: &mut impl Write, token: &str) -> io::Result<()> {
-    if token.is_empty()
-        || token.len() > 128
-        || !token
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b"-._~+/=".contains(&byte))
-    {
-        return Err(invalid_output(
-            "automation header token is not a bounded bearer value",
-        ));
-    }
     output.write_all(b"Authorization: Bearer ")?;
     output.write_all(token.as_bytes())?;
     output.write_all(b"\n")?;
@@ -338,7 +313,7 @@ fn write_view(output: &mut impl Write, view: &store::automation::View) -> io::Re
         view.id,
         name,
         view.generation,
-        view.scope,
+        view.scope.as_str(),
         view.created_at_unix_ms,
         view.expires_at_unix_ms,
         view.revoked

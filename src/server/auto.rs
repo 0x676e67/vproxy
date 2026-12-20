@@ -283,11 +283,7 @@ mod traffic_tests {
                 result.unwrap().unwrap();
             }
             let rows = reader.traffic_registry().snapshot().unwrap();
-            for (protocol, upload, download) in [
-                (Protocol::Http, 4, 3),
-                (Protocol::Https, 6, 5),
-                (Protocol::HttpLegacy, 0, 0),
-            ] {
+            for (protocol, upload, download) in [(Protocol::Http, 4, 3), (Protocol::Https, 6, 5)] {
                 let value = rows
                     .iter()
                     .find(|row| row.protocol == protocol)

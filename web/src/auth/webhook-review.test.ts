@@ -45,6 +45,8 @@ describe("non-secret webhook review assertions", () => {
       deliveryId: deliveryFixture().id,
       attempts: 1,
     };
+    expect(webhookCodec.decode(retry)).toEqual(retry);
+    expect(webhookCodec.decode({ ...retry, revision: "0" })).toBeNull();
     expect(webhookResult(retry, { ...value, pending: deliveryFixture() })).toBe(
       "unknown",
     );

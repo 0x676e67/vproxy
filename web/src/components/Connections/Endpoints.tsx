@@ -12,26 +12,28 @@ import {
 } from "antd";
 import { useEffect, useRef, useState } from "react";
 import { ApiError, apiError } from "../../api/client";
-import { connectionUrl, endpointChoices } from "../../api/endpoints";
-import type { EndpointSelection } from "../../api/endpointSettings";
+import { connectionUrl, listenerChoices } from "../../api/endpoints";
+import type {
+  EndpointSelection,
+  EndpointSettings,
+} from "../../api/endpointSettings";
+import { changeUnknown } from "../../api/error";
+import {
+  policyWritable,
+  readPolicyContext,
+  type PolicyContext,
+} from "../../api/scope";
+import { nextRevision } from "../../api/proxy";
 import { errorMessage } from "../../api/messages";
-import { routingWritable } from "../../api/remoteRouting";
-import { nextCommand } from "../../api/targets";
 import { useManagement } from "../../auth/context";
 import { useMessages, type MessageKey } from "../../hooks/useMessages";
 import EndpointEditor from "./EndpointEditor";
-import {
-  effectiveEndpoints,
-  readEndpointView,
-  sameEndpointWriteView,
-  type EndpointView,
-} from "./endpointState";
 
 interface ReadState {
   peer: string | null;
   nodeId: string | undefined;
   epoch: number;
-  value: EndpointView | null;
+  value: { settings: EndpointSettings; context: PolicyContext } | null;
   error: ApiError | null;
 }
 
@@ -57,7 +59,6 @@ export default function EndpointButton({
     detached: boolean;
   } | null>(null);
   const [notice, setNotice] = useState<MessageKey | null>(null);
-  const [blocked, setBlocked] = useState(false);
   const [unknown, setUnknown] = useState(false);
   const [reviewed, setReviewed] = useState(false);
   const [writing, setWriting] = useState(false);
@@ -73,12 +74,12 @@ export default function EndpointButton({
       ? view
       : null;
   const value = current?.value;
-  const catalog = value?.catalog;
   const settings = value?.settings;
-  const ticket = value?.context.job;
+  const blocked = !!current?.error;
+  const refreshSession = current?.error?.code === "invalid_csrf";
   const loading = open && current === null;
 
-  const read = async (check = false, review = false) => {
+  const read = async (review = false) => {
     if (!state.session || state.busy || disabled || pending.current) return;
     const work = new AbortController();
     const id = ++serial.current;
@@ -93,27 +94,21 @@ export default function EndpointButton({
     try {
       const result = await controller.resource(
         state.session,
-        async (client, csrf, signal) => {
+        async (client, _csrf, signal) => {
+          const context = await readPolicyContext(client, peer, signal);
+          signal.throwIfAborted();
+          const settings = await client.endpointSettings(peer, signal);
           if (
-            check &&
-            peer !== null &&
-            ticket?.resource === "proxy_endpoints"
-          ) {
-            await client.refreshEndpointCommand(
-              peer,
-              ticket.job_id,
-              csrf,
-              signal,
-            );
-            if (signal.aborted) throw new DOMException("Aborted", "AbortError");
-          }
-          return readEndpointView(client, peer, nodeId, signal);
+            settings.node_id !== context.policy.node_id ||
+            (nodeId !== undefined && settings.node_id !== nodeId)
+          )
+            throw new ApiError("format");
+          return { settings, context };
         },
         work.signal,
       );
       if (valid(work, id)) {
         setView({ peer, nodeId, epoch, value: result, error: null });
-        setBlocked(false);
         setReviewed(reviewAfterWrite && mutation.current === null);
       }
     } catch (error) {
@@ -122,7 +117,7 @@ export default function EndpointButton({
           peer,
           nodeId,
           epoch,
-          value: value ?? null,
+          value: null,
           error: apiError(error),
         });
     } finally {
@@ -137,7 +132,6 @@ export default function EndpointButton({
     setBusy(false);
     setEditing(null);
     setNotice(null);
-    setBlocked(false);
     setReviewed(false);
     if (open && state.phase === "authenticated" && !state.busy && !disabled)
       void read();
@@ -189,12 +183,11 @@ export default function EndpointButton({
       state.busy ||
       pending.current ||
       mutation.current ||
-      !value?.settings ||
+      !value ||
       !editing ||
       blocked ||
       unknown ||
-      metadataPending ||
-      !routingWritable(value.context)
+      !policyWritable(value.context)
     )
       return;
     const work = new AbortController();
@@ -205,15 +198,12 @@ export default function EndpointButton({
     pending.current = work;
     setBusy(true);
     setNotice(null);
-    let dispatched = false;
+    let refresh = false;
     try {
-      const result = await controller.resource(
+      await controller.resource(
         state.session,
         async (client, csrf, signal) => {
-          const fresh = await readEndpointView(client, peer, nodeId, signal);
-          sameEndpointWriteView(before, fresh);
-          if (signal.aborted) throw new DOMException("Aborted", "AbortError");
-          const previous = before.settings!;
+          const previous = before.settings;
           const collection = detached ? previous.detached : previous.listeners;
           if (
             !collection.some((entry) => entry.id === listenerId) ||
@@ -222,116 +212,36 @@ export default function EndpointButton({
             throw new ApiError("format");
           // Validate finite counters before dispatch; a local validation error
           // must not be presented as a possibly committed network operation.
-          nextCommand(previous.revision);
-          if (peer === null) {
-            dispatched = true;
-            mutation.current = work;
-            setWriting(true);
-            const saved = await client.setEndpointSelection(
-              listenerId,
-              selection,
-              previous.revision,
-              previous.generation,
-              csrf,
-              signal,
-            );
-            if (saved.node_id !== previous.node_id)
-              throw new ApiError("format");
-            const changed = saved.listeners.find(
-              (entry) => entry.id === listenerId,
-            );
-            if (
-              detached
-                ? !!changed ||
-                  saved.detached.some((entry) => entry.id === listenerId)
-                : !changed ||
-                  changed.selection.mode !== selection.mode ||
-                  (selection.mode === "custom" &&
-                    (changed.selection.mode !== "custom" ||
-                      changed.selection.public_address !==
-                        selection.public_address))
-            )
-              throw new ApiError("format");
-            return { settings: saved, submission: null };
-          }
-          if (fresh.context.scope.kind !== "target")
-            throw new ApiError("format");
-          const scope = fresh.context.scope;
-          const commandId = nextCommand(scope.policy.last_terminal_command);
-          dispatched = true;
+          nextRevision(previous.revision);
+          signal.throwIfAborted();
           mutation.current = work;
           setWriting(true);
-          return {
-            settings: null,
-            submission: await client.targetEndpointCommand(
-              peer,
-              {
-                expected_target_revision: scope.target.revision,
-                controller_epoch: scope.policy.controller_epoch,
-                command_id: commandId,
-                expected_metadata_revision: previous.revision,
-                mutation: {
-                  listener_id: listenerId,
-                  generation: previous.generation,
-                  selection,
-                },
-              },
-              csrf,
-              signal,
-            ),
-          };
+          return client.setEndpointSelection(
+            before.context,
+            previous,
+            listenerId,
+            selection,
+            csrf,
+            signal,
+          );
         },
         work.signal,
       );
       if (!valid(work, id)) return;
       setEditing(null);
-      if (result.settings) {
-        setView({
-          peer,
-          nodeId,
-          epoch,
-          error: null,
-          value: {
-            ...before,
-            settings: result.settings,
-            catalog: effectiveEndpoints(result.settings),
-          },
-        });
-        setNotice("connections.declarationSaved");
-      } else if (result.submission) {
-        const saved = result.submission.job;
-        setView({
-          peer,
-          nodeId,
-          epoch,
-          error: null,
-          value: { ...before, context: { ...before.context, job: saved } },
-        });
-        setBlocked(true);
-        setNotice(
-          saved.state === "saved"
-            ? "connections.remoteSaved"
-            : saved.state === "rejected"
-              ? "connections.declarationRejected"
-              : "connections.declarationQueued",
-        );
-      }
+      setNotice("connections.declarationSaved");
+      refresh = true;
     } catch (error) {
       if (valid(work, id)) {
-        const failure = apiError(error);
-        setView({ peer, nodeId, epoch, value: before, error: failure });
-        setBlocked(true);
-        // Known 4xx rejections differ from a network/format/server uncertainty.
-        if (
-          dispatched &&
-          !(
-            failure.kind === "server" &&
-            failure.status !== undefined &&
-            failure.status >= 400 &&
-            failure.status < 500
-          )
-        )
-          setUnknown(true);
+        if (mutation.current === work && changeUnknown(error)) setUnknown(true);
+        else
+          setView({
+            peer,
+            nodeId,
+            epoch,
+            value: before,
+            error: apiError(error),
+          });
       }
     } finally {
       if (mutation.current === work) {
@@ -343,47 +253,15 @@ export default function EndpointButton({
         setBusy(false);
       }
     }
+    if (refresh) await read();
   };
-  const metadataPending =
-    ticket?.resource === "proxy_endpoints" &&
-    (ticket.state === "pending" ||
-      ticket.state === "blocked" ||
-      (ticket.state === "saved" &&
-        (!settings ||
-          ticket.metadata_revision === null ||
-          BigInt(settings.revision) < BigInt(ticket.metadata_revision))));
-  const editable =
-    !!settings &&
-    routingWritable(value?.context ?? null) &&
-    !busy &&
-    !writing &&
-    !blocked &&
-    !unknown &&
-    !metadataPending;
-  const canCopy =
-    !busy &&
-    !writing &&
-    !blocked &&
-    !metadataPending &&
-    !unknown &&
-    !loading &&
-    !current?.error &&
-    !disabled &&
-    !state.busy;
-  const canBeginNew =
-    unknown &&
-    reviewed &&
-    !busy &&
-    !writing &&
-    !pending.current &&
-    !mutation.current &&
-    !blocked &&
-    !metadataPending &&
-    !current?.error &&
-    !disabled &&
-    !state.busy &&
-    !!settings &&
-    routingWritable(value?.context ?? null);
+  const ready =
+    !busy && !writing && !blocked && !loading && !disabled && !state.busy;
+  const authorized = policyWritable(value?.context ?? null);
+  const writable = ready && authorized;
+  const editable = writable && !unknown;
+  const canCopy = ready && !unknown;
+  const canBeginNew = writable && unknown && reviewed;
   const entry =
     editing && settings?.listeners.find((item) => item.id === editing.id);
   const detachedEntry =
@@ -395,9 +273,7 @@ export default function EndpointButton({
       )}
       {notice && (
         <Alert
-          type={
-            notice === "connections.declarationRejected" ? "warning" : "info"
-          }
+          type={notice === "connections.declarationSaved" ? "success" : "info"}
           showIcon
           title={t(notice)}
         />
@@ -435,18 +311,16 @@ export default function EndpointButton({
               <Button
                 loading={busy}
                 disabled={busy || loading || disabled || state.busy}
-                onClick={() => void read(false, true)}
+                onClick={() =>
+                  void (refreshSession ? controller.check() : read(true))
+                }
               >
-                {t("connections.readLatest")}
+                {t(
+                  refreshSession
+                    ? "users.checkSession"
+                    : "connections.readLatest",
+                )}
               </Button>
-              {ticket?.resource === "proxy_endpoints" && peer !== null && (
-                <Button
-                  disabled={busy || disabled || state.busy}
-                  onClick={() => void read(true, true)}
-                >
-                  {t("connections.checkDeclaration")}
-                </Button>
-              )}
               {unknown && (
                 <Button
                   disabled={!canBeginNew}
@@ -475,20 +349,14 @@ export default function EndpointButton({
                 <Spin /> {t("connections.reading")}
               </div>
             )}
-            {editing && !editing.detached && entry ? (
+            {settings && editing && !editing.detached && entry ? (
               <EndpointEditor
                 key={
-                  settings!.revision +
-                  ":" +
-                  settings!.generation +
-                  ":" +
-                  entry.id
+                  settings.revision + ":" + settings.generation + ":" + entry.id
                 }
                 entry={entry}
                 busy={busy}
-                blocked={
-                  blocked || unknown || !routingWritable(value?.context ?? null)
-                }
+                blocked={blocked || unknown || !authorized}
                 notice={feedback}
                 cancel={() => setEditing(null)}
                 submit={save}
@@ -517,7 +385,7 @@ export default function EndpointButton({
                     disabled={
                       blocked ||
                       unknown ||
-                      !routingWritable(value?.context ?? null)
+                      !policyWritable(value?.context ?? null)
                     }
                     onClick={() => void save({ mode: "inherit" })}
                   >
@@ -528,7 +396,7 @@ export default function EndpointButton({
             ) : (
               <>
                 {feedback}
-                {catalog && (
+                {settings && (
                   <>
                     <Descriptions
                       column={1}
@@ -542,7 +410,7 @@ export default function EndpointButton({
                               code
                               className="managed-identifier"
                             >
-                              {catalog.node_id}
+                              {settings.node_id}
                             </Typography.Text>
                           ),
                         },
@@ -550,20 +418,16 @@ export default function EndpointButton({
                           key: "running",
                           label: t("connections.observedState"),
                           children: t(
-                            catalog.proxy_running
+                            settings.proxy_running
                               ? "connections.running"
                               : "connections.stopped",
                           ),
                         },
-                        ...(settings
-                          ? [
-                              {
-                                key: "revision",
-                                label: t("connections.metadataRevision"),
-                                children: settings.revision,
-                              },
-                            ]
-                          : []),
+                        {
+                          key: "revision",
+                          label: t("connections.metadataRevision"),
+                          children: settings.revision,
+                        },
                       ]}
                     />
                     <Alert
@@ -571,84 +435,36 @@ export default function EndpointButton({
                       showIcon
                       title={t("connections.connectivityNotTested")}
                     />
-                    {!settings && (
-                      <Alert
-                        type="info"
-                        showIcon
-                        title={t("connections.managementUnsupported")}
-                      />
-                    )}
-                    {settings && !routingWritable(value?.context ?? null) && (
+                    {!authorized && (
                       <Alert
                         type="warning"
                         showIcon
-                        title={t(
-                          ticket?.state === "pending" ||
-                            ticket?.state === "blocked"
-                            ? "connections.otherCommand"
-                            : "control.denied",
-                        )}
+                        title={t("control.denied")}
                       />
                     )}
-                    {ticket?.resource === "proxy_endpoints" && (
-                      <Alert
-                        type="info"
-                        title={t("connections.metadataTicket")}
-                        description={
-                          <Space orientation="vertical">
-                            <Typography.Text>
-                              {t(
-                                ticket.state === "saved"
-                                  ? "connections.metadataSaved"
-                                  : `control.job.${ticket.state}`,
-                              )}
-                            </Typography.Text>
-                            <Typography.Text
-                              code
-                              className="managed-identifier"
-                            >
-                              {ticket.job_id}
-                            </Typography.Text>
-                          </Space>
-                        }
-                      />
-                    )}
-                    {ticket?.resource === "proxy_endpoints" &&
-                      ticket.state === "blocked" && (
-                        <Alert
-                          type="warning"
-                          title={t("connections.blockedTicket")}
-                        />
-                      )}
-                    {!catalog.listeners.length && (
+                    {!settings.listeners.length && (
                       <Empty description={t("connections.noListeners")} />
                     )}
-                    {catalog.listeners.map((listener, index) => {
-                      const setting = settings?.listeners[index];
-                      const choices = endpointChoices({
-                        ...catalog,
-                        listeners: [listener],
-                      });
+                    {settings.listeners.map((listener, index) => {
+                      const choices = listenerChoices(listener, index);
                       return (
                         <Card
-                          key={setting?.id ?? index + ":" + listener.protocol}
+                          key={listener.id}
                           size="small"
                           title={listener.protocol.toUpperCase()}
                           extra={
-                            setting && (
-                              <Button
-                                size="small"
-                                disabled={!editable}
-                                onClick={() =>
-                                  setEditing({
-                                    id: setting.id,
-                                    detached: false,
-                                  })
-                                }
-                              >
-                                {t("connections.editAddress")}
-                              </Button>
-                            )
+                            <Button
+                              size="small"
+                              disabled={!editable}
+                              onClick={() =>
+                                setEditing({
+                                  id: listener.id,
+                                  detached: false,
+                                })
+                              }
+                            >
+                              {t("connections.editAddress")}
+                            </Button>
                           }
                         >
                           <Space
@@ -687,17 +503,13 @@ export default function EndpointButton({
                                       </Typography.Text>
                                     ),
                                 },
-                                ...(setting
-                                  ? [
-                                      {
-                                        key: "selection",
-                                        label: t("connections.selectionMode"),
-                                        children: t(
-                                          `connections.mode.${setting.selection.mode}`,
-                                        ),
-                                      },
-                                    ]
-                                  : []),
+                                {
+                                  key: "selection",
+                                  label: t("connections.selectionMode"),
+                                  children: t(
+                                    `connections.mode.${listener.selection.mode}`,
+                                  ),
+                                },
                               ]}
                             />
                             {choices.map((choice) => (
@@ -728,7 +540,7 @@ export default function EndpointButton({
                         </Card>
                       );
                     })}
-                    {!!settings?.detached.length && (
+                    {!!settings.detached.length && (
                       <Collapse
                         items={[
                           {
@@ -806,11 +618,9 @@ export default function EndpointButton({
                               orientation="vertical"
                               className="full-width"
                             >
-                              {settings && (
-                                <Typography.Paragraph>
-                                  {t("connections.metadataOnlyHint")}
-                                </Typography.Paragraph>
-                              )}
+                              <Typography.Paragraph>
+                                {t("connections.metadataOnlyHint")}
+                              </Typography.Paragraph>
                               <Typography.Paragraph>
                                 {t("connections.endpointHint")}
                               </Typography.Paragraph>

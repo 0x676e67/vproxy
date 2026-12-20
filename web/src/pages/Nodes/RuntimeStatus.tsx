@@ -8,9 +8,10 @@ import {
   Typography,
 } from "antd";
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
-import { ApiError, apiError } from "../../api/error";
+import { type ApiError, apiError } from "../../api/error";
 import { errorMessage } from "../../api/messages";
 import { drainNonce, type RuntimeStatus as Status } from "../../api/runtime";
+import { controlsProxy } from "../../api/scope";
 import type { Target } from "../../api/targets";
 import { useManagement } from "../../auth/context";
 import type { Intent, Token } from "../../auth/node-changes";
@@ -49,12 +50,9 @@ export default function RuntimeStatus({
   const scope = state.session
     ? { administratorId: state.session.administrator.id, nodeId: localNodeId }
     : null;
-  const change = scope ? changes.find(scope) : null;
-  const own =
-    change?.intent.kind === "runtime-drain" && change.intent.targetId === peer
-      ? change
-      : null;
-  const intent = own?.intent.kind === "runtime-drain" ? own.intent : null;
+  const change = scope ? changes.find(scope, peer) : null;
+  const intent = change?.intent.kind === "runtime-drain" ? change.intent : null;
+  const own = intent ? change : null;
   const [expanded, setExpanded] = useState<string | null>(null);
   const open = expanded === binding || own !== null;
   const [view, setView] = useState<View | null>(null);
@@ -92,13 +90,12 @@ export default function RuntimeStatus({
     identity.current === binding &&
     controller.generation() === epoch;
   const controlled = (snapshot: View) =>
-    peer === null
-      ? snapshot.status.ownership.controller_node_id === null
-      : snapshot.target?.node_id === peer &&
-        snapshot.target.active &&
-        !snapshot.target.retired &&
-        !snapshot.target.rollback_detected &&
-        snapshot.status.ownership.controller_node_id === localNodeId;
+    (snapshot.target?.node_id ?? null) === peer &&
+    controlsProxy(
+      snapshot.target,
+      snapshot.status.ownership.controller_node_id,
+      localNodeId,
+    );
   const writable =
     !!scope &&
     !!actual?.fresh &&
@@ -109,7 +106,7 @@ export default function RuntimeStatus({
     !loading &&
     !read.current &&
     !write.current &&
-    changes.available(scope) &&
+    changes.available(scope, peer) &&
     controlled(actual) &&
     !actual.status.saved_accepting &&
     actual.status.runtime?.phase === "serving";
@@ -164,7 +161,7 @@ export default function RuntimeStatus({
       );
       if (!current()) return;
       setView(result);
-      if (token && scope && changes.find(scope)?.token === token) {
+      if (token && scope && changes.find(scope, peer)?.token === token) {
         changes.observe(token, {
           generation: epoch,
           owner: result.status.ownership,
@@ -217,50 +214,16 @@ export default function RuntimeStatus({
     write.current = request;
     setWorking(binding);
     setFailure(null);
-    let token: Token | null = null,
-      admitted = false;
     const current = () =>
-      belongs() &&
-      !request.signal.aborted &&
-      write.current === request &&
-      controller.snapshot().session === session &&
-      !controller.snapshot().busy;
-    const cancelled = () => {
-      if (token) {
-        if (admitted) changes.fail(token, new ApiError("network"));
-        else changes.notStarted(token);
-      }
-    };
-    request.signal.addEventListener("abort", cancelled, { once: true });
+      belongs() && write.current === request && !request.signal.aborted;
     try {
-      token = await changes.begin(scope, proposed, current);
-      if (!token) return;
-      const active = token;
-      if (!current()) {
-        changes.notStarted(active);
-        return;
-      }
-      const status = await controller.resource(
+      const status = await controller.submitNode(
         session,
-        async (client, csrf, signal) => {
-          admitted = true;
-          signal.addEventListener("abort", cancelled, { once: true });
-          try {
-            return await client.drainRuntime(
-              peer,
-              proposed.request,
-              proposed.targetRevision,
-              csrf,
-              signal,
-            );
-          } finally {
-            signal.removeEventListener("abort", cancelled);
-          }
-        },
-        request.signal,
+        { scope, intent: proposed, signal: request.signal, current },
+        (client, csrf, signal) =>
+          client.drainRuntime(snapshot.target, proposed.request, csrf, signal),
       );
-      if (!current()) throw new DOMException("Aborted", "AbortError");
-      changes.runtimeAccepted(active);
+      if (!status || !current()) return;
       setView({
         binding,
         status,
@@ -269,15 +232,11 @@ export default function RuntimeStatus({
         original: true,
       });
     } catch (problem) {
-      if (token) {
-        if (admitted) changes.fail(token, apiError(problem));
-        else changes.notStarted(token);
-      }
-      if (current())
+      if (!current()) return;
+      setView(null);
+      if (!changes.find(scope, peer))
         setFailure({ binding, error: apiError(problem), original: false });
     } finally {
-      request.signal.removeEventListener("abort", cancelled);
-      if (token) changes.release(token);
       if (write.current === request) {
         write.current = null;
         if (belongs()) {
@@ -314,7 +273,7 @@ export default function RuntimeStatus({
       controller.snapshot().session === session &&
       !controller.snapshot().busy &&
       observedToken.current === own.token &&
-      changes.find(scope)?.observation === observation;
+      changes.find(scope, peer)?.observation === observation;
     try {
       if (await changes.continue(own.token, epoch, current)) {
         if (
@@ -438,9 +397,7 @@ export default function RuntimeStatus({
                   title={t(
                     error.original && error.error.status === 404
                       ? "runtime.originalUnknown"
-                      : error.error.status === 404
-                        ? "runtime.unsupported"
-                        : errorMessage(error.error),
+                      : errorMessage(error.error),
                   )}
                 />
               )}

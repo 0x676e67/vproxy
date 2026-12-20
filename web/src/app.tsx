@@ -5,7 +5,9 @@ import AccountActions from "./components/AccountActions";
 import AlertInbox from "./components/AlertInbox";
 import HeaderTools from "./components/HeaderTools";
 import NavigationToggle from "./components/NavigationToggle";
-import ManagementShell from "./components/ManagementShell";
+import LanguageSwitch from "./components/LanguageSwitch";
+import ManagementGate, { ManagementPage } from "./components/ManagementGate";
+import ThemeSwitch from "./components/ThemeSwitch";
 import ManagementBoundary from "./components/ManagementBoundary";
 import { PageScrollReset, ScopeMenuLink } from "./routing/ScopeNavigation";
 import defaultSettings from "../config/defaultSettings";
@@ -42,7 +44,16 @@ export function innerProvider(container: ReactNode) {
       ) : (
         <ManagementProvider>
           <ManagementBoundary>
-            <ManagementShell>{container}</ManagementShell>
+            <ManagementGate
+              actions={
+                <>
+                  <ThemeSwitch />
+                  <LanguageSwitch />
+                </>
+              }
+            >
+              {container}
+            </ManagementGate>
           </ManagementBoundary>
         </ManagementProvider>
       )}
@@ -118,7 +129,15 @@ export const layout: RunTimeLayoutConfig = () => {
       ...(__VPROXY_DEMO__ ? [] : [<AccountActions key="account" />]),
     ],
     footerRender: false,
-    childrenRender: (children) => <PageScrollReset>{children}</PageScrollReset>,
+    childrenRender: (children) => (
+      <PageScrollReset>
+        {__VPROXY_DEMO__ ? (
+          children
+        ) : (
+          <ManagementPage>{children}</ManagementPage>
+        )}
+      </PageScrollReset>
+    ),
     rightContentRender: false,
     menu: { locale: true, collapsedWidth: 64 },
     menuItemRender: (item, dom) => (

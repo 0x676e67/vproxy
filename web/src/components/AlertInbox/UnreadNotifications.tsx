@@ -6,11 +6,11 @@ import type {
   UnreadAlertOptions,
   UnreadAlertPage,
 } from "../../api/alertEvents";
-import { alertCodes, type AlertCode } from "../../api/alerts";
-import { ApiError, apiError, type ManagementClient } from "../../api/client";
+import { ApiError, apiError, type SessionView } from "../../api/client";
+import { schemas } from "../../api/contract";
 import { errorMessage } from "../../api/messages";
 import { useManagement } from "../../auth/context";
-import { useMessages, type MessageKey } from "../../hooks/useMessages";
+import { useMessages } from "../../hooks/useMessages";
 import { alertHistoryHref } from "../../routing/scope";
 import { recordedTime } from "../../pages/Alerts/EpisodeReview";
 
@@ -45,14 +45,19 @@ export default function UnreadNotifications({
       note.intent.nodeId === page?.node_id,
   );
   const disabled = busy || state.busy || !session;
-  const readWith = async (
-    client: ManagementClient,
+  const readPage = (
+    active: SessionView,
     signal: AbortSignal,
     options: UnreadAlertOptions = {},
-  ) => {
-    const node = page?.node_id ?? (await client.node(signal)).node_id;
-    return client.unreadAlerts(node, options, signal);
-  };
+  ) =>
+    controller.resource(
+      active,
+      async (client, _csrf, request) => {
+        const node = page?.node_id ?? (await client.node(request)).node_id;
+        return client.unreadAlerts(node, options, request);
+      },
+      signal,
+    );
   const read = async (options: UnreadAlertOptions = {}) => {
     if (!session || pending.current || !belongs()) return;
     const request = new AbortController();
@@ -61,11 +66,7 @@ export default function UnreadNotifications({
     setError(null);
     setProgress(null);
     try {
-      const result = await controller.resource(
-        session,
-        (client, _csrf, signal) => readWith(client, signal, options),
-        request.signal,
-      );
+      const result = await readPage(session, request.signal, options);
       if (belongs() && !request.signal.aborted) setPage(result);
     } catch (failure) {
       if (belongs() && !request.signal.aborted) setError(apiError(failure));
@@ -96,22 +97,16 @@ export default function UnreadNotifications({
     setProgress(0);
     let completed = 0;
     try {
+      const through = original.through_sequence;
       let batch = single
         ? { ...original, items: [single], next_cursor: null }
-        : await controller.resource(
-            session,
-            (client, _csrf, signal) =>
-              client.unreadAlerts(
-                original.node_id,
-                { through: original.through_sequence },
-                signal,
-              ),
-            request.signal,
-          );
-      // The retained store has at most 16,384 episodes. A fixed watermark and
-      // strictly decreasing cursor prevent an endless "mark arriving events" loop.
-      for (let round = 0; round < 512; round++) {
+        : await readPage(session, request.signal, { through });
+      const maximum =
+        schemas.AlertHistorySummary.properties.unacknowledged_count.maximum;
+      while (true) {
         if (!valid()) return;
+        if (completed + batch.items.length > maximum)
+          throw new ApiError("format");
         const tokens: object[] = [];
         let admitted = false,
           accepted = false,
@@ -180,26 +175,13 @@ export default function UnreadNotifications({
           }
         }
         if (!batch.next_cursor) break;
-        if (round === 511) throw new ApiError("format");
-        const before = batch.next_cursor;
-        batch = await controller.resource(
-          session,
-          (client, _csrf, signal) =>
-            client.unreadAlerts(
-              original.node_id,
-              { through: original.through_sequence, before },
-              signal,
-            ),
-          request.signal,
-        );
+        batch = await readPage(session, request.signal, {
+          through,
+          before: batch.next_cursor,
+        });
       }
       if (valid()) {
-        const fresh = await controller.resource(
-          session,
-          (client, _csrf, signal) =>
-            client.unreadAlerts(original.node_id, {}, signal),
-          request.signal,
-        );
+        const fresh = await readPage(session, request.signal);
         if (valid()) setPage(fresh);
       }
     } catch (failure) {
@@ -270,11 +252,7 @@ export default function UnreadNotifications({
               </Tag>
             </Space>
             <Typography.Text strong>
-              {t(
-                alertCodes.includes(row.code as AlertCode)
-                  ? (`alerts.code.${row.code}` as MessageKey)
-                  : "alerts.code.unknown",
-              )}
+              {t(`alerts.code.${row.code}`)}
             </Typography.Text>
             <Typography.Text type="secondary" className="managed-identifier">
               {row.origin_node_id}

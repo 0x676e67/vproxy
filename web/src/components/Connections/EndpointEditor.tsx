@@ -9,24 +9,23 @@ import {
   Typography,
 } from "antd";
 import { type ReactNode } from "react";
+import type { Schema } from "../../api/contract";
+import { validConnectionPort } from "../../api/connection";
 import {
   publicEndpointAddress,
   publicEndpointInput,
-  type ListenerProtocol,
 } from "../../api/endpoints";
 import {
   selectedPublicAddress,
   type EndpointSelection,
 } from "../../api/endpointSettings";
 import { useMessages } from "../../hooks/useMessages";
+import { fieldRule } from "../fieldRule";
 
-export interface EditableEndpoint {
-  id: string;
-  protocol: ListenerProtocol;
-  bind: string;
-  configured_public_address: string | null;
-  selection: EndpointSelection;
-}
+export type EditableEndpoint = Omit<
+  Schema<"EndpointSettingListener">,
+  "public_address"
+>;
 
 /** One listener's non-secret declaration, never the listener or egress itself.
  * The owner remounts this form after an explicit reload/version change rather
@@ -171,13 +170,7 @@ export default function EndpointEditor({
               name="port"
               label={t("connections.clientPort")}
               rules={[
-                {
-                  validator: (_, value) =>
-                    /^[1-9][0-9]{0,4}$/.test(value ?? "") &&
-                    Number(value) <= 65535
-                      ? Promise.resolve()
-                      : Promise.reject(new Error(t("connections.portRule"))),
-                },
+                fieldRule(validConnectionPort, t("connections.portRule")),
               ]}
             >
               <Input

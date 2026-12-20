@@ -11,8 +11,7 @@ import {
   validNewPassword,
   type PasswordChangeNotice,
 } from "../api/password";
-import { NodeChanges } from "./node-changes";
-import { RoutingChanges } from "./routing-changes";
+import { NodeChanges, type Scope, type Intent } from "./node-changes";
 import { AlertAcknowledgements } from "./alert-acknowledgements";
 import type { JournalFactory } from "./review-journal";
 
@@ -26,42 +25,56 @@ export function sessionRecheckDelay(
   return Math.min(8 * 60 * 60, Math.max(60, remainingSeconds)) * 1000;
 }
 
-export interface SessionState {
-  readonly phase: "checking" | "anonymous" | "authenticated" | "error";
-  readonly session: SessionView | null;
-  readonly busy: boolean;
-  readonly error: ApiError | null;
-  readonly passwordChangeNotice?: PasswordChangeNotice;
-}
+const checking = {
+  phase: "checking",
+  session: null,
+  busy: false,
+  error: null,
+} as const;
+const signedOut = { ...checking, phase: "anonymous" } as const;
+const signedIn = (session: SessionView) =>
+  ({ phase: "authenticated", session, busy: false, error: null }) as const;
 
-/**
- * One in-memory owner for browser authentication. Every new operation cancels
- * its predecessor; an abort-ignoring transport still cannot commit stale data.
- */
+export type SessionState = Readonly<
+  (
+    | typeof checking
+    | { phase: "error"; session: null; busy: false; error: ApiError }
+    | {
+        phase: "anonymous";
+        session: null;
+        busy: boolean;
+        error: ApiError | null;
+      }
+    | {
+        phase: "authenticated";
+        session: SessionView;
+        busy: boolean;
+        error: ApiError | null;
+      }
+  ) & { passwordChangeNotice?: PasswordChangeNotice }
+>;
+
+export type SessionWork<T = unknown> = (
+  client: ManagementClient,
+  csrf: string,
+  signal: AbortSignal,
+) => Promise<T>;
+
+/** Each session change invalidates every request that used the old identity. */
 export class SessionController {
-  // Authentication stays in memory. Only explicitly selected non-secret change
-  // notes use the production browser journal; unit clients may inject no journal.
+  // Only non-secret review notes survive a page reload.
   readonly nodeChanges: NodeChanges;
-  // Resource tabs and pool presets share one non-secret write/review scope.
-  readonly routingChanges: RoutingChanges;
   readonly alertAcknowledgements: AlertAcknowledgements;
-  private state: SessionState = {
-    phase: "checking",
-    session: null,
-    busy: false,
-    error: null,
-  };
+  private state: SessionState = checking;
   private readonly listeners = new Set<() => void>();
   private operation = 0;
-  private pending: AbortController | null = null;
-  private readonly resources = new Set<AbortController>();
+  private lifetime = new AbortController();
 
   constructor(
     readonly client: ManagementClient,
     journal?: JournalFactory,
   ) {
     this.nodeChanges = new NodeChanges(journal);
-    this.routingChanges = new RoutingChanges(journal);
     this.alertAcknowledgements = new AlertAcknowledgements(journal);
   }
 
@@ -77,194 +90,180 @@ export class SessionController {
   }
 
   cancel(): void {
-    this.operation += 1;
-    this.pending?.abort();
-    this.pending = null;
-    this.resources.forEach((request) => request.abort());
-    this.resources.clear();
+    this.operation++;
+    this.lifetime.abort();
   }
 
-  /** A secret/result belongs to this generation, not merely the same username. */
+  private begin(state: SessionState): AbortSignal {
+    this.cancel();
+    this.lifetime = new AbortController();
+    const { signal } = this.lifetime;
+    this.update(state);
+    return signal;
+  }
+
+  /** A displayed secret belongs to this generation, even after the same user signs back in. */
   readonly generation = (): number => this.operation;
 
-  /** Every protected read/write is cancelled by check/login/logout. The final
-   * generation check also protects against transports that ignore cancellation. */
+  /** Closing a view or changing identity cancels the same work. Check for
+   * late results even when a transport ignores the cancellation signal. */
   async resource<T>(
     expected: SessionView,
-    work: (
-      client: ManagementClient,
-      csrf: string,
-      signal: AbortSignal,
-    ) => Promise<T>,
+    work: SessionWork<T>,
     external?: AbortSignal,
   ): Promise<T> {
-    const id = this.operation;
-    const abortError = () => new DOMException("Aborted", "AbortError");
-    if (
-      this.state.phase !== "authenticated" ||
-      this.state.busy ||
-      this.state.session !== expected ||
-      external?.aborted
-    )
-      throw abortError();
-    const pending = new AbortController();
-    const abort = () => pending.abort();
-    this.resources.add(pending);
-    external?.addEventListener("abort", abort, { once: true });
+    if (this.state.session !== expected || this.state.busy)
+      throw new DOMException("Aborted", "AbortError");
+    const request = new AbortController();
+    const sources = [this.lifetime.signal, request.signal];
+    if (external) sources.push(external);
+    const signal = AbortSignal.any(sources);
     try {
-      const result = await work(
-        this.client,
-        expected.csrf_token,
-        pending.signal,
-      );
-      if (
-        id !== this.operation ||
-        this.state.session !== expected ||
-        pending.signal.aborted
-      )
-        throw abortError();
+      signal.throwIfAborted();
+      const result = await work(this.client, expected.csrf_token, signal);
+      signal.throwIfAborted();
       return result;
     } catch (error) {
-      if (
-        id !== this.operation ||
-        this.state.session !== expected ||
-        pending.signal.aborted
-      )
-        throw abortError();
+      if (signal.aborted) throw new DOMException("Aborted", "AbortError");
       if (authenticationRequired(error)) this.authenticationLost(expected);
       throw apiError(error);
     } finally {
-      // A composite read can reject before its sibling settles. Keep no work
-      // alive after removing this scope from the session's cancellation set.
-      pending.abort();
-      external?.removeEventListener("abort", abort);
-      this.resources.delete(pending);
+      // A composite read can reject before its sibling settles.
+      request.abort();
     }
   }
 
-  private begin(): { id: number; signal: AbortSignal } {
-    this.cancel();
-    this.pending = new AbortController();
-    return { id: this.operation, signal: this.pending.signal };
+  /** Registration, ownership and drain use one request. A service change
+   * keeps its lease through separate receipt reads, so it owns that workflow. */
+  async submitNode<T>(
+    session: SessionView,
+    {
+      scope,
+      intent,
+      signal,
+      current,
+    }: {
+      scope: Scope;
+      intent: Exclude<Intent, { kind: "proxy-service" }>;
+      signal: AbortSignal;
+      current: () => boolean;
+    },
+    work: SessionWork<T>,
+  ): Promise<T | undefined> {
+    const owner = this.lifetime.signal;
+    const valid = () =>
+      !owner.aborted &&
+      !signal.aborted &&
+      this.state.session === session &&
+      !this.state.busy &&
+      current();
+    const changes = this.nodeChanges;
+    const token = await changes.begin(scope, intent, valid);
+    if (!token) return;
+    try {
+      // The page or session may have changed while waiting for the browser lock.
+      if (!valid()) {
+        changes.notStarted(token);
+        return;
+      }
+      const result = await this.resource(
+        session,
+        async (client, csrf, active) => {
+          // Cancellation after dispatch cannot tell us whether the node committed.
+          const interrupted = () =>
+            changes.fail(token, new ApiError("network"));
+          active.addEventListener("abort", interrupted, { once: true });
+          try {
+            return await work(client, csrf, active);
+          } finally {
+            active.removeEventListener("abort", interrupted);
+          }
+        },
+        signal,
+      );
+      if (!valid()) throw new DOMException("Aborted", "AbortError");
+      const recorded =
+        intent.kind === "runtime-drain"
+          ? changes.runtimeAccepted(token)
+          : changes.succeed(token);
+      return recorded ? result : undefined;
+    } catch (error) {
+      changes.fail(token, apiError(error));
+      throw error;
+    } finally {
+      changes.release(token);
+    }
   }
 
   async check(): Promise<void> {
-    const { id, signal } = this.begin();
-    this.update({ phase: "checking", session: null, busy: false, error: null });
+    const signal = this.begin(checking);
     try {
       const session = await this.client.session(signal);
-      if (id !== this.operation) return;
-      this.update({
-        phase: "authenticated",
-        session,
-        busy: false,
-        error: null,
-      });
+      if (!signal.aborted) this.update(signedIn(session));
     } catch (error) {
-      if (id !== this.operation) return;
-      this.update({
-        phase: authenticationRequired(error) ? "anonymous" : "error",
-        session: null,
-        busy: false,
-        error: authenticationRequired(error) ? null : apiError(error),
-      });
+      if (signal.aborted) return;
+      this.update(
+        authenticationRequired(error)
+          ? signedOut
+          : { ...checking, phase: "error", error: apiError(error) },
+      );
     }
   }
 
   async login(username: string, password: string): Promise<boolean> {
-    const passwordChangeNotice = this.state.passwordChangeNotice;
-    const { id, signal } = this.begin();
-    this.update({
-      phase: "anonymous",
-      session: null,
+    const { passwordChangeNotice } = this.state;
+    const signal = this.begin({
+      ...signedOut,
       busy: true,
-      error: null,
       passwordChangeNotice,
     });
     try {
       const session = await this.client.login(username, password, signal);
-      if (id !== this.operation) return false;
-      this.update({
-        phase: "authenticated",
-        session,
-        busy: false,
-        error: null,
-      });
+      if (signal.aborted) return false;
+      this.update(signedIn(session));
       return true;
     } catch (error) {
-      if (id === this.operation) {
+      if (!signal.aborted)
         this.update({
-          phase: "anonymous",
-          session: null,
-          busy: false,
+          ...signedOut,
           error: apiError(error),
           passwordChangeNotice,
         });
-      }
       return false;
     }
   }
 
-  /** Failure keeps the current view: a lost response is not proven revocation. */
+  /** Only a confirmed logout or an authentication rejection ends the session. */
   async logout(): Promise<void> {
-    const session = this.state.session;
+    const { session } = this.state;
     if (!session) return;
-    const { id, signal } = this.begin();
-    this.update({ ...this.state, busy: true, error: null });
+    const signal = this.begin({ ...signedIn(session), busy: true });
     try {
       await this.client.logout(session.csrf_token, signal);
-      if (id !== this.operation) return;
-      this.update({
-        phase: "anonymous",
-        session: null,
-        busy: false,
-        error: null,
-      });
     } catch (error) {
-      if (id !== this.operation) return;
-      if (authenticationRequired(error)) {
-        this.update({
-          phase: "anonymous",
-          session: null,
-          busy: false,
-          error: null,
-        });
-      } else {
-        this.update({
-          phase: "authenticated",
-          session,
-          busy: false,
-          error: apiError(error),
-        });
+      if (signal.aborted) return;
+      if (!authenticationRequired(error)) {
+        this.update({ ...signedIn(session), error: apiError(error) });
+        return;
       }
     }
+    if (!signal.aborted) this.update(signedOut);
   }
 
-  /** One non-retried mutation, owned by this exact session generation. Lost
-   * responses discard the local view, not a claim that server revocation worked. */
+  /** A lost password-change reply requires a fresh login. Never resubmit it. */
   async changePassword(
     expected: SessionView,
     currentPassword: string,
     newPassword: string,
   ): Promise<void> {
-    if (
-      this.state.session !== expected ||
-      this.state.phase !== "authenticated" ||
-      this.state.busy
-    )
+    if (this.state.session !== expected || this.state.busy)
       throw new DOMException("Aborted", "AbortError");
     if (
       !validCurrentPassword(currentPassword) ||
       !validNewPassword(newPassword)
     )
       throw new ApiError("server", "invalid_password_input", 400);
-    const { id, signal } = this.begin();
-    this.update({
-      phase: "authenticated",
-      session: expected,
-      busy: true,
-      error: null,
-    });
+    const signal = this.begin({ ...signedIn(expected), busy: true });
     try {
       await this.client.changePassword(
         currentPassword,
@@ -272,34 +271,17 @@ export class SessionController {
         expected.csrf_token,
         signal,
       );
-      if (id !== this.operation) return;
-      this.update({
-        phase: "anonymous",
-        session: null,
-        busy: false,
-        error: null,
-        passwordChangeNotice: "changed",
-      });
+      if (!signal.aborted)
+        this.update({ ...signedOut, passwordChangeNotice: "changed" });
     } catch (error) {
-      if (id !== this.operation) return;
+      if (signal.aborted) return;
       const failure = apiError(error);
       const disposition = passwordChangeDisposition(failure);
       if (disposition === "retain") {
-        this.update({
-          phase: "authenticated",
-          session: expected,
-          busy: false,
-          error: null,
-        });
+        this.update(signedIn(expected));
         throw failure;
       }
-      this.update({
-        phase: "anonymous",
-        session: null,
-        busy: false,
-        error: null,
-        passwordChangeNotice: disposition,
-      });
+      this.update({ ...signedOut, passwordChangeNotice: disposition });
     }
   }
 
@@ -307,11 +289,6 @@ export class SessionController {
   authenticationLost(expected: SessionView): void {
     if (this.state.session !== expected) return;
     this.cancel();
-    this.update({
-      phase: "anonymous",
-      session: null,
-      busy: false,
-      error: null,
-    });
+    this.update(signedOut);
   }
 }

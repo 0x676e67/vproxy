@@ -1,5 +1,6 @@
-import { canonicalId, count, shape } from "../api/proxy";
-import { counter, type WebhookView } from "../api/notifications";
+import { schemas, validField } from "../api/contract";
+import type { WebhookView } from "../api/notifications";
+import { canonicalId, shape } from "../api/proxy";
 
 /** Write-ahead assertions only. No URL, header, token, request body or automatic
  * replay is stored. The administrator must explicitly finish an unknown review. */
@@ -25,16 +26,19 @@ export const webhookCodec = {
         "deliveryId",
         "attempts",
       ]);
+      const retry = schemas.WebhookRetry.properties;
+      const configure = value.action === "configure";
+      const fields = configure ? schemas.WebhookChange.properties : retry;
       if (
         !canonicalId(value.administratorId) ||
         !canonicalId(value.nodeId) ||
         !canonicalId(value.operationId) ||
-        !counter(value.revision) ||
-        (value.action === "configure"
+        !validField(fields.expected_revision, value.revision) ||
+        (configure
           ? value.deliveryId !== null || value.attempts !== null
           : value.action !== "retry" ||
             !canonicalId(value.deliveryId) ||
-            !count(value.attempts, 4_294_967_294, 1))
+            !validField(retry.expected_attempts, value.attempts))
       )
         return null;
       return { ...value } as unknown as WebhookNote;

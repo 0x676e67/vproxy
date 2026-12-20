@@ -47,14 +47,9 @@ export default {
   "users.crossPrevious": "上一页结果",
   "users.crossNext": "下一页结果",
   "users.crossLocate": "定位此用户",
-  "users.localOperations": "我的本地操作记录",
-  "users.checkOperation": "查询此操作",
+  "users.localOperations": "本机历史",
+  "users.checkOperation": "查询操作",
   "users.operationId": "操作编号",
-  "users.operationSaved": "已保存",
-  "users.readSavedUser": "读取已保存的用户",
-  "users.operationPreparationFailed": "准备未完成",
-  "users.operationPreparationHint":
-    "未发送执行请求。核对当前状态后，可明确发起新操作。",
   "users.operationUnavailable":
     "未找到可查询的记录，不能据此认定操作失败。请核对当前状态，不要直接重复提交。",
   "users.operationCapacity": "操作记录容量已满。请稍后查询，不要连续提交。",
@@ -73,7 +68,7 @@ export default {
   "users.historyEmpty": "没有可查询的记录",
   "users.historyUnread": "尚未取得记录",
   "users.historyHint":
-    "仅显示当前账号在本节点的用户操作，不包含原表单或密钥。每个账号最多保留256条、节点共4096条，旧记录可能被清理。查询不会执行或重发操作。",
+    "仅显示当前管理员通过本机操作接口保留的历史记录。现在从页面直接修改用户不再生成这类记录。",
   "users.historySavedHint":
     "操作已持久保存。此回执不证明当前策略仍相同、已应用或代理已连通。",
   "users.historyReservedHint":
@@ -110,8 +105,6 @@ export default {
   "users.searchInvalid": "请输入名称（最多 128 个 UTF-8 字节）或完整用户 ID。",
   "users.searchChanged": "用户数据已变化，请重新查找。",
   "users.searchChangedHint": "重新查找将从第一页读取，旧结果不能与新版本合并。",
-  "users.searchUnsupported": "此节点暂不支持用户查找。",
-  "users.searchUnsupportedHint": "清除查找条件后，可继续翻阅此节点的用户列表。",
   "users.name": "显示名称",
   "users.nameRule": "请输入 1–128 字节 UTF-8 文本，不能有控制字符或首尾空白",
   "users.protocols": "允许协议",
@@ -149,29 +142,11 @@ export default {
   "users.refresh": "刷新",
   "users.readAgain": "重新读取",
   "users.readLatest": "读取最新状态",
-  "users.readRecentTask": "查看最近任务",
-  "users.viewExactTask": "查看任务",
   "users.reviewNewOperation": "开始新操作",
   "users.checkSession": "检查登录",
   "users.operationUnknown": "结果未知",
   "users.operationRejected": "请求未受理",
   "users.operationDetails": "操作详情",
-  "users.operationPending": "任务已受理",
-  "users.operationFinished": "任务已结束",
-  "users.operationOnLocal": "本节点 · 提交时版本 {revision}",
-  "users.operationOnNode": "节点 {id} · 提交时版本 {revision}",
-  "users.operationUser": "用户 {id}",
-  "users.operationCredential": "凭证 {id}",
-  "users.operationUnknownHint":
-    "用户与凭证更改已暂停，请先核对状态，勿重复提交。读取、离开页面或重新登录都不会撤销已提交的更改。",
-  "users.operationPendingHint": "请检查下方任务，勿重复提交本次操作。",
-  "users.operationReadHint": "请先读取最新状态，再开始新操作。",
-  "users.operationReviewedHint": "已读取最新状态。核对后，可按需开始新操作。",
-  "users.recentTaskNotProof":
-    "未收到本次任务 ID。最近任务可能属于其他操作，不能用它确认本次结果。",
-  "users.operationTaskChanged":
-    "最近任务已更换，不能用它确认本次操作。请保留此处任务 ID，供人工核对。",
-  "users.supersededNotRollback": "命令序号已被替代，不代表原更改已回滚。",
   "users.operationScopeChanged":
     "节点登记或控制端已变化。请核对节点控制设置，此页面无法在新范围内确认原操作。",
   "users.operationSecretMissing":
@@ -212,11 +187,6 @@ export default {
   "users.invalid": "策略输入被拒绝，请检查参数。",
   "users.busy": "策略存储或协调器正忙，请稍后读取状态。",
   "users.unavailable": "无法确认策略的可用状态，请先检查管理服务再做更改。",
-  "users.upgradeRequired":
-    "数据库需要先进行明确的离线迁移，之后才能使用代理管理。",
   "users.mutationUncertain":
     "失败或响应丢失不代表已回滚。系统不会自动重试写操作，请先刷新并核对最新状态。",
-  "users.demoTitle": "Demo 模式不开放用户管理",
-  "users.demoDescription":
-    "Demo 不请求管理 API，也不签发凭证。请在管理 HTTPS 同源地址打开生产构建后管理用户。",
 };

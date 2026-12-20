@@ -76,12 +76,21 @@ test("current invocation selects filenames, permits cached records and distinct 
       value.executable,
     );
   }
+  const build = path.join(value.root, "target/debug/build/vproxy");
+  const program = path.join(
+    build,
+    "7eba7b416730ab2a/out",
+    path.basename(value.executable).replaceAll("-", "_"),
+  );
+  value.artifact.filenames[0] = program;
+  value.execution.out_dir = path.join(build, "97c29dc67cf2b49c/out");
+  assert.equal(selectGuard(value.context, value.messages, 0), program);
   const foreign = structuredClone(value.artifact);
   foreign.package_id = "some-other-package";
   foreign.filenames = [path.join(value.root, "unrelated-program")];
   assert.equal(
     selectGuard(value.context, [foreign, ...value.messages], 0),
-    value.executable,
+    program,
   );
 });
 

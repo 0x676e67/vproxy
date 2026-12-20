@@ -1,19 +1,22 @@
-//! Cold listener-group control for the Web service settings. This owns no
-//! credentials or durable configuration: the management coordinator must
-//! authorize and persist an operation before submitting it here.
+//! Cold listener-group control for the Web service settings. The native
+//! owner authorizes, saves and applies each accepted configuration serially.
 //!
 //! A single native owner keeps forwarding runtimes outside async destruction.
 //! Its timer-only Tokio driver waits for commands/readiness, never forwards
 //! traffic. Reconfiguration uses the existing bind, authentication and drain
 //! implementation; no per-connection lock or storage access is added.
 
+use crate::manage::AdminId;
 use std::{io, sync::Arc, sync::mpsc as sync_mpsc, time::Duration};
 
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
 use super::{Certificates, Lifecycle, ListenerView, Prepared, Running, ShutdownResult};
-use crate::{access::Reader, manage::store};
+use crate::{
+    access::{Reader, Revision},
+    manage::store::{self, proxy_service},
+};
 
 mod managed;
 pub(in crate::manage) use managed::Managed;
@@ -23,7 +26,9 @@ const OWNER_TIMEOUT: Duration = Duration::from_secs(24);
 
 /// Current process-local state, not a saved configuration or an end-to-end
 /// connectivity claim. Stopping continues to use the protocol-specific drain.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "snake_case")]
+#[schema(as = ProxyServicePhase)]
 pub(in crate::manage) enum Phase {
     Stopped,
     Starting,
@@ -42,7 +47,7 @@ pub(in crate::manage) struct View {
     pub(in crate::manage) generation: u64,
     /// Last configuration actually reached by this owner, distinct from the
     /// desired SQL revision and access-policy publication revision.
-    pub(in crate::manage) configuration_revision: Option<u64>,
+    pub(in crate::manage) configuration_revision: Option<Revision>,
     pub(in crate::manage) phase: Phase,
     pub(in crate::manage) endpoints: Vec<ListenerView>,
     pub(in crate::manage) certificates: Certificates,
@@ -74,8 +79,6 @@ impl Default for View {
 
 #[derive(Debug, thiserror::Error)]
 pub(in crate::manage) enum Error {
-    #[error("proxy service generation changed")]
-    GenerationConflict,
     #[error("proxy service operation queue is full")]
     Busy,
     #[error("proxy service is stopping")]
@@ -89,7 +92,6 @@ pub(in crate::manage) enum Error {
 impl Error {
     fn io(self) -> io::Error {
         let kind = match self {
-            Self::GenerationConflict => io::ErrorKind::AlreadyExists,
             Self::Busy => io::ErrorKind::WouldBlock,
             Self::Stopping | Self::Unavailable => io::ErrorKind::BrokenPipe,
             Self::CleanupUnconfirmed => io::ErrorKind::Other,
@@ -98,17 +100,18 @@ impl Error {
     }
 }
 
-enum Operation {
-    Configure {
-        administrator: String,
-        request: store::proxy_service::Request,
-    },
-    Restore,
+/// The original operation and the live observation can differ on a repeat.
+pub(in crate::manage) struct Submission {
+    pub(in crate::manage) operation: proxy_service::Receipt,
+    pub(in crate::manage) runtime: View,
 }
 
+type Reply<T> = oneshot::Sender<io::Result<T>>;
+
 struct Command {
-    operation: Operation,
-    reply: oneshot::Sender<io::Result<View>>,
+    administrator: AdminId,
+    request: proxy_service::Request,
+    reply: Reply<Submission>,
 }
 
 /// Cloneable request surface only. The process owner, not these clones or an
@@ -129,10 +132,6 @@ impl Control {
         Ok(self.state.borrow().clone())
     }
 
-    pub(in crate::manage) fn subscribe(&self) -> watch::Receiver<View> {
-        self.state.clone()
-    }
-
     pub(in crate::manage) fn shutdown(&self) {
         self.stopping.cancel();
     }
@@ -140,50 +139,38 @@ impl Control {
     /// Failure of the owner, unlike a recoverable listener failure reported in
     /// its View, is fatal to supervision. No polling timer or SQL work is used.
     pub(in crate::manage) async fn monitor(&self, shutdown: CancellationToken) -> io::Result<()> {
-        let mut state = self.subscribe();
+        let mut state = self.state.clone();
         loop {
             tokio::select! {
                 biased;
-                _=shutdown.cancelled()=>return Ok(()),
-                changed=state.changed()=>changed.map_err(|_|Error::Unavailable.io())?,
+                _ = shutdown.cancelled() => return Ok(()),
+                changed = state.changed() => changed.map_err(|_| Error::Unavailable.io())?,
             }
         }
     }
 
-    fn enqueue(&self, operation: Operation) -> io::Result<oneshot::Receiver<io::Result<View>>> {
+    /// An admitted configuration belongs to the owner even if the HTTP
+    /// request is cancelled. Recover a lost response by its original ID.
+    pub(in crate::manage) async fn configure(
+        &self,
+        administrator: AdminId,
+        request: proxy_service::Request,
+    ) -> io::Result<Submission> {
         if self.stopping.is_cancelled() {
             return Err(Error::Stopping.io());
         }
         let (reply, receipt) = oneshot::channel();
         self.commands
-            .try_send(Command { operation, reply })
+            .try_send(Command {
+                administrator,
+                request,
+                reply,
+            })
             .map_err(|error| match error {
                 mpsc::error::TrySendError::Full(_) => Error::Busy.io(),
                 mpsc::error::TrySendError::Closed(_) => Error::Unavailable.io(),
             })?;
-        Ok(receipt)
-    }
-
-    /// Queue a non-secret intent. Socket and durable work belong to the native
-    /// owner even if the HTTP wait disappears. Queue admission is not a saved
-    /// receipt: callers recover by their exact original revision/request ID.
-    pub(in crate::manage) async fn configure(
-        &self,
-        administrator: String,
-        request: store::proxy_service::Request,
-    ) -> io::Result<View> {
-        self.enqueue(Operation::Configure {
-            administrator,
-            request,
-        })?
-        .await
-        .map_err(|_| Error::Unavailable.io())?
-    }
-
-    pub(in crate::manage) async fn restore(&self) -> io::Result<View> {
-        self.enqueue(Operation::Restore)?
-            .await
-            .map_err(|_| Error::Unavailable.io())?
+        receipt.await.map_err(|_| Error::Unavailable.io())?
     }
 }
 
@@ -192,8 +179,8 @@ impl Control {
 /// and use its `runtime_stopped` fact before finalizing traffic restoration.
 pub(in crate::manage) struct Service {
     control: Control,
-    ready: Option<oneshot::Receiver<io::Result<()>>>,
-    completed: Option<sync_mpsc::Receiver<ShutdownResult>>,
+    start: Option<oneshot::Sender<Reply<()>>>,
+    completed: sync_mpsc::Receiver<ShutdownResult>,
 }
 
 impl Service {
@@ -201,36 +188,34 @@ impl Service {
         managed: Managed,
         author: Arc<store::Guard>,
     ) -> io::Result<Self> {
-        Self::spawn_with(managed.policy.reader(), author, Some(managed))
-    }
-
-    fn spawn_with(
-        access: Reader,
-        author: Arc<store::Guard>,
-        managed: Option<Managed>,
-    ) -> io::Result<Self> {
         let (commands, receiver) = mpsc::channel(1);
         let (state, observation) = watch::channel(View::default());
         let stopping = CancellationToken::new();
-        let (ready, readiness) = oneshot::channel();
+        let (start, startup) = oneshot::channel();
         let (completed, completion) = sync_mpsc::sync_channel(1);
         let control = Control {
             commands,
             state: observation,
             stopping: stopping.clone(),
         };
+        let worker = Worker {
+            state,
+            stopping,
+            access: managed.policy.reader(),
+            author,
+            running: None,
+        };
         std::thread::Builder::new()
             .name("vproxy-proxy-service".into())
             .spawn(move || {
-                // No owned forwarding runtime is captured by an async task. The
-                // outer closure sends completion only after Worker drops its lease.
-                let result = Worker::run(receiver, state, stopping, access, author, managed, ready);
+                // Completion follows worker teardown, including the author lease.
+                let result = worker.run(managed, receiver, startup);
                 let _ = completed.send(result);
             })?;
         Ok(Self {
             control,
-            ready: Some(readiness),
-            completed: Some(completion),
+            start: Some(start),
+            completed: completion,
         })
     }
 
@@ -238,36 +223,32 @@ impl Service {
         self.control.clone()
     }
 
+    /// Start reconciliation only after all management and ACME listeners
+    /// have been assembled. A failed bind remains observable through the API.
     pub(in crate::manage) async fn ready(&mut self) -> io::Result<()> {
-        let ready = self.ready.as_mut().ok_or_else(|| Error::Unavailable.io())?;
-        let result = ready.await.map_err(|_| Error::Unavailable.io())?;
-        self.ready = None;
-        result
+        let start = self.start.take().ok_or_else(|| Error::Unavailable.io())?;
+        let (reply, ready) = oneshot::channel();
+        start.send(reply).map_err(|_| Error::Unavailable.io())?;
+        ready.await.map_err(|_| Error::Unavailable.io())?
     }
 
     /// Outside async execution, cancel the actor and wait for its actual reaper.
     /// A timeout leaves ownership with that worker, never authorizes replacement.
     pub(in crate::manage) fn finish(mut self) -> ShutdownResult {
-        self.control.stopping.cancel();
-        let result = self
-            .completed
-            .take()
-            .ok_or_else(|| Error::Unavailable.io())
-            .and_then(|completion| {
-                completion
-                    .recv_timeout(OWNER_TIMEOUT)
-                    .map_err(|error| match error {
-                        sync_mpsc::RecvTimeoutError::Timeout => io::Error::new(
-                            io::ErrorKind::TimedOut,
-                            "proxy service cleanup timed out",
-                        ),
-                        sync_mpsc::RecvTimeoutError::Disconnected => Error::Unavailable.io(),
-                    })
-            });
-        result.unwrap_or_else(|error| ShutdownResult {
-            result: Err(error),
-            runtime_stopped: false,
-        })
+        self.control.shutdown();
+        // Startup can fail before ready(). Release an unstarted worker, too.
+        drop(self.start.take());
+        self.completed
+            .recv_timeout(OWNER_TIMEOUT)
+            .unwrap_or_else(|error| ShutdownResult {
+                result: Err(match error {
+                    sync_mpsc::RecvTimeoutError::Timeout => {
+                        io::Error::new(io::ErrorKind::TimedOut, "proxy service cleanup timed out")
+                    }
+                    sync_mpsc::RecvTimeoutError::Disconnected => Error::Unavailable.io(),
+                }),
+                runtime_stopped: false,
+            })
     }
 }
 
@@ -283,25 +264,27 @@ struct Worker {
     access: Reader,
     author: Arc<store::Guard>,
     running: Option<Running>,
-    managed: Option<Managed>,
 }
 
 enum Event {
     Command(Option<Command>),
-    Finished(io::Result<()>),
+    Finished(Lifecycle, io::Result<()>),
     Stop,
 }
 
 impl Worker {
     fn run(
-        mut commands: mpsc::Receiver<Command>,
-        state: watch::Sender<View>,
-        stopping: CancellationToken,
-        access: Reader,
-        author: Arc<store::Guard>,
-        managed: Option<Managed>,
-        ready: oneshot::Sender<io::Result<()>>,
+        mut self,
+        managed: Managed,
+        commands: mpsc::Receiver<Command>,
+        startup: oneshot::Receiver<Reply<()>>,
     ) -> ShutdownResult {
+        let Ok(ready) = startup.blocking_recv() else {
+            return ShutdownResult {
+                result: Ok(()),
+                runtime_stopped: true,
+            };
+        };
         let runtime = match tokio::runtime::Builder::new_current_thread()
             .enable_time()
             .max_blocking_threads(2)
@@ -317,66 +300,53 @@ impl Worker {
                 };
             }
         };
-        let mut worker = Self {
-            state,
-            stopping,
-            access,
-            author,
-            running: None,
-            managed,
-        };
-        if ready.send(Ok(())).is_err() {
-            return ShutdownResult {
-                result: Ok(()),
-                runtime_stopped: true,
-            };
+        let restored = managed.restore(&mut self, &runtime);
+        let started = restored.is_ok();
+        if ready.send(restored).is_ok() && started {
+            self.serve(&managed, &runtime, commands);
         }
+        managed.policy.deactivate();
+        self.shutdown()
+    }
+
+    fn serve(
+        &mut self,
+        managed: &Managed,
+        runtime: &tokio::runtime::Runtime,
+        mut commands: mpsc::Receiver<Command>,
+    ) {
         loop {
             let event = runtime.block_on(async {
-                if let Some(running) = worker.running.as_mut() {
-                    tokio::select! {
-                        biased;
-                        _ = worker.stopping.cancelled() => Event::Stop,
-                        result = running.finished() => Event::Finished(result),
-                        command = commands.recv() => Event::Command(command),
-                    }
-                } else {
-                    tokio::select! {
-                        biased;
-                        _ = worker.stopping.cancelled() => Event::Stop,
-                        command = commands.recv() => Event::Command(command),
-                    }
+                let finished = async {
+                    let running = self.running.as_mut()?;
+                    let result = running.finished().await;
+                    Some(Event::Finished(running.lifecycle(), result))
+                };
+                tokio::select! {
+                    biased;
+                    _ = self.stopping.cancelled() => Event::Stop,
+                    Some(event) = finished => event,
+                    command = commands.recv() => Event::Command(command),
                 }
             });
             match event {
                 Event::Stop | Event::Command(None) => break,
                 Event::Command(Some(command)) => {
-                    let result = match command.operation {
-                        Operation::Configure {
-                            administrator,
-                            request,
-                        } => worker.configure(&runtime, Some((administrator, request))),
-                        Operation::Restore => worker.configure(&runtime, None),
-                    };
+                    let result =
+                        managed.configure(self, runtime, command.administrator, command.request);
                     let _ = command.reply.send(result);
                 }
-                Event::Finished(result) => {
-                    if let Some(managed) = worker.managed.as_ref() {
-                        managed.policy.deactivate();
-                    }
-                    let planned = worker
-                        .running
-                        .as_ref()
-                        .map(|running| running.lifecycle().complete(&result))
-                        .transpose()
-                        .map(|value| value.unwrap_or(false));
-                    let completion_failure = planned.as_ref().err().map(io::Error::kind);
-                    let planned = planned.unwrap_or(false);
-                    let failure = completion_failure
-                        .or_else(|| result.err().map(|error| error.kind()))
+                Event::Finished(lifecycle, result) => {
+                    managed.policy.deactivate();
+                    let completion = lifecycle.complete(&result);
+                    let planned = matches!(completion, Ok(true));
+                    let failure = completion
+                        .err()
+                        .or(result.err())
+                        .map(|error| error.kind())
                         .or_else(|| (!planned).then_some(io::ErrorKind::UnexpectedEof));
-                    let cleanup = worker.reap(planned);
-                    worker.state.send_modify(|view| {
+                    let cleanup = self.reap(planned);
+                    self.state.send_modify(|view| {
                         // Cleanup uncertainty takes precedence over a driver
                         // error: replacement must not hide potentially live OS
                         // workers merely because completion already failed.
@@ -391,11 +361,11 @@ impl Worker {
                 }
             }
         }
-        if let Some(managed) = worker.managed.as_ref() {
-            managed.policy.deactivate();
-        }
-        let result = worker.reap(false);
-        let runtime_stopped = worker.state.borrow().cleanup_confirmed;
+    }
+
+    fn shutdown(&mut self) -> ShutdownResult {
+        let result = self.reap(false);
+        let runtime_stopped = self.state.borrow().cleanup_confirmed;
         let result = result.and_then(|()| {
             if runtime_stopped {
                 Ok(())
@@ -403,16 +373,14 @@ impl Worker {
                 Err(Error::CleanupUnconfirmed.io())
             }
         });
-        worker.state.send_modify(|view| {
-            view.phase = if result.is_ok() && runtime_stopped {
+        self.state.send_modify(|view| {
+            view.phase = if result.is_ok() {
                 Phase::Stopped
             } else {
                 Phase::Failed
             };
             view.failure = result.as_ref().err().map(io::Error::kind);
         });
-        // Drop the actor's timer runtime on this native thread, too.
-        drop(runtime);
         ShutdownResult {
             result,
             runtime_stopped,
@@ -427,6 +395,9 @@ impl Worker {
         let cleanup = running.finish();
         self.state.send_modify(|view| {
             view.cleanup_confirmed &= cleanup.runtime_stopped;
+            if cleanup.runtime_stopped {
+                view.certificates = Certificates::default();
+            }
             if !retain_receipt {
                 view.runtime = None;
                 view.configuration_revision = None;
@@ -448,44 +419,34 @@ impl Worker {
     fn apply(
         &mut self,
         runtime: &tokio::runtime::Runtime,
-        expected: u64,
         prepared: Option<Prepared>,
-    ) -> io::Result<View> {
+    ) -> io::Result<()> {
         if self.stopping.is_cancelled() {
             return Err(Error::Stopping.io());
         }
-        let current = self.state.borrow().clone();
-        if !current.cleanup_confirmed {
-            return Err(Error::CleanupUnconfirmed.io());
-        }
-        if expected != current.generation {
-            return Err(Error::GenerationConflict.io());
-        }
-        let generation = current
-            .generation
-            .checked_add(1)
-            .ok_or_else(|| io::Error::other("proxy service generation exhausted"))?;
+        let generation = {
+            let current = self.state.borrow();
+            if !current.cleanup_confirmed {
+                return Err(Error::CleanupUnconfirmed.io());
+            }
+            current
+                .generation
+                .checked_add(1)
+                .ok_or_else(|| io::Error::other("proxy service generation exhausted"))?
+        };
         self.state.send_modify(|view| {
             view.generation = generation;
             view.failure = None;
             view.configuration_revision = None;
         });
-        if let Err(error) = self.reap(false) {
-            self.failed(error.kind());
-            return Err(error);
-        }
+        self.reap(false)?;
         // Stop may have arrived during the native bounded drain above. Do not
         // create another pool merely to cancel its readiness immediately.
         if self.stopping.is_cancelled() {
-            self.failed(io::ErrorKind::BrokenPipe);
             return Err(Error::Stopping.io());
         }
         let Some(prepared) = prepared else {
-            self.state.send_modify(|view| {
-                view.phase = Phase::Stopped;
-                view.runtime = None;
-            });
-            return Ok(self.state.borrow().clone());
+            return Ok(());
         };
         self.state.send_modify(|view| {
             view.phase = Phase::Starting;
@@ -493,47 +454,33 @@ impl Worker {
             view.certificates = prepared.certificate_handle();
             view.runtime = None;
         });
-        let started = super::start(prepared, self.access.clone(), self.author.clone());
-        let result = match started {
-            Ok(running) => {
-                self.running = Some(running);
-                runtime.block_on(async {
-                    let running = self.running.as_mut().ok_or_else(|| Error::Unavailable.io())?;
-                    tokio::select! {
-                        biased;
-                        _ = self.stopping.cancelled() => Err(Error::Stopping.io()),
-                        ready = tokio::time::timeout(START_TIMEOUT, running.ready()) => ready
-                            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "proxy service startup timed out"))?,
-                    }
-                })
+        let started = super::start(prepared, self.access.clone(), self.author.clone())?;
+        let running = self.running.insert(started);
+        runtime.block_on(async {
+            tokio::select! {
+                biased;
+                _ = self.stopping.cancelled() => Err(Error::Stopping.io()),
+                ready = tokio::time::timeout(START_TIMEOUT, running.ready()) => ready
+                    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "proxy service startup timed out"))?,
             }
-            Err(error) => Err(error),
-        };
-        if let Err(error) = result {
-            let cleanup = self.reap(false);
-            let error = cleanup.err().unwrap_or(error);
-            self.failed(error.kind());
-            return Err(error);
-        }
-        let running = self
-            .running
-            .as_ref()
-            .ok_or_else(|| Error::Unavailable.io())?;
-        self.state.send_modify(|view| {
-            view.runtime = Some(running.lifecycle());
-            view.phase = Phase::Running;
-            #[cfg(test)]
-            {
-                view.addresses = running.addresses.clone();
-            }
-        });
-        Ok(self.state.borrow().clone())
+        })
     }
 
-    fn failed(&self, kind: io::ErrorKind) {
+    /// Publish live state and its revision together, after activation succeeds.
+    fn publish(&self, revision: Revision, listeners: &[ListenerView]) {
         self.state.send_modify(|view| {
-            view.phase = Phase::Failed;
-            view.failure = Some(kind);
+            view.configuration_revision = Some(revision);
+            view.endpoints = listeners.to_vec();
+            view.runtime = self.running.as_ref().map(Running::lifecycle);
+            view.phase = if self.running.is_some() {
+                Phase::Running
+            } else {
+                Phase::Stopped
+            };
+            #[cfg(test)]
+            if let Some(running) = &self.running {
+                view.addresses = running.addresses.clone();
+            }
         });
     }
 }

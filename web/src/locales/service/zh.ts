@@ -16,7 +16,6 @@ export default {
     "监听正常不代表目标连通。启用后请用代理凭证测试一次真实请求。",
   "service.users": "创建用户或获取连接",
   "service.startup": "此节点由启动配置文件管理监听，网页仅显示状态。",
-  "service.upgrade": "请先升级并迁移管理数据库，再使用网页启停。",
   "service.delegated": "此节点已交由其他节点控制，本机不能更改代理监听。",
   "service.otherChange": "请先处理节点页中尚未确认的操作。",
   "service.unconfirmed": "上次启停结果尚未确认",
@@ -48,6 +47,7 @@ export default {
   "service.workers": "工作线程",
   "service.concurrent": "每个监听的并发上限",
   "service.timeout": "连接超时 (s)",
+  "service.revisionExhausted": "提交的修订号已达上限，请核对当前配置。",
   "service.invalid":
     "请检查监听 IP、端口和客户端主机；同一 TCP 或 UDP 地址不能重复。",
   "service.apply": "应用配置",

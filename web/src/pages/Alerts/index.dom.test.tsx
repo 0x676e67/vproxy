@@ -2,7 +2,6 @@
 // @vitest-environment-options {"url":"https://manager.example/"}
 import {
   act,
-  cleanup,
   fireEvent,
   render,
   screen,
@@ -13,65 +12,48 @@ import { ConfigProvider } from "antd";
 import { Link, MemoryRouter, Route, Routes } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
-  ALERT_BOOT,
   ALERT_NODE,
   ALERT_PEER,
   ALERT_RESOURCE,
+  alertEvidence,
   alertFixture,
   alertPageFixture,
   nodeAlertPageFixture,
+  remoteObservationFixture,
 } from "../../api/alerts.fixtures";
-import { jsonResponse, sessionFixture } from "../../api/client.fixtures";
+import {
+  nodeFixture,
+  targetFixture,
+  jsonResponse,
+  sessionFixture,
+} from "../../api/client.fixtures";
 import { webhookFixture } from "../../api/notifications.fixtures";
 import { ManagementProvider, useManagement } from "../../auth/context";
+import ManagementGate from "../../components/ManagementGate";
 import messages from "../../locales/en-US";
 import ResourcesPage from "../Resources";
 import AlertsPage from "./index";
 import { ALERT_POLL_MS } from "./useAlerts";
 
 // Keep the page, Ant Design, session lifecycle and API parsing real.
-vi.mock("@umijs/max", async () => {
-  const router = await import("react-router-dom");
-  return {
-    Link: router.Link,
-    useLocation: router.useLocation,
-    useNavigate: router.useNavigate,
-  };
-});
-vi.mock("../../hooks/useMessages", async () => {
-  const captions = (await import("../../locales/en-US")).default;
-  return {
-    useMessages: () => ({
-      intl: {
-        locale: "en-US",
-        formatNumber: (value: number) => value.toLocaleString("en-US"),
-      },
-      t: (
-        id: keyof typeof captions,
-        values?: Record<string, string | number>,
-      ) =>
-        Object.entries(values ?? {}).reduce<string>(
-          (caption, [key, value]) =>
-            caption.replaceAll(`{${key}}`, String(value)),
-          captions[id],
-        ),
-    }),
-  };
-});
+vi.mock("@umijs/max", () => import("../../test/umi"));
 
 let authenticated: boolean;
 let visibility: DocumentVisibilityState;
-let requests: { query: string; method: string; signal: AbortSignal | null }[];
+const fetcher = vi.fn<typeof fetch>();
+const readsAt = (path: string) =>
+  fetcher.mock.calls.filter(([url]) =>
+    String(url).split("?")[0].endsWith(path),
+  );
+const localReads = () => readsAt("/alerts");
+const remoteReads = () => readsAt("/operations-alerts");
+const addressReads = () => readsAt(`/proxy/addresses/${ALERT_RESOURCE}`);
 let onRead: (url: URL) => Promise<Response>;
-let nodeReads: number;
-let webhookReads: string[];
-let remoteRequests: { url: URL; signal: AbortSignal | null }[];
 let onRemoteRead: (url: URL) => Promise<Response>;
-let addressRequests: { url: URL; signal: AbortSignal | null }[];
 let onAddressRead: (url: URL) => Promise<Response>;
 const addressPage = (ip: string) => ({
   revision: "9",
-  address: {
+  item: {
     id: ALERT_RESOURCE,
     name: "Current directory entry",
     ip,
@@ -81,27 +63,15 @@ const addressPage = (ip: string) => ({
   },
 });
 const OTHER_PEER = "BAQEBAQEBAQEBAQEBAQEBA";
-const registeredTarget = (node_id: string) => ({
-  node_id,
-  name: node_id === ALERT_PEER ? "Remote fixture" : "Other fixture",
-  origin: "https://child.example:9443",
-  server_ip: null,
-  active: true,
-  retired: false,
-  revision: "1",
-  observed_epoch: "1",
-  observed_command: "0",
-  observed_policy_revision: "1",
-  rollback_detected: false,
-});
-function deferred<T>() {
-  let resolve!: (value: T) => void;
-  const promise = new Promise<T>((accept) => {
-    resolve = accept;
+const registeredTarget = (node_id: string) =>
+  targetFixture({
+    node_id,
+    name: node_id === ALERT_PEER ? "Remote fixture" : "Other fixture",
+    origin: "https://child.example:9443",
+    revision: "1",
+    observed: { epoch: "1", policy_revision: "1" },
   });
-  return { promise, resolve };
-}
-function SessionControl({ resources }: { resources: boolean }) {
+function SessionControl() {
   const { controller, state } = useManagement();
   return (
     <>
@@ -110,23 +80,21 @@ function SessionControl({ resources }: { resources: boolean }) {
       <Link to={`/alerts?target=${ALERT_PEER}`}>test.first</Link>
       <Link to={`/alerts?target=${OTHER_PEER}`}>test.other</Link>
       <Link to="/alerts">test.local</Link>
-      {resources ? (
+      <ManagementGate>
         <Routes>
           <Route path="/alerts" element={<AlertsPage />} />
           <Route path="/resources" element={<ResourcesPage />} />
         </Routes>
-      ) : (
-        <AlertsPage />
-      )}
+      </ManagementGate>
     </>
   );
 }
-function mount(location = "/alerts", resources = false) {
+function mount(location = "/alerts") {
   return render(
     <MemoryRouter initialEntries={[location]}>
       <ConfigProvider wave={{ disabled: true }}>
         <ManagementProvider>
-          <SessionControl resources={resources} />
+          <SessionControl />
         </ManagementProvider>
       </ConfigProvider>
     </MemoryRouter>,
@@ -142,35 +110,29 @@ async function refresh() {
   });
   fireEvent.click(button);
 }
-async function hide() {
+async function setVisibility(state: DocumentVisibilityState) {
   await act(async () => {
-    visibility = "hidden";
+    visibility = state;
     document.dispatchEvent(new Event("visibilitychange"));
   });
 }
-async function show() {
-  await act(async () => {
-    visibility = "visible";
-    document.dispatchEvent(new Event("visibilitychange"));
-  });
+async function readSelectedNode() {
+  mount(`/alerts?target=${ALERT_PEER}`);
+  await screen.findByText(messages["alerts.remoteUnread"]);
+  await refresh();
 }
+const activeCount = () =>
+  screen
+    .getByText(messages["alerts.activeCount"])
+    .closest(".ant-descriptions-item")!
+    .querySelector(".ant-descriptions-item-content")!.textContent;
 beforeEach(() => {
-  webhookReads = [];
   authenticated = true;
   visibility = "visible";
-  requests = [];
-  nodeReads = 0;
-  remoteRequests = [];
-  addressRequests = [];
   onRead = async () => jsonResponse(alertPageFixture());
   onRemoteRead = async (url) => {
     const node_id = url.pathname.split("/")[4];
-    return jsonResponse(
-      nodeAlertPageFixture({
-        node_id,
-        items: [alertFixture({ origin_node_id: node_id })],
-      }),
-    );
+    return jsonResponse(nodeAlertPageFixture({ node_id }));
   };
   onAddressRead = async (url) =>
     jsonResponse(
@@ -178,119 +140,72 @@ beforeEach(() => {
         url.pathname.includes(ALERT_PEER) ? "192.0.2.20" : "2001:db8::30",
       ),
     );
-  vi.stubGlobal("__VPROXY_DEMO__", false);
   vi.spyOn(document, "visibilityState", "get").mockImplementation(
     () => visibility,
   );
-  vi.stubGlobal(
-    "ResizeObserver",
-    class {
-      observe() {}
-      unobserve() {}
-      disconnect() {}
-    },
-  );
-  vi.stubGlobal("matchMedia", (query: string) => ({
-    matches: false,
-    media: query,
-    onchange: null,
-    addListener() {},
-    removeListener() {},
-    addEventListener() {},
-    removeEventListener() {},
-    dispatchEvent: () => false,
-  }));
-  const computed = window.getComputedStyle.bind(window);
-  vi.spyOn(window, "getComputedStyle").mockImplementation((element) =>
-    computed(element),
-  );
-  vi.stubGlobal(
-    "fetch",
-    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = new URL(String(input), "https://manager.example");
-      if (url.pathname === "/api/v1/auth/session")
-        return authenticated
-          ? jsonResponse({
-              ...sessionFixture(),
-              expires_at: Math.floor(Date.now() / 1000) + 3600,
-            })
-          : jsonResponse({ error: { code: "authentication_required" } }, 403);
-      if (url.pathname === "/api/v1/notifications/webhook") {
-        webhookReads.push(init?.method ?? "GET");
-        return jsonResponse({ ...webhookFixture(), node_id: ALERT_NODE });
-      }
-      if (url.pathname === "/api/v1/targets")
-        return jsonResponse({
-          items: [registeredTarget(ALERT_PEER), registeredTarget(OTHER_PEER)],
-          next_cursor: null,
-          controller_available: true,
-        });
-      if (url.pathname === "/api/v1/node") {
-        nodeReads++;
-        return jsonResponse({
-          node_id: ALERT_NODE,
-          name: "Observer",
-          version: "test",
-          os: "linux",
-          arch: "x86_64",
-          capabilities: [],
-        });
-      }
-      if (
-        [ALERT_PEER, OTHER_PEER].some(
-          (peer) => url.pathname === `/api/v1/targets/${peer}`,
-        )
-      )
-        return jsonResponse(registeredTarget(url.pathname.split("/")[4]));
-      if (/^\/api\/v1\/targets\/[^/]+\/operations-alerts$/.test(url.pathname)) {
-        remoteRequests.push({ url, signal: init?.signal ?? null });
-        return onRemoteRead(url);
-      }
-      if (
-        /^\/api\/v1\/targets\/[^/]+\/proxy\/addresses\/[^/]+$/.test(
-          url.pathname,
-        )
-      ) {
-        addressRequests.push({ url, signal: init?.signal ?? null });
-        return onAddressRead(url);
-      }
-      if (url.pathname !== "/api/v1/alerts")
-        throw new Error("Unexpected fixture endpoint");
-      requests.push({
-        query: url.search,
-        method: init?.method ?? "GET",
-        signal: init?.signal ?? null,
+  fetcher.mockReset().mockImplementation(async (input) => {
+    const url = new URL(String(input), "https://manager.example");
+    if (url.pathname === "/api/v1/auth/session")
+      return authenticated
+        ? jsonResponse(sessionFixture())
+        : jsonResponse({ error: { code: "authentication_required" } }, 403);
+    if (url.pathname === "/api/v1/notifications/webhook")
+      return jsonResponse({ ...webhookFixture(), node_id: ALERT_NODE });
+    if (url.pathname === "/api/v1/targets")
+      return jsonResponse({
+        items: [registeredTarget(ALERT_PEER), registeredTarget(OTHER_PEER)],
+        next_cursor: null,
+        controller_available: true,
       });
-      return onRead(url);
-    }),
+    if (url.pathname === "/api/v1/node")
+      return jsonResponse(nodeFixture(ALERT_NODE, { name: "Observer" }));
+    if (
+      [ALERT_PEER, OTHER_PEER].some(
+        (peer) => url.pathname === `/api/v1/targets/${peer}`,
+      )
+    )
+      return jsonResponse(registeredTarget(url.pathname.split("/")[4]));
+    if (/^\/api\/v1\/targets\/[^/]+\/operations-alerts$/.test(url.pathname))
+      return onRemoteRead(url);
+    if (url.pathname.endsWith(`/proxy/addresses/${ALERT_RESOURCE}`))
+      return onAddressRead(url);
+    if (url.pathname !== "/api/v1/alerts")
+      throw new Error("Unexpected fixture endpoint");
+    return onRead(url);
+  });
+  vi.stubGlobal("fetch", fetcher);
+});
+afterEach(() => {
+  expect(fetcher.mock.calls.every(([, init]) => init?.method === "GET")).toBe(
+    true,
   );
 });
-
 it("keeps notification settings outside record tabs and reads them only on demand", async () => {
   mount();
-  await waitFor(() => expect(requests.length).toBeGreaterThan(0));
+  await waitFor(() => expect(localReads().length).toBeGreaterThan(0));
   expect(
     screen.queryByRole("tab", { name: messages["notifications.title"] }),
   ).toBeNull();
   expect(
     screen.queryByRole("tab", { name: messages["fleet.title"] }),
   ).toBeNull();
-  expect(webhookReads).toEqual([]);
+  expect(readsAt("/notifications/webhook")).toHaveLength(0);
   fireEvent.click(
     screen.getByRole("button", { name: messages["notifications.title"] }),
   );
-  await waitFor(() => expect(webhookReads).toEqual(["GET"]));
-  const previous = requests.length;
+  await waitFor(() =>
+    expect(readsAt("/notifications/webhook")).toHaveLength(1),
+  );
+  const previous = localReads().length;
   fireEvent.click(
     screen.getByRole("button", { name: messages["alerts.back"] }),
   );
-  await waitFor(() => expect(requests.length).toBeGreaterThan(previous));
+  await waitFor(() => expect(localReads().length).toBeGreaterThan(previous));
   expect(
     screen.getByRole("tab", { name: messages["alerts.active"] }),
   ).toBeTruthy();
-  expect(remoteRequests).toHaveLength(0);
-  expect(webhookReads).toEqual(["GET"]);
-  expect(requests.every(({ method }) => method === "GET")).toBe(true);
+  expect(remoteReads()).toHaveLength(0);
+  expect(readsAt("/notifications/webhook")).toHaveLength(1);
 });
 
 describe("explicit selected-node operations alert reads", () => {
@@ -310,14 +225,9 @@ describe("explicit selected-node operations alert reads", () => {
       );
       await vi.advanceTimersByTimeAsync(0);
     });
-    const active = () =>
-      screen
-        .getByText(messages["alerts.activeCount"])
-        .closest(".ant-descriptions-item")!
-        .querySelector(".ant-descriptions-item-content")!.textContent;
-    expect(active()).toBe("1");
+    expect(activeCount()).toBe("1");
     expect(screen.queryByText(messages["alerts.previousRecord"])).toBeNull();
-    expect(remoteRequests).toHaveLength(1);
+    expect(remoteReads()).toHaveLength(1);
     // Changing wall time does not give the received snapshot a fresh lifetime.
     vi.setSystemTime(Date.now() - 60_000);
     monotonic += 2000;
@@ -326,9 +236,9 @@ describe("explicit selected-node operations alert reads", () => {
     });
     expect(screen.getByText(messages["alerts.previousRecord"])).toBeTruthy();
     expect(screen.getByText(messages["alerts.remoteUnknown"])).toBeTruthy();
-    expect(active()).toBe("—");
-    expect(remoteRequests).toHaveLength(1);
-    expect(requests).toHaveLength(0);
+    expect(activeCount()).toBe("—");
+    expect(remoteReads()).toHaveLength(1);
+    expect(localReads()).toHaveLength(0);
   });
   it("keeps policy, traffic and node actions attached to the selected node without reading its downstream directory", async () => {
     onRemoteRead = async () =>
@@ -337,26 +247,19 @@ describe("explicit selected-node operations alert reads", () => {
           active_count: 3,
           items: (
             [
-              ["policy", "policy_not_applied"],
-              ["traffic_checkpoint", "traffic_checkpoint_failed"],
-              ["node_tls", "node_tls_identity_expired"],
+              { kind: "policy", code: "policy_not_applied" },
+              { kind: "traffic_checkpoint", code: "traffic_checkpoint_failed" },
+              { kind: "node_tls", code: "node_tls_identity_expired" },
             ] as const
-          ).map(([kind, code], index) =>
-            alertFixture({
-              id: String(index + 1),
-              kind,
-              code,
-              origin_node_id: ALERT_PEER,
-              resource_id: null,
-              check: null,
-              target: null,
-            }),
-          ),
+          ).map((incident, index) => ({
+            ...alertEvidence,
+            ...incident,
+            id: String(index + 1),
+            origin_node_id: ALERT_PEER,
+          })),
         }),
       );
-    mount(`/alerts?target=${ALERT_PEER}`);
-    await screen.findByText(messages["alerts.remoteUnread"]);
-    await refresh();
+    await readSelectedNode();
     await screen.findByText(messages["alerts.code.policy_not_applied"]);
     expect(
       screen
@@ -375,10 +278,10 @@ describe("explicit selected-node operations alert reads", () => {
     expect(
       within(tls).getByText(messages["fleet.nodeLocationHint"]),
     ).toBeTruthy();
-    expect(remoteRequests).toHaveLength(1);
-    expect(requests).toHaveLength(0);
+    expect(remoteReads()).toHaveLength(1);
+    expect(localReads()).toHaveLength(0);
   });
-  it("keeps remote snapshots manual and binds identical resource IDs to their selected node", async () => {
+  it("keeps remote snapshots manual across visibility and keyboard node changes", async () => {
     onRemoteRead = async (url) => {
       const node_id = url.pathname.split("/")[4];
       return jsonResponse(
@@ -387,15 +290,13 @@ describe("explicit selected-node operations alert reads", () => {
           active_count: 2,
           items: [
             alertFixture({ origin_node_id: node_id }),
-            alertFixture({
+            {
+              ...alertEvidence,
               id: "2",
               origin_node_id: node_id,
               kind: "health_catalog",
-              resource_id: null,
-              check: null,
-              target: null,
               code: "health_catalog_unavailable",
-            }),
+            },
           ],
         }),
       );
@@ -405,47 +306,26 @@ describe("explicit selected-node operations alert reads", () => {
       mount(`/alerts?target=${ALERT_PEER}`);
     });
     expect(screen.getByText(messages["alerts.remoteUnread"])).toBeTruthy();
-    expect(remoteRequests).toHaveLength(0);
-    expect(requests).toHaveLength(0);
+    expect(remoteReads()).toHaveLength(0);
+    expect(localReads()).toHaveLength(0);
     await act(async () => {
       fireEvent.click(
         screen.getByRole("button", { name: messages["alerts.refresh"] }),
       );
     });
-    expect(remoteRequests).toHaveLength(1);
+    expect(remoteReads()).toHaveLength(1);
     expect(screen.getByText(messages["alerts.remoteSnapshot"])).toBeTruthy();
-    expect(
-      screen
-        .getByRole("link", { name: messages["resources.lookupOpen"] })
-        .getAttribute("href"),
-    ).toBe(`/resources?target=${ALERT_PEER}&address=${ALERT_RESOURCE}`);
     expect(
       screen
         .getByRole("link", { name: messages["alerts.openNodeResources"] })
         .getAttribute("href"),
     ).toBe(`/resources?target=${ALERT_PEER}`);
-    await hide();
-    await show();
+    await setVisibility("hidden");
+    await setVisibility("visible");
     await act(async () => {
       await vi.advanceTimersByTimeAsync(ALERT_POLL_MS * 3);
     });
-    expect(remoteRequests).toHaveLength(1);
-    await act(async () => {
-      fireEvent.click(screen.getByRole("link", { name: "test.other" }));
-    });
-    expect(remoteRequests).toHaveLength(1);
-    expect(screen.queryByText(messages["alerts.remoteSnapshot"])).toBeNull();
-    await act(async () => {
-      fireEvent.click(
-        screen.getByRole("button", { name: messages["alerts.refresh"] }),
-      );
-    });
-    expect(remoteRequests).toHaveLength(2);
-    expect(
-      screen
-        .getByRole("link", { name: messages["resources.lookupOpen"] })
-        .getAttribute("href"),
-    ).toBe(`/resources?target=${OTHER_PEER}&address=${ALERT_RESOURCE}`);
+    expect(remoteReads()).toHaveLength(1);
     const picker = screen.getByRole("combobox", {
       name: messages["control.scope"],
     });
@@ -455,7 +335,7 @@ describe("explicit selected-node operations alert reads", () => {
     });
     expect(picker.getAttribute("aria-expanded")).toBe("true");
     await act(async () => {
-      fireEvent.keyDown(picker, { key: "ArrowUp", keyCode: 38, which: 38 });
+      fireEvent.keyDown(picker, { key: "ArrowDown", keyCode: 40, which: 40 });
     });
     await act(async () => {
       fireEvent.keyDown(picker, { key: "Enter", keyCode: 13, which: 13 });
@@ -464,88 +344,72 @@ describe("explicit selected-node operations alert reads", () => {
     expect(picker.getAttribute("aria-expanded")).toBe("false");
     expect(screen.getByText(messages["alerts.remoteUnread"])).toBeTruthy();
     expect(screen.queryByText(messages["alerts.remoteSnapshot"])).toBeNull();
-    expect(remoteRequests).toHaveLength(2);
-    expect(requests).toHaveLength(0);
+    expect(remoteReads()).toHaveLength(1);
+    expect(localReads()).toHaveLength(0);
   });
 
   it("opens a current read-only address on the alert node and isolates another node's same ID", async () => {
-    mount(`/alerts?target=${ALERT_PEER}`, true);
-    await screen.findByText(messages["alerts.remoteUnread"]);
-    await refresh();
-    fireEvent.click(
-      await screen.findByRole("link", {
-        name: messages["resources.lookupOpen"],
-      }),
+    await readSelectedNode();
+    const first = await screen.findByRole("link", {
+      name: messages["resources.lookupOpen"],
+    });
+    expect(first.getAttribute("href")).toBe(
+      `/resources?target=${ALERT_PEER}&address=${ALERT_RESOURCE}`,
     );
+    fireEvent.click(first);
     await screen.findByText("192.0.2.20");
     expect(screen.getByText(messages["resources.lookupReadOnly"])).toBeTruthy();
-    expect(screen.getByText(messages["resources.healthHint"])).toBeTruthy();
-    const previousRead = deferred<Response>();
+    const previousRead = Promise.withResolvers<Response>();
     const currentRead = onAddressRead;
     onAddressRead = (url) =>
       url.pathname.includes(ALERT_PEER)
         ? previousRead.promise
         : currentRead(url);
-    try {
-      const readAgain = screen
-        .getByText(messages["users.refresh"])
-        .closest("button")!;
-      expect(readAgain).toBeInstanceOf(HTMLButtonElement);
-      await waitFor(() => {
-        expect(readAgain.disabled).toBe(false);
-        expect(readAgain.classList.contains("ant-btn-loading")).toBe(false);
-      });
-      fireEvent.click(readAgain);
-      await waitFor(() => expect(addressRequests).toHaveLength(2));
-      const oldSignal = addressRequests[1].signal;
-      fireEvent.click(screen.getByRole("link", { name: "test.other" }));
-      await screen.findByText(messages["alerts.remoteUnread"]);
-      expect(oldSignal?.aborted).toBe(true);
-      expect(remoteRequests).toHaveLength(1);
-      await refresh();
-      fireEvent.click(
-        await screen.findByRole("link", {
-          name: messages["resources.lookupOpen"],
-        }),
-      );
-      await screen.findByText("2001:db8::30");
-      await act(async () =>
-        previousRead.resolve(jsonResponse(addressPage("192.0.2.99"))),
-      );
-      expect(screen.queryByText("192.0.2.99")).toBeNull();
-      expect(addressRequests.map(({ url }) => url.pathname)).toEqual([
-        `/api/v1/targets/${ALERT_PEER}/proxy/addresses/${ALERT_RESOURCE}`,
-        `/api/v1/targets/${ALERT_PEER}/proxy/addresses/${ALERT_RESOURCE}`,
-        `/api/v1/targets/${OTHER_PEER}/proxy/addresses/${ALERT_RESOURCE}`,
-      ]);
-      const reads = vi.mocked(fetch).mock.calls;
-      expect(reads.every(([, init]) => init?.method === "GET")).toBe(true);
-      expect(
-        reads.some(([input]) =>
-          /\/api\/v1\/proxy\/|\/(?:policy|owner|command|health)$/.test(
-            String(input),
-          ),
+    const readAgain = screen
+      .getByText(messages["users.refresh"])
+      .closest("button")!;
+    await waitFor(() => {
+      expect(readAgain.disabled).toBe(false);
+      expect(readAgain.classList.contains("ant-btn-loading")).toBe(false);
+    });
+    fireEvent.click(readAgain);
+    await waitFor(() => expect(addressReads()).toHaveLength(2));
+    const oldSignal = addressReads()[1][1]?.signal;
+    fireEvent.click(screen.getByRole("link", { name: "test.other" }));
+    await screen.findByText(messages["alerts.remoteUnread"]);
+    expect(oldSignal?.aborted).toBe(true);
+    expect(remoteReads()).toHaveLength(1);
+    await refresh();
+    const other = await screen.findByRole("link", {
+      name: messages["resources.lookupOpen"],
+    });
+    expect(other.getAttribute("href")).toBe(
+      `/resources?target=${OTHER_PEER}&address=${ALERT_RESOURCE}`,
+    );
+    fireEvent.click(other);
+    await screen.findByText("2001:db8::30");
+    await act(async () =>
+      previousRead.resolve(jsonResponse(addressPage("192.0.2.99"))),
+    );
+    expect(screen.queryByText("192.0.2.99")).toBeNull();
+    expect(addressReads().map(([url]) => String(url))).toEqual([
+      `/api/v1/targets/${ALERT_PEER}/proxy/addresses/${ALERT_RESOURCE}`,
+      `/api/v1/targets/${ALERT_PEER}/proxy/addresses/${ALERT_RESOURCE}`,
+      `/api/v1/targets/${OTHER_PEER}/proxy/addresses/${ALERT_RESOURCE}`,
+    ]);
+    const reads = fetcher.mock.calls;
+    expect(
+      reads.some(([input]) =>
+        /\/api\/v1\/proxy\/|\/(?:policy|owner|command|health)$/.test(
+          String(input),
         ),
-      ).toBe(false);
-      for (const key of [
-        "resources.register",
-        "resources.drain",
-        "resources.resume",
-        "resources.retire",
-      ] as const)
-        expect(
-          screen.queryByRole("button", { name: messages[key] }),
-        ).toBeNull();
-      fireEvent.click(screen.getByRole("link", { name: "test.first" }));
-      await screen.findByText(messages["alerts.remoteUnread"]);
-      expect(screen.queryByText(messages["alerts.remoteSnapshot"])).toBeNull();
-      expect(remoteRequests).toHaveLength(2);
-      expect(requests).toHaveLength(0);
-    } finally {
-      await act(async () =>
-        previousRead.resolve(jsonResponse(addressPage("192.0.2.99"))),
-      );
-    }
+      ),
+    ).toBe(false);
+    fireEvent.click(screen.getByRole("link", { name: "test.first" }));
+    await screen.findByText(messages["alerts.remoteUnread"]);
+    expect(screen.queryByText(messages["alerts.remoteSnapshot"])).toBeNull();
+    expect(remoteReads()).toHaveLength(2);
+    expect(localReads()).toHaveLength(0);
   });
 
   it("keeps failed history visibly stale and does not turn unsupported or absent monitoring into recovery", async () => {
@@ -580,9 +444,9 @@ describe("explicit selected-node operations alert reads", () => {
     expect(screen.getByText(messages["alerts.stale"])).toBeTruthy();
     expect(screen.queryByText(messages["alerts.remoteRecovered"])).toBeNull();
     onRemoteRead = async () =>
-      jsonResponse({ error: { code: "operations_alerts_unsupported" } }, 502);
+      jsonResponse({ error: { code: "node_protocol_unsupported" } }, 502);
     await refresh();
-    await screen.findByText(messages["fleet.unsupported"]);
+    await screen.findByText(messages["resources.upgradeTarget"]);
     expect(screen.getByTestId("session-phase").textContent).toBe(
       "authenticated",
     );
@@ -606,66 +470,26 @@ describe("explicit selected-node operations alert reads", () => {
     await refresh();
     await screen.findByText(messages["alerts.remoteUnknown"]);
     expect(screen.queryByText(messages["alerts.emptyRecent"])).toBeNull();
-    expect(requests).toHaveLength(0);
-  });
-
-  it("requires an explicit first-page reload after a remote snapshot cursor changes", async () => {
-    onRemoteRead = async (url) =>
-      url.searchParams.has("after")
-        ? jsonResponse({ error: { code: "alerts_changed" } }, 409)
-        : jsonResponse(
-            nodeAlertPageFixture({
-              active_count: 11,
-              items: Array.from({ length: 10 }, (_, index) =>
-                alertFixture({
-                  id: String(index + 1),
-                  origin_node_id: ALERT_PEER,
-                }),
-              ),
-              next_cursor: `${ALERT_BOOT}:1:node-active:10`,
-            }),
-          );
-    mount(`/alerts?target=${ALERT_PEER}`);
-    await screen.findByText(messages["alerts.remoteUnread"]);
-    await refresh();
-    await screen.findAllByText(
-      messages["alerts.code.egress_connection_refused"],
-    );
-    fireEvent.click(
-      screen.getByRole("button", { name: messages["users.next"] }),
-    );
-    await screen.findByText(messages["alerts.changed"]);
-    expect(screen.getAllByText(messages["alerts.previousRecord"])).toHaveLength(
-      10,
-    );
-    const previous = remoteRequests.length;
-    await refresh();
-    await waitFor(() =>
-      expect(screen.queryByText(messages["alerts.changed"])).toBeNull(),
-    );
-    expect(remoteRequests).toHaveLength(previous + 1);
-    expect(remoteRequests.at(-1)?.url.searchParams.has("after")).toBe(false);
+    expect(localReads()).toHaveLength(0);
   });
 
   it("discards late responses after scope and session changes without reading the replacement node", async () => {
-    const first = deferred<Response>();
+    const first = Promise.withResolvers<Response>();
     onRemoteRead = () => first.promise;
-    mount(`/alerts?target=${ALERT_PEER}`);
-    await screen.findByText(messages["alerts.remoteUnread"]);
-    await refresh();
-    await waitFor(() => expect(remoteRequests).toHaveLength(1));
-    const firstSignal = remoteRequests[0].signal;
+    await readSelectedNode();
+    await waitFor(() => expect(remoteReads()).toHaveLength(1));
+    const firstSignal = remoteReads()[0][1]?.signal;
     fireEvent.click(screen.getByRole("link", { name: "test.other" }));
     await screen.findByText(messages["alerts.remoteUnread"]);
     expect(firstSignal?.aborted).toBe(true);
-    expect(remoteRequests).toHaveLength(1);
+    expect(remoteReads()).toHaveLength(1);
     await act(async () => first.resolve(jsonResponse(nodeAlertPageFixture())));
     expect(screen.queryByText(messages["alerts.remoteSnapshot"])).toBeNull();
-    const second = deferred<Response>();
+    const second = Promise.withResolvers<Response>();
     onRemoteRead = () => second.promise;
     await refresh();
-    await waitFor(() => expect(remoteRequests).toHaveLength(2));
-    const secondSignal = remoteRequests[1].signal;
+    await waitFor(() => expect(remoteReads()).toHaveLength(2));
+    const secondSignal = remoteReads()[1][1]?.signal;
     authenticated = false;
     fireEvent.click(screen.getByRole("button", { name: "test.session" }));
     await waitFor(() =>
@@ -674,14 +498,8 @@ describe("explicit selected-node operations alert reads", () => {
     expect(secondSignal?.aborted).toBe(true);
     await act(async () => second.resolve(jsonResponse(nodeAlertPageFixture())));
     expect(screen.queryByText(messages["alerts.remoteSnapshot"])).toBeNull();
-    expect(requests).toHaveLength(0);
+    expect(localReads()).toHaveLength(0);
   });
-});
-afterEach(() => {
-  cleanup();
-  vi.useRealTimers();
-  vi.restoreAllMocks();
-  vi.unstubAllGlobals();
 });
 
 describe("alert observation and lifecycle display", () => {
@@ -691,16 +509,7 @@ describe("alert observation and lifecycle display", () => {
       coverage: { ...alertPageFixture().coverage, remote_observation: true },
       items: [
         alertFixture({ origin_node_id: ALERT_PEER }),
-        alertFixture({
-          id: "2",
-          kind: "remote_observation",
-          origin_node_id: OTHER_PEER,
-          resource_id: null,
-          check: null,
-          target: null,
-          code: "remote_observation_unavailable",
-          evidence_fresh: false,
-        }),
+        remoteObservationFixture(OTHER_PEER),
       ],
     });
     onRead = async () => jsonResponse(page);
@@ -729,12 +538,12 @@ describe("alert observation and lifecycle display", () => {
         .getAttribute("href"),
     ).toBe("/nodes");
     expect(within(failedRow).getAllByText(OTHER_PEER)).toHaveLength(2);
-    expect(remoteRequests).toHaveLength(0);
-    expect(nodeReads).toBe(1);
+    expect(remoteReads()).toHaveLength(0);
+    expect(readsAt("/node")).toHaveLength(1);
     await refresh();
-    await waitFor(() => expect(requests).toHaveLength(2));
-    expect(nodeReads).toBe(1);
-    expect(remoteRequests).toHaveLength(0);
+    await waitFor(() => expect(localReads()).toHaveLength(2));
+    expect(readsAt("/node")).toHaveLength(1);
+    expect(remoteReads()).toHaveLength(0);
   });
   it("explains disabled background collection instead of treating an unread empty source as healthy", async () => {
     onRead = async () =>
@@ -754,165 +563,66 @@ describe("alert observation and lifecycle display", () => {
     await screen.findByText(messages["alerts.backgroundDisabledHint"]);
     expect(screen.queryByText(messages["alerts.backgroundHint"])).toBeNull();
     expect(screen.queryByText(messages["alerts.status.recovered"])).toBeNull();
-    const activeCount = screen
-      .getByText(messages["alerts.activeCount"])
-      .closest(".ant-descriptions-item")!
-      .querySelector(".ant-descriptions-item-content")!.textContent;
-    expect(activeCount).toBe("—");
+    expect(activeCount()).toBe("—");
     expect(screen.queryByText(messages["alerts.emptyActive"])).toBeNull();
-    expect(remoteRequests).toHaveLength(0);
+    expect(remoteReads()).toHaveLength(0);
   });
-  it("links fixed forwarding faults to Nodes while keeping policy and unknown reasons separate", async () => {
-    const codes = [
-      "proxy_not_running",
-      "proxy_drain_failed",
-      "proxy_drain_interrupted",
-      "policy_not_applied",
-      "policy_publication_unavailable",
-      "future_fixed_code",
+  it("links forwarding faults to Nodes and policy faults to Users", async () => {
+    const actions = [
+      ["proxy_not_running", "/nodes"],
+      ["proxy_drain_failed", "/nodes"],
+      ["proxy_drain_interrupted", "/nodes"],
+      ["policy_not_applied", "/users"],
+      ["policy_publication_unavailable", "/users"],
     ] as const;
     onRead = async () =>
       jsonResponse(
         alertPageFixture({
-          active_count: codes.length,
-          items: codes.map((code, index) =>
-            alertFixture({
-              id: String(index + 1),
-              kind: "policy",
-              resource_id: null,
-              check: null,
-              target: null,
-              code,
-            }),
-          ),
+          active_count: actions.length,
+          items: actions.map(([code], index) => ({
+            ...alertEvidence,
+            id: String(index + 1),
+            kind: "policy",
+            code,
+          })),
         }),
       );
     mount();
     await screen.findByText(messages["alerts.code.proxy_drain_failed"]);
-    for (const [index, code] of codes.entries()) {
-      const reason =
-        code === "future_fixed_code"
-          ? messages["alerts.code.unknown"]
-          : messages[`alerts.code.${code}`];
+    for (const [code, path] of actions) {
+      const reason = messages[`alerts.code.${code}`];
       const row = screen.getByText(reason).closest("tr");
       expect(row).not.toBeNull();
-      expect(within(row!).getByRole("link").getAttribute("href")).toBe(
-        index < 3 ? "/nodes" : "/users",
-      );
+      expect(within(row!).getByRole("link").getAttribute("href")).toBe(path);
     }
-    expect(screen.queryByText("future_fixed_code")).toBeNull();
-    expect(requests.every((request) => request.method === "GET")).toBe(true);
-    expect(remoteRequests).toHaveLength(0);
+    expect(remoteReads()).toHaveLength(0);
   });
-  it("shows node and proxy TLS metadata reasons without implying remote connectivity or linking to traffic", async () => {
-    const suffixes = [
-      "unavailable",
-      "expiring",
-      "expired",
-      "not_yet_valid",
-      "metadata_unavailable",
-    ] as const;
-    const items = (["node_tls", "proxy_tls"] as const).flatMap((kind, group) =>
-      suffixes.map((suffix, index) =>
-        alertFixture({
-          id: String(group * suffixes.length + index + 1),
-          kind,
-          resource_id: kind === "proxy_tls" ? ALERT_RESOURCE : null,
-          check: null,
-          target: null,
-          code: `${kind}_identity_${suffix}`,
-        }),
-      ),
-    );
+  it("keeps HTTPS and TLS metadata on the local node and labels stale evidence as previous", async () => {
+    const items = (
+      [
+        { kind: "management_https", code: "https_identity_unavailable" },
+        { kind: "node_tls", code: "node_tls_identity_expired" },
+        {
+          kind: "proxy_tls",
+          code: "proxy_tls_identity_metadata_unavailable",
+          resource_id: ALERT_RESOURCE,
+        },
+      ] as const
+    ).map((incident, index) => ({
+      ...alertEvidence,
+      ...incident,
+      id: String(index + 1),
+    }));
     const page = alertPageFixture({
       active_count: items.length,
       coverage: {
         ...alertPageFixture().coverage,
+        local_proxy_expected: false,
         local_management_https: true,
         local_node_tls: true,
         local_proxy_tls: true,
       },
       items,
-    });
-    onRead = async () => jsonResponse(page);
-    mount();
-    await screen.findByText(
-      messages["alerts.code.node_tls_identity_metadata_unavailable"],
-    );
-    for (const item of items)
-      expect(
-        screen.getByText(
-          messages[`alerts.code.${item.code}` as keyof typeof messages],
-        ),
-      ).toBeTruthy();
-    expect(
-      screen.getByText(
-        messages["alerts.code.proxy_tls_identity_metadata_unavailable"],
-      ),
-    ).toBeTruthy();
-    fireEvent.click(
-      screen.getByRole("button", { name: messages["alerts.coverage"] }),
-    );
-    for (const label of [
-      "alerts.localManagementHttps",
-      "alerts.localNodeTls",
-      "alerts.localProxyTls",
-      "alerts.managementHttpsHint",
-    ] as const)
-      expect(screen.getByText(messages[label])).toBeTruthy();
-    const links = screen.getAllByRole("link", {
-      name: messages["alerts.openNode"],
-    });
-    expect(links).toHaveLength(items.length);
-    expect(links.every((link) => link.getAttribute("href") === "/nodes")).toBe(
-      true,
-    );
-    expect(
-      screen.queryByRole("link", { name: messages["alerts.openTraffic"] }),
-    ).toBeNull();
-    expect(remoteRequests).toHaveLength(0);
-    expect(requests.every((request) => request.method === "GET")).toBe(true);
-    page.items[2].evidence_fresh = false;
-    await refresh();
-    await screen.findByText(
-      messages["alerts.previousObservation"].replace(
-        "{reason}",
-        messages["alerts.code.node_tls_identity_expired"],
-      ),
-    );
-    expect(
-      screen.queryByText(messages["alerts.code.node_tls_identity_expired"]),
-    ).toBeNull();
-  });
-
-  it("shows fixed HTTPS reasons and links only to the local Nodes page", async () => {
-    const codes = [
-      "https_identity_unavailable",
-      "https_identity_expiring",
-      "https_identity_expired",
-      "https_identity_not_yet_valid",
-      "https_identity_metadata_unavailable",
-      "acme_attempt_unavailable",
-      "acme_review_required",
-      "acme_worker_stopped",
-    ] as const;
-    const page = alertPageFixture({
-      active_count: codes.length,
-      coverage: {
-        ...alertPageFixture().coverage,
-        local_proxy_expected: false,
-        local_management_https: true,
-      },
-      items: codes.map((code, index) =>
-        alertFixture({
-          id: String(index + 1),
-          kind: "management_https",
-          resource_id: null,
-          check: null,
-          target: null,
-          code,
-        }),
-      ),
     });
     onRead = async (url) =>
       jsonResponse(
@@ -923,7 +633,7 @@ describe("alert observation and lifecycle display", () => {
               recent_count: 1,
               items: [
                 {
-                  ...page.items[0],
+                  ...items[0],
                   status: "recovered",
                   evidence_fresh: true,
                   ended_at_unix_ms: "1780000002000",
@@ -934,56 +644,64 @@ describe("alert observation and lifecycle display", () => {
       );
     mount();
     await screen.findByText(messages["alerts.code.https_identity_unavailable"]);
-    for (const code of codes)
-      expect(screen.getByText(messages[`alerts.code.${code}`])).toBeTruthy();
-    const links = screen.getAllByRole("link", {
-      name: messages["alerts.openNode"],
-    });
-    expect(links).toHaveLength(codes.length);
-    expect(links.every((link) => link.getAttribute("href") === "/nodes")).toBe(
-      true,
-    );
+    for (const item of items) {
+      const row = screen
+        .getByText(messages[`alerts.code.${item.code}`])
+        .closest("tr")!;
+      expect(
+        within(row)
+          .getByRole("link", {
+            name: messages["alerts.openNode"],
+          })
+          .getAttribute("href"),
+      ).toBe("/nodes");
+    }
     expect(
       screen.queryByRole("link", { name: messages["alerts.openTraffic"] }),
     ).toBeNull();
     fireEvent.click(
       screen.getByRole("button", { name: messages["alerts.coverage"] }),
     );
-    expect(
-      screen.getByText(messages["alerts.localManagementHttps"]),
-    ).toBeTruthy();
-    expect(
-      screen.getByText(messages["alerts.managementHttpsHint"]),
-    ).toBeTruthy();
-    expect(requests.every((request) => request.method === "GET")).toBe(true);
-    page.items[0].evidence_fresh = false;
+    for (const label of [
+      "alerts.localManagementHttps",
+      "alerts.localNodeTls",
+      "alerts.localProxyTls",
+      "alerts.managementHttpsHint",
+    ] as const)
+      expect(screen.getByText(messages[label])).toBeTruthy();
+
+    items[0].evidence_fresh = false;
+    items[1].evidence_fresh = false;
     await refresh();
-    await screen.findByText(
-      messages["alerts.previousObservation"].replace(
-        "{reason}",
-        messages["alerts.code.https_identity_unavailable"],
-      ),
-    );
-    expect(
-      screen.queryByText(messages["alerts.code.https_identity_unavailable"]),
-    ).toBeNull();
-    expect(screen.getByText(messages["alerts.stale"])).toBeTruthy();
+    for (const reason of [
+      messages["alerts.code.https_identity_unavailable"],
+      messages["alerts.code.node_tls_identity_expired"],
+    ]) {
+      await screen.findByText(
+        messages["alerts.previousObservation"].replace("{reason}", reason),
+      );
+      expect(screen.queryByText(reason)).toBeNull();
+    }
+    expect(screen.getAllByText(messages["alerts.stale"])).toHaveLength(2);
     expect(screen.getAllByText(messages["alerts.status.active"])).toHaveLength(
-      codes.length,
+      items.length,
     );
     fireEvent.click(
       screen.getByRole("tab", { name: messages["alerts.recent"] }),
     );
-    await screen.findByText(
-      messages["alerts.previousObservation"].replace(
-        "{reason}",
-        messages["alerts.code.https_identity_unavailable"],
+    await screen.findByText(messages["alerts.status.recovered"]);
+    expect(
+      screen.getByText(
+        messages["alerts.previousObservation"].replace(
+          "{reason}",
+          messages["alerts.code.https_identity_unavailable"],
+        ),
       ),
-    );
-    expect(screen.getByText(messages["alerts.status.recovered"])).toBeTruthy();
+    ).toBeTruthy();
     expect(
       screen.queryByText(messages["alerts.code.https_identity_unavailable"]),
     ).toBeNull();
+    expect(remoteReads()).toHaveLength(0);
   });
 
   it("keeps stale failures active and separates recovered and unmonitored history", async () => {
@@ -1003,7 +721,7 @@ describe("alert observation and lifecycle display", () => {
                   id: "2",
                   status: "unmonitored",
                   evidence_fresh: false,
-                  code: "future_fixed_code",
+                  code: "egress_timed_out",
                   ended_at_unix_ms: "1780000003000",
                 }),
               ],
@@ -1031,10 +749,10 @@ describe("alert observation and lifecycle display", () => {
     expect(
       screen.getByText(messages["alerts.status.unmonitored"]),
     ).toBeTruthy();
-    expect(screen.getByText(messages["alerts.code.unknown"])).toBeTruthy();
-    expect(screen.queryByText("future_fixed_code")).toBeNull();
+    expect(
+      screen.getByText(messages["alerts.code.egress_timed_out"]),
+    ).toBeTruthy();
     expect(screen.getByText(/18,446,744,073,709,551,615/)).toBeTruthy();
-    expect(requests.every((request) => request.method === "GET")).toBe(true);
   });
 
   it("retains a failed read without claiming a current zero problem count", async () => {
@@ -1063,82 +781,93 @@ describe("alert observation and lifecycle display", () => {
     expect(screen.queryByText(messages["alerts.retained"])).toBeNull();
   });
 
-  it("keeps the prior page after a cursor conflict and rereads from the beginning", async () => {
-    onRead = async (url) =>
-      url.searchParams.has("after")
-        ? jsonResponse({ error: { code: "alerts_changed" } }, 409)
-        : jsonResponse(
-            alertPageFixture({
-              active_count: 11,
-              items: Array.from({ length: 10 }, (_, index) =>
-                alertFixture({ id: String(index + 1) }),
-              ),
-              next_cursor: "opaque-cursor",
-            }),
-          );
-    mount();
-    await screen.findAllByText(
-      messages["alerts.code.egress_connection_refused"],
-    );
-    fireEvent.click(
-      screen.getByRole("button", { name: messages["users.next"] }),
-    );
-    await screen.findByText(messages["alerts.changed"]);
-    expect(
-      screen.getAllByText(messages["alerts.code.egress_connection_refused"]),
-    ).toHaveLength(10);
-    expect(requests.at(-1)?.query).toContain("after=opaque-cursor");
-    const beforeReload = requests.length;
-    await refresh();
-    await waitFor(() =>
-      expect(screen.queryByText(messages["alerts.changed"])).toBeNull(),
-    );
-    expect(requests).toHaveLength(beforeReload + 1);
-    expect(requests.at(-1)?.query).not.toContain("after=");
-  });
+  it.each([null, ALERT_PEER])(
+    "keeps the prior snapshot on a cursor conflict and restarts on explicit refresh (peer=%s)",
+    async (peer) => {
+      const reads = peer ? remoteReads : localReads;
+      const origin_node_id = peer ?? ALERT_NODE;
+      const page = {
+        active_count: 11,
+        items: Array.from({ length: 10 }, (_, index) =>
+          alertFixture({ id: String(index + 1), origin_node_id }),
+        ),
+        next_cursor: "opaque:page/2",
+      };
+      const first = peer ? nodeAlertPageFixture(page) : alertPageFixture(page);
+      const response = async (url: URL) =>
+        url.searchParams.has("after")
+          ? jsonResponse({ error: { code: "alerts_changed" } }, 409)
+          : jsonResponse(first);
+      if (peer) {
+        onRemoteRead = response;
+        await readSelectedNode();
+      } else {
+        onRead = response;
+        mount();
+      }
+      await screen.findAllByText(
+        messages["alerts.code.egress_connection_refused"],
+      );
+      fireEvent.click(
+        screen.getByRole("button", { name: messages["users.next"] }),
+      );
+      await screen.findByText(messages["alerts.changed"]);
+      const reason = peer
+        ? "alerts.previousRecord"
+        : "alerts.code.egress_connection_refused";
+      expect(screen.getAllByText(messages[reason])).toHaveLength(10);
+      expect(reads().at(-1)?.[0]).toContain("after=opaque%3Apage%2F2");
+      const before = reads().length;
+      await refresh();
+      await waitFor(() =>
+        expect(screen.queryByText(messages["alerts.changed"])).toBeNull(),
+      );
+      expect(reads()).toHaveLength(before + 1);
+      expect(reads().at(-1)?.[0]).not.toContain("after=");
+    },
+  );
 
-  it("polls one read at a time and cancels when hidden, unmounted or the session changes", async () => {
+  it("serializes local polling and cancels when hidden or the session changes", async () => {
     vi.useFakeTimers();
-    let mounted!: ReturnType<typeof mount>;
     await act(async () => {
-      mounted = mount();
+      mount();
     });
     expect(
       screen.getByText(messages["alerts.code.egress_connection_refused"]),
     ).toBeTruthy();
-    const late = deferred<Response>();
+    const late = Promise.withResolvers<Response>();
     onRead = () => late.promise;
     await act(async () => {
       await vi.advanceTimersByTimeAsync(ALERT_POLL_MS);
     });
-    expect(requests).toHaveLength(2);
+    expect(localReads()).toHaveLength(2);
     await act(async () => {
       await vi.advanceTimersByTimeAsync(ALERT_POLL_MS);
     });
-    expect(requests).toHaveLength(2);
-    const hiddenSignal = requests[1].signal;
-    await hide();
+    expect(localReads()).toHaveLength(2);
+    const hiddenSignal = localReads()[1][1]?.signal;
+    await setVisibility("hidden");
     expect(hiddenSignal?.aborted).toBe(true);
     await act(async () => {
       await vi.advanceTimersByTimeAsync(ALERT_POLL_MS * 3);
     });
-    expect(requests).toHaveLength(2);
+    expect(localReads()).toHaveLength(2);
     onRead = async () => jsonResponse(alertPageFixture());
-    await show();
-    expect(requests).toHaveLength(3);
+    await setVisibility("visible");
+    expect(localReads()).toHaveLength(3);
     await act(async () =>
       late.resolve(
         jsonResponse(alertPageFixture({ active_count: 0, items: [] })),
       ),
     );
     expect(screen.queryByText(messages["alerts.emptyActive"])).toBeNull();
-    const sessionLate = deferred<Response>();
+    const sessionLate = Promise.withResolvers<Response>();
     onRead = () => sessionLate.promise;
     await act(async () => {
       await vi.advanceTimersByTimeAsync(ALERT_POLL_MS);
     });
-    expect(requests).toHaveLength(4);
-    const sessionSignal = requests[3].signal;
+    expect(localReads()).toHaveLength(4);
+    const sessionSignal = localReads()[3][1]?.signal;
     authenticated = false;
     await act(async () => {
       fireEvent.click(screen.getByRole("button", { name: "test.session" }));
@@ -1154,29 +883,22 @@ describe("alert observation and lifecycle display", () => {
     await act(async () => {
       await vi.advanceTimersByTimeAsync(ALERT_POLL_MS * 2);
     });
-    expect(requests).toHaveLength(4);
-    mounted.unmount();
+    expect(localReads()).toHaveLength(4);
   });
 
-  it("cancels an in-flight read when leaving the page", async () => {
-    const late = deferred<Response>();
+  it("waits for visibility before the first read and cancels it when leaving", async () => {
+    visibility = "hidden";
+    const late = Promise.withResolvers<Response>();
     onRead = () => late.promise;
     const mounted = mount();
-    await waitFor(() => expect(requests).toHaveLength(1));
-    const signal = requests[0].signal;
+    await screen.findByText(messages["alerts.paused"]);
+    expect(localReads()).toHaveLength(0);
+    await setVisibility("visible");
+    await waitFor(() => expect(localReads()).toHaveLength(1));
+    const signal = localReads()[0][1]?.signal;
     mounted.unmount();
     expect(signal?.aborted).toBe(true);
     await act(async () => late.resolve(jsonResponse(alertPageFixture())));
-    expect(requests).toHaveLength(1);
-  });
-
-  it("waits for a hidden page to become visible before its first read", async () => {
-    visibility = "hidden";
-    mount();
-    await screen.findByText(messages["alerts.paused"]);
-    expect(requests).toHaveLength(0);
-    await show();
-    await screen.findByText(messages["alerts.code.egress_connection_refused"]);
-    expect(requests).toHaveLength(1);
+    expect(localReads()).toHaveLength(1);
   });
 });

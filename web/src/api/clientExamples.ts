@@ -1,21 +1,7 @@
-import type { ConnectionOperation } from "./connection";
-import {
-  connectionUrl,
-  validConnectionUsername,
-  type EndpointProtocol,
-} from "./endpoints";
+import { connectEndpoint, type ConnectionExport } from "./endpoints";
 import { ApiError } from "./error";
-import { shape } from "./proxy";
+import { validCredentialSecret } from "./proxy";
 
-/** Non-secret fields selected from a validated connection preview. The operation
- * remains explicit because a SOCKS5 URL alone cannot describe BIND or UDP. */
-export interface ClientExampleInput {
-  protocol: EndpointProtocol;
-  host: string;
-  port: number;
-  username: string;
-  operation: ConnectionOperation;
-}
 export type ClientExamples =
   | {
       supported: true;
@@ -27,14 +13,6 @@ export type ClientExamples =
     }
   | { supported: false; reason: "operation_unsupported" };
 
-const operations: readonly ConnectionOperation[] = [
-  "http_forward",
-  "http_connect",
-  "socks5_connect",
-  "socks5_bind",
-  "socks5_udp",
-  "masque_udp",
-];
 const destination = "https://example.com/";
 
 /** Generate client recipes from a checked connection. Without the optional
@@ -49,32 +27,18 @@ const destination = "https://example.com/";
  * Username-only curl proxy authentication prompts in the tool, not the shell:
  * https://github.com/curl/curl/blob/curl-8_17_0/src/tool_paramhlp.c#L512-L558 */
 export function clientExamples(
-  input: ClientExampleInput,
+  input: ConnectionExport,
   password?: string,
 ): ClientExamples {
-  shape(input, ["protocol", "host", "port", "username", "operation"]);
-  if (
-    !validConnectionUsername(input.username) ||
-    !operations.includes(input.operation)
-  )
+  const endpoint = connectEndpoint(input);
+  if (!endpoint) return { supported: false, reason: "operation_unsupported" };
+  if (password !== undefined && !validCredentialSecret(password))
     throw new ApiError("format");
-  const endpoint = connectionUrl({
-    protocol: input.protocol,
-    host: input.host,
-    port: input.port,
-  });
-  if (!(
-    ((input.protocol === "http" || input.protocol === "https") &&
-      input.operation === "http_connect") ||
-    (input.protocol === "socks5" && input.operation === "socks5_connect")
-  ))
-    return { supported: false, reason: "operation_unsupported" };
-  if (password !== undefined) connectionUrl(input, input.username, password);
 
   // These clients use socks5h for proxy-side DNS; the general connection URL
   // deliberately retains socks5. Never rewrite the user's saved endpoint.
   const scheme = input.protocol === "socks5" ? "socks5h" : input.protocol;
-  const authority = endpoint.slice(endpoint.indexOf("://") + 3);
+  const { authority } = endpoint;
   const proxy = `${scheme}://${authority}`;
   const username = JSON.stringify(input.username);
   const auth = input.protocol === "socks5" ? "--socks5-basic" : "--proxy-basic";

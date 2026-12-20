@@ -249,7 +249,7 @@ fn parse_ttl_extension(s: &str) -> Extension {
             .map(|d| d.as_secs())
             .unwrap_or(rand::random_u64());
 
-        let time = timestamp - (timestamp % ttl.get());
+        let time = timestamp - (timestamp % ttl);
         let hash = fxhash::hash64(&time.to_be_bytes());
         return Extension::TTL(hash);
     }

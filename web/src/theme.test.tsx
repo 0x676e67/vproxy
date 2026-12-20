@@ -35,14 +35,6 @@ vi.mock("./hooks/useMessages", () => ({
 
 let config: ConfigProviderProps;
 beforeEach(() => {
-  vi.stubGlobal(
-    "ResizeObserver",
-    class {
-      observe() {}
-      unobserve() {}
-      disconnect() {}
-    },
-  );
   config = {};
   setter.mockImplementation(
     (update: (previous: ConfigProviderProps) => ConfigProviderProps) => {
@@ -53,8 +45,6 @@ beforeEach(() => {
 });
 afterEach(() => {
   cleanup();
-  vi.restoreAllMocks();
-  vi.unstubAllGlobals();
   setter.mockClear();
   document.documentElement.removeAttribute("style");
   delete document.documentElement.dataset.consoleTheme;

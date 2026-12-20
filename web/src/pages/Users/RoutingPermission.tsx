@@ -4,24 +4,13 @@ import {
   ProFormSelect,
 } from "@ant-design/pro-components";
 import { Alert, Button, Drawer, Modal, Space, Typography } from "antd";
-import { useCallback, useEffect, useRef, useState } from "react";
-import { apiError, type ApiError } from "../../api/client";
-import { errorMessage } from "../../api/messages";
+import { useCallback, useState } from "react";
+import { readPolicyView, type Saved } from "../../api/scope";
 import type { ProxyUser } from "../../api/proxy";
-import {
-  grantIds,
-  type PermissionView,
-  type RoutePermission,
-} from "../../api/routing";
-import {
-  readRoutingView,
-  routingReadDisabled,
-  routingOperations,
-  routingWritable,
-  type RoutingContext,
-  type RoutingScopeChange,
-} from "../../api/remoteRouting";
-import { useManagement } from "../../auth/context";
+import { schemas, validField } from "../../api/contract";
+import type { RoutePermission } from "../../api/routing";
+import { fieldRule } from "../../components/fieldRule";
+import { usePolicyEditor } from "../../hooks/usePolicyEditor";
 import { useMessages } from "../../hooks/useMessages";
 
 export default function RoutingPermission({
@@ -29,166 +18,37 @@ export default function RoutingPermission({
   peer,
   writeBlocked,
   close,
-  onBusy,
   saved,
 }: {
   user: ProxyUser;
   peer: string | null;
   writeBlocked: boolean;
   close: () => void;
-  onBusy: (busy: boolean) => void;
-  saved: (result: RoutingScopeChange) => void;
+  saved: (result: Saved) => void;
 }) {
-  const { controller, state } = useManagement();
   const { t } = useMessages();
-  const epoch = controller.generation();
-  const [view, setView] = useState<{
-    permission: PermissionView;
-    context: RoutingContext;
-  } | null>(null);
-  const [error, setError] = useState<ApiError | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [busy, setBusy] = useState(false);
-  const [uncertain, setUncertain] = useState(false);
-  const [confirmation, setConfirmation] = useState<{
-    value: RoutePermission;
-    revision: string;
-    epoch: number;
-  } | null>(null);
-  const read = useRef<AbortController | null>(null);
-  const write = useRef<AbortController | null>(null);
-  const serial = useRef(0);
-  const load = useCallback(() => {
-    const session = state.session;
-    if (!session || state.busy) return;
-    read.current?.abort();
-    const request = new AbortController();
-    read.current = request;
-    const id = ++serial.current;
-    setLoading(true);
-    setError(null);
-    setView(null);
-    setConfirmation(null);
-    setUncertain(false);
-    void controller
-      .resource(
-        session,
-        async (client, _csrf, signal) => {
-          const { data: permission, context } = await readRoutingView(
-            client,
-            peer,
-            (read, signal) => read.routePermission(user.id, signal),
-            (permission) => permission.revision,
-            signal,
-          );
-          return { permission, context };
-        },
-        request.signal,
-      )
-      .then((value) => {
-        if (
-          !request.signal.aborted &&
-          id === serial.current &&
-          controller.generation() === epoch
-        ) {
-          setView(value);
-          setLoading(false);
-        }
-      })
-      .catch((failure) => {
-        if (
-          !request.signal.aborted &&
-          id === serial.current &&
-          controller.generation() === epoch
-        ) {
-          setError(apiError(failure));
-          setLoading(false);
-        }
-      });
-  }, [controller, state.session, state.busy, user.id, epoch, peer]);
-  useEffect(() => {
-    load();
-    return () => {
-      serial.current++;
-      read.current?.abort();
-    };
-  }, [load]);
-  useEffect(
-    () => () => {
-      write.current?.abort();
-      onBusy(false);
-    },
-    [onBusy],
+  const [confirmation, setConfirmation] = useState<RoutePermission | null>(
+    null,
   );
-  const disabled =
-    writeBlocked ||
-    busy ||
-    loading ||
-    state.busy ||
-    user.deleted ||
-    !view ||
-    !routingWritable(view.context) ||
-    !!error;
-  const refresh = () => {
-    if (error?.code === "invalid_csrf") void controller.check();
-    else load();
-  };
-  const submit = async () => {
-    const session = state.session;
-    if (
-      !session ||
-      !confirmation ||
-      confirmation.epoch !== epoch ||
-      disabled ||
-      write.current
-    )
-      return;
-    const request = new AbortController();
-    write.current = request;
-    read.current?.abort();
-    serial.current++;
-    setBusy(true);
-    onBusy(true);
-    setError(null);
-    try {
-      const context = view!.context;
-      const result = await controller.resource(
-        session,
-        (client, csrf, signal) =>
-          routingOperations(client, context).setRoutePermission(
-            confirmation.value,
-            confirmation.revision,
-            csrf,
-            signal,
+  const { view, loading, saving, denied, disabled, errors, save, refresh } =
+    usePolicyEditor(
+      useCallback(
+        (client, signal) =>
+          readPolicyView(client, peer, signal, () =>
+            client.routePermission(peer, user.id, signal),
           ),
-        request.signal,
-      );
-      if (!request.signal.aborted && controller.generation() === epoch) {
-        setConfirmation(null);
-        saved(result);
-      }
-    } catch (failure) {
-      if (!request.signal.aborted && controller.generation() === epoch) {
-        setError(apiError(failure));
-        setUncertain(true);
-        setConfirmation(null);
-      }
-    } finally {
-      if (write.current === request) {
-        write.current = null;
-        setBusy(false);
-        onBusy(false);
-      }
-    }
-  };
+        [peer, user.id],
+      ),
+      writeBlocked,
+    );
   return (
     <Drawer
       open
       size="large"
       title={t("resources.permissionTitle", { name: user.name })}
-      onClose={() => !busy && close()}
-      closable={!busy}
-      maskClosable={!busy}
+      onClose={() => !saving && !confirmation && close()}
+      closable={!saving}
+      mask={{ closable: !saving }}
       destroyOnHidden
     >
       <Space orientation="vertical" size={16} className="full-width">
@@ -200,66 +60,60 @@ export default function RoutingPermission({
           )}
           description={t("resources.permissionHint")}
         />
-        {peer === null && view?.context.owner?.controller_node_id && (
-          <Alert type="warning" showIcon title={t("control.locallyManaged")} />
-        )}
-        {peer !== null && view && !routingWritable(view.context) && (
+        {denied && (
           <Alert
             type="warning"
             showIcon
-            title={t("resources.remoteWriteHint")}
-          />
-        )}
-        {error && (
-          <Alert
-            type="error"
-            showIcon
-            title={t(errorMessage(error))}
-            description={t(
-              uncertain
-                ? "users.mutationUncertain"
-                : "resources.permissionUnknown",
+            title={t(
+              peer === null
+                ? "control.locallyManaged"
+                : "resources.remoteWriteHint",
             )}
           />
         )}
+        {errors.map((error) => (
+          <Alert
+            key={error}
+            type="error"
+            showIcon
+            title={t(error)}
+            description={
+              !view && error !== "change.unknown"
+                ? t("resources.permissionUnknown")
+                : undefined
+            }
+          />
+        ))}
         <Button
           loading={loading}
-          disabled={routingReadDisabled(peer, loading, busy || state.busy)}
+          disabled={loading || !!confirmation}
           onClick={refresh}
         >
           {t("users.refresh")}
         </Button>
         {view && (
           <ProForm<Omit<RoutePermission, "user_id">>
-            key={`${user.id}:${view.permission.revision}:${epoch}`}
-            initialValues={view.permission.permission}
+            key={view.data.revision}
+            disabled={disabled}
+            initialValues={view.data.item}
             submitter={{
               searchConfig: {
                 submitText: t("users.save"),
                 resetText: t("users.cancel"),
               },
-              submitButtonProps: { loading: busy, disabled },
-              resetButtonProps: { disabled: busy, onClick: close },
+              submitButtonProps: { loading: saving, disabled },
+              resetButtonProps: { disabled: saving, onClick: close },
             }}
             onFinish={async (values) => {
-              if (disabled) return false;
-              setConfirmation({
-                value: {
-                  user_id: user.id,
-                  legacy_allowed: values.legacy_allowed,
-                  exits: [...values.exits],
-                  pools: [...values.pools],
-                },
-                revision: view.permission.revision,
-                epoch,
-              });
+              if (!disabled && !confirmation)
+                setConfirmation({ ...values, user_id: user.id });
               return false;
             }}
           >
             <Typography.Paragraph>
-              {t("resources.globalRevision")}: {view.permission.revision}
+              {t("resources.globalRevision")}: {view.data.revision}
             </Typography.Paragraph>
-            <ProFormCheckbox name="legacy_allowed" disabled={disabled}>
+            <ProFormCheckbox name="legacy_allowed">
               {t("resources.legacyAllowed")}
             </ProFormCheckbox>
             <Typography.Paragraph type="secondary">
@@ -277,21 +131,22 @@ export default function RoutingPermission({
                 )}
                 fieldProps={{
                   mode: "tags",
-                  disabled,
                   maxTagCount: "responsive",
                   tokenSeparators: [",", " ", "\n"],
                 }}
-                options={view.permission.permission[field].map((value) => ({
+                options={view.data.item[field].map((value) => ({
                   value,
                   label: value,
                 }))}
                 rules={[
-                  {
-                    validator: async (_, value: unknown) => {
-                      if (!grantIds(value))
-                        throw new Error(t("resources.grantRule"));
-                    },
-                  },
+                  fieldRule(
+                    (value) =>
+                      validField(
+                        schemas.RoutePermission.properties[field],
+                        value,
+                      ),
+                    t("resources.grantRule"),
+                  ),
                 ]}
               />
             ))}
@@ -301,25 +156,33 @@ export default function RoutingPermission({
           </ProForm>
         )}
       </Space>
-      {confirmation && confirmation.epoch === epoch && (
+      {confirmation && (
         <Modal
           open
           title={t("resources.permission")}
-          onCancel={() => !busy && setConfirmation(null)}
-          onOk={() => void submit()}
+          onCancel={() => !saving && setConfirmation(null)}
+          onOk={() =>
+            void save(
+              { action: "set_route_permission", permission: confirmation },
+              (result) => {
+                setConfirmation(null);
+                if (result) saved(result);
+              },
+            )
+          }
           okText={t("users.confirm")}
           cancelText={t("users.cancel")}
-          confirmLoading={busy}
+          confirmLoading={saving}
           okButtonProps={{ danger: true, disabled }}
-          cancelButtonProps={{ disabled: busy }}
-          closable={!busy}
-          maskClosable={false}
+          cancelButtonProps={{ disabled: saving }}
+          closable={!saving}
+          mask={{ closable: false }}
         >
           <Typography.Paragraph>
             {t(
-              !confirmation.value.legacy_allowed &&
-                !confirmation.value.exits.length &&
-                !confirmation.value.pools.length
+              !confirmation.legacy_allowed &&
+                !confirmation.exits.length &&
+                !confirmation.pools.length
                 ? "resources.denyAllHint"
                 : "resources.permissionHint",
             )}

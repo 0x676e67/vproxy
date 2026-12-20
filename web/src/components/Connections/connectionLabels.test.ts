@@ -1,11 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
-import type { ManagementClient } from "../../api/client";
-import type {
-  Address,
-  PermissionView,
-  Pool,
-  RoutingPage,
-} from "../../api/routing";
+import { ManagementClient } from "../../api/client";
+import { jsonResponse, responseClient } from "../../api/client.fixtures";
+import type { Address, PermissionView, Pool } from "../../api/routing";
 import { readConnectionLabels } from "./connectionLabels";
 
 const granted = "A".repeat(22),
@@ -13,7 +9,7 @@ const granted = "A".repeat(22),
   other = "g".repeat(22);
 const permission: PermissionView = {
   revision: "7",
-  permission: {
+  item: {
     user_id: granted,
     legacy_allowed: false,
     exits: [granted, outside],
@@ -36,18 +32,24 @@ const pool: Pool = {
   member_count: 1,
   revision: "7",
 };
+const addresses = {
+  revision: "7",
+  items: [address, { ...address, id: other, name: "Not granted" }],
+  next_cursor: other,
+};
+const pools = { revision: "7", items: [pool], next_cursor: granted };
 const signal = new AbortController().signal;
 
 describe("optional bounded connection resource labels", () => {
   it("does not start a second resource read after cancellation, even when the first transport returns a page", async () => {
     const request = new AbortController();
-    const remote = vi.fn(async () => {
-      request.abort();
-      return { revision: "7", items: [address], next_cursor: null };
-    });
-    const client = {
-      targetRoutingCatalog: remote,
-    } as unknown as ManagementClient;
+    const client = responseClient(pools);
+    const remote = vi
+      .spyOn(client, "routingCatalog")
+      .mockImplementationOnce(async () => {
+        request.abort();
+        return addresses;
+      });
     await expect(
       readConnectionLabels(client, other, permission, request.signal),
     ).rejects.toMatchObject({ name: "AbortError" });
@@ -59,17 +61,12 @@ describe("optional bounded connection resource labels", () => {
     expect(remote).not.toHaveBeenCalled();
   });
   it("reads sequentially once per granted kind and retains only same-revision authorized labels", async () => {
-    const routingCatalog = vi.fn(
-      async (kind: string): Promise<RoutingPage<Address | Pool>> => ({
-        revision: "7",
-        items:
-          kind === "addresses"
-            ? [address, { ...address, id: other, name: "Not granted" }]
-            : [pool],
-        next_cursor: kind === "addresses" ? other : granted,
-      }),
-    );
-    const client = { routingCatalog } as unknown as ManagementClient;
+    const fetcher = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(jsonResponse(addresses))
+      .mockResolvedValueOnce(jsonResponse(pools));
+    const client = new ManagementClient(fetcher, () => true);
+    const routingCatalog = vi.spyOn(client, "routingCatalog");
     const result = await readConnectionLabels(client, null, permission, signal);
     expect(result).toEqual({
       revision: "7",
@@ -77,28 +74,20 @@ describe("optional bounded connection resource labels", () => {
       pools: [pool],
     });
     expect(routingCatalog.mock.calls).toEqual([
-      ["addresses", { limit: 50 }, signal],
-      ["pools", { limit: 50 }, signal],
+      [null, "addresses", { limit: 50 }, signal],
+      [null, "pools", { limit: 50 }, signal],
     ]);
     // A cursor never causes another page or removes a grant outside this page.
-    expect(permission.permission.exits).toEqual([granted, outside]);
+    expect(permission.item.exits).toEqual([granted, outside]);
   });
 
   it("uses only the requested remote node and skips resource kinds without grants", async () => {
-    const local = vi.fn();
-    const remote = vi.fn(async () => ({
-      revision: "7",
-      items: [pool],
-      next_cursor: null,
-    }));
-    const client = {
-      routingCatalog: local,
-      targetRoutingCatalog: remote,
-    } as unknown as ManagementClient;
+    const client = responseClient(pools);
+    const remote = vi.spyOn(client, "routingCatalog");
     const result = await readConnectionLabels(
       client,
       other,
-      { ...permission, permission: { ...permission.permission, exits: [] } },
+      { ...permission, item: { ...permission.item, exits: [] } },
       signal,
     );
     expect(result.pools).toEqual([pool]);
@@ -108,31 +97,23 @@ describe("optional bounded connection resource labels", () => {
       { limit: 50 },
       signal,
     );
-    expect(local).not.toHaveBeenCalled();
   });
 
   it("rejects mixed policy revisions and remote failure rather than publishing partial labels or falling back", async () => {
-    const local = vi.fn();
-    for (const failure of ["revision", "network"] as const) {
-      const remote = vi.fn(async (_peer: string, kind: string) => {
-        if (kind === "addresses")
-          return { revision: "7", items: [address], next_cursor: null };
-        if (failure !== "revision") throw new Error(failure);
-        return { revision: "8", items: [pool], next_cursor: null };
-      });
-      await expect(
-        readConnectionLabels(
-          {
-            routingCatalog: local,
-            targetRoutingCatalog: remote,
-          } as unknown as ManagementClient,
-          other,
-          permission,
-          signal,
-        ),
-      ).rejects.toThrow();
-      expect(remote).toHaveBeenCalledTimes(2);
-    }
-    expect(local).not.toHaveBeenCalled();
+    const fetcher = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(jsonResponse(addresses))
+      .mockResolvedValueOnce(jsonResponse({ ...pools, revision: "8" }))
+      .mockResolvedValueOnce(jsonResponse(addresses))
+      .mockRejectedValueOnce(new Error("network"));
+    const client = new ManagementClient(fetcher, () => true);
+    await expect(
+      readConnectionLabels(client, other, permission, signal),
+    ).rejects.toMatchObject({ code: "policy_conflict", status: 409 });
+    expect(fetcher).toHaveBeenCalledTimes(2);
+    await expect(
+      readConnectionLabels(client, other, permission, signal),
+    ).rejects.toMatchObject({ kind: "network" });
+    expect(fetcher).toHaveBeenCalledTimes(4);
   });
 });

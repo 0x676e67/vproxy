@@ -8,13 +8,16 @@
 use std::{io, path::Path};
 
 use aws_lc_rs::aead::{AES_256_GCM, Aad, Nonce, RandomizedNonceKey};
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest as _, Sha256};
 use subtle::ConstantTimeEq as _;
 use zeroize::Zeroizing;
 
-use super::{admission, control, invalid_data, peers::open_existing, sqlite_error, valid_id};
-use crate::{access, manage::files};
+use super::{admission, invalid_data, read_snapshot, sqlite_error, update_lock};
+use crate::{
+    access::{self, CredentialId, Revision, UserId},
+    manage::{NodeId, files},
+};
 
 const KEY_NAME: &str = "proxy-secrets.key";
 const KEY_DIRECTORY: &str = "secrets";
@@ -26,8 +29,6 @@ const DOMAIN: &[u8] = b"vproxy.proxy-secret.v1\0";
 /// Stable public classes. Filesystem paths, keys and AEAD errors stay private.
 #[derive(Debug, thiserror::Error)]
 pub(in crate::manage) enum Error {
-    #[error("proxy secret requires explicit schema migration")]
-    UpgradeRequired,
     #[error("this credential has no recoverable secret")]
     NotSaved,
     #[error("proxy secret no longer matches the selected credential")]
@@ -41,7 +42,6 @@ pub(in crate::manage) enum Error {
 impl Error {
     fn io(self) -> io::Error {
         let kind = match self {
-            Self::UpgradeRequired => io::ErrorKind::InvalidInput,
             Self::NotSaved => io::ErrorKind::NotFound,
             Self::Changed => io::ErrorKind::AlreadyExists,
             // These are definitive pre-commit failures when sealing. Keep
@@ -56,16 +56,16 @@ impl Error {
 /// Returned only by an explicit, authorized read of the current generation.
 /// Deliberately has no Debug or Serialize implementation.
 pub(in crate::manage) struct Secret {
-    pub(in crate::manage) credential_id: String,
-    pub(in crate::manage) user_id: String,
-    pub(in crate::manage) verifier_revision: u64,
+    pub(in crate::manage) credential_id: CredentialId,
+    pub(in crate::manage) user_id: UserId,
+    pub(in crate::manage) verifier_revision: Revision,
     pub(in crate::manage) value: Zeroizing<String>,
 }
 
 /// Fixed-width authenticated envelope. Its nonce/key identifier are public;
 /// plaintext exists only in the separate zeroizing decryption buffer.
 struct Envelope {
-    generation: u64,
+    generation: Revision,
     key_id: [u8; 32],
     nonce: [u8; 12],
     ciphertext: [u8; CIPHERTEXT_BYTES],
@@ -81,37 +81,6 @@ pub(super) fn create_schema(connection: &Connection) -> io::Result<()> {
            ciphertext BLOB NOT NULL CHECK(length(ciphertext)=59)
          ) STRICT;",
     ).map_err(|e| sqlite_error("cannot create recoverable proxy secret storage", e))
-}
-
-/// Check the namespace cheaply during ordinary overview reads. Envelope and
-/// relationship validation is bounded and performed during backup verification.
-pub(super) fn validate_schema(connection: &Connection, version: u32) -> io::Result<()> {
-    let kind: Option<String> = connection
-        .query_row(
-            "SELECT type FROM sqlite_schema WHERE name='proxy_credential_secrets'",
-            [],
-            |r| r.get(0),
-        )
-        .optional()
-        .map_err(|e| sqlite_error("cannot inspect proxy secret namespace", e))?;
-    if if version >= 28 {
-        kind.as_deref() != Some("table")
-    } else {
-        kind.is_some()
-    } {
-        return Err(corrupt());
-    }
-    Ok(())
-}
-
-fn require_current(connection: &Connection) -> io::Result<()> {
-    let version: u32 = connection
-        .pragma_query_value(None, "user_version", |r| r.get(0))
-        .map_err(|e| sqlite_error("cannot inspect proxy secret storage version", e))?;
-    if version < 28 {
-        return Err(Error::UpgradeRequired.io());
-    }
-    Ok(())
 }
 
 fn directory(connection: &Connection) -> io::Result<&Path> {
@@ -184,44 +153,29 @@ fn has_encrypted(connection: &Connection) -> io::Result<bool> {
         .map_err(|e| sqlite_error("cannot inspect existing encrypted proxy secrets", e))
 }
 
-fn aad(node: &str, credential: &access::CredentialRecord) -> io::Result<Vec<u8>> {
-    if !valid_id(node)
-        || !valid_id(&credential.id)
-        || !valid_id(&credential.user_id)
-        || credential.verifier_revision == 0
-        || credential.verifier_revision > i64::MAX as u64
-    {
-        return Err(corrupt());
-    }
+fn aad(node: &NodeId, credential: &access::CredentialView) -> Vec<u8> {
     let mut aad = Vec::with_capacity(DOMAIN.len() + 66 + 8);
     aad.extend_from_slice(DOMAIN);
     aad.extend_from_slice(node.as_bytes());
     aad.extend_from_slice(credential.user_id.as_bytes());
     aad.extend_from_slice(credential.id.as_bytes());
-    aad.extend_from_slice(&credential.verifier_revision.to_be_bytes());
-    Ok(aad)
+    aad.extend_from_slice(&credential.verifier_revision.get().to_be_bytes());
+    aad
 }
 
 /// Seal the generated value in the same SQL transaction as its verifier. No
 /// caller can commit a new generation without the matching recoverable value.
-/// Old schemas retain their explicit one-time behavior until migrated.
 pub(super) fn save(
     connection: &Connection,
-    node: &str,
-    credential: &access::CredentialRecord,
+    node_id: &NodeId,
+    credential: &access::CredentialView,
     secret: &str,
 ) -> io::Result<()> {
-    let version: u32 = connection
-        .pragma_query_value(None, "user_version", |r| r.get(0))
-        .map_err(|e| sqlite_error("cannot inspect proxy secret storage version", e))?;
-    if version < 28 {
-        return Ok(());
-    }
     if secret.len() != SECRET_BYTES {
         return Err(corrupt());
     }
     let (key, id) = key(connection, true)?;
-    let aad = aad(node, credential)?;
+    let aad = aad(node_id, credential);
     let mut ciphertext = Zeroizing::new(secret.as_bytes().to_vec());
     // AWS-LC generates the nonce, including across process restarts. No local
     // timestamp/counter or hand-rolled nonce sequence can accidentally reset.
@@ -235,7 +189,7 @@ pub(super) fn save(
          key_id=excluded.key_id,nonce=excluded.nonce,ciphertext=excluded.ciphertext",
             params![
                 credential.id,
-                i64::try_from(credential.verifier_revision).map_err(|_| corrupt())?,
+                credential.verifier_revision,
                 id.as_slice(),
                 nonce.as_ref(),
                 ciphertext.as_slice()
@@ -245,140 +199,90 @@ pub(super) fn save(
     Ok(())
 }
 
-/// Read exactly the selected current generation under the shared update gate.
-/// The authenticated local administrator, node and owner epoch are rechecked
-/// in the same transaction. Revoked/deleted identities cannot disclose secrets;
-/// disabling admission alone does not erase an administrator's stored password.
-/// Missing keys or failed AEAD authentication never regenerate or rotate data.
+/// Disclose only the selected user's current credential generation. The update
+/// gate covers authorization, key access and decryption in one snapshot. The
+/// current owner can read disabled credentials, but never revoked or deleted ones.
 pub(in crate::manage) fn reveal(
     directory: &Path,
-    administrator: &str,
+    authority: &admission::Authority,
     assertion: &admission::Assertion,
-    id: &str,
-    expected_generation: u64,
+    user: &UserId,
+    id: &CredentialId,
+    expected_generation: Revision,
 ) -> io::Result<Secret> {
-    if !valid_id(administrator) {
-        return Err(corrupt());
-    }
-    reveal_as(directory, id, None, expected_generation, |transaction| {
-        control::check_administrator(transaction, administrator)?;
-        control::require_local(transaction)?;
-        admission::assert_local_in(transaction, assertion)
+    let gate = update_lock(directory)?;
+    read_snapshot(gate.directory(), |connection| {
+        let (overview, _) = authority.authorize_in(connection, Some(assertion))?;
+        let revision = super::policy::read_state(connection)?.revision;
+        let access::CredentialRecord {
+            metadata: credential,
+            secret_digest,
+        } = connection
+            .query_row(
+                "SELECT c.id, c.user_id, c.login, c.syntax_version, c.active, c.revoked,
+                        c.verifier_revision, c.verifier_version, c.secret_digest
+                 FROM proxy_credentials c JOIN proxy_users u ON u.id=c.user_id
+                 WHERE c.id=?1 AND c.user_id=?2 AND c.revoked=0 AND u.deleted=0",
+                params![id, user],
+                super::users::read_credential,
+            )
+            .optional()
+            .map_err(|e| sqlite_error("cannot read selected proxy credential", e))?
+            .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
+        credential.validate(revision)?;
+        if credential.verifier_revision != expected_generation {
+            return Err(Error::Changed.io());
+        }
+        let envelope = connection
+            .query_row(
+                "SELECT verifier_revision, key_id, nonce, ciphertext
+                 FROM proxy_credential_secrets WHERE credential_id=?1",
+                [id],
+                |row| {
+                    Ok(Envelope {
+                        generation: row.get(0)?,
+                        key_id: blob(row, 1)?,
+                        nonce: blob(row, 2)?,
+                        ciphertext: blob(row, 3)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(|e| sqlite_error("cannot read encrypted proxy secret", e))?
+            .ok_or_else(|| Error::NotSaved.io())?;
+        if envelope.generation != expected_generation {
+            return Err(corrupt());
+        }
+        let (key, current_id) = key(connection, false)?;
+        if envelope.key_id != current_id {
+            return Err(Error::KeyUnavailable.io());
+        }
+        let nonce = Nonce::assume_unique_for_key(envelope.nonce);
+        let mut bytes = Zeroizing::new(envelope.ciphertext.to_vec());
+        let plain = key
+            .open_in_place(
+                nonce,
+                Aad::from(aad(&overview.node_id, &credential)),
+                &mut bytes,
+            )
+            .map_err(|_| Error::Invalid.io())?;
+        if plain.len() != SECRET_BYTES
+            || !bool::from(access::digest_secret(id, plain).ct_eq(&secret_digest))
+        {
+            return Err(Error::Invalid.io());
+        }
+        let value = Zeroizing::new(
+            std::str::from_utf8(plain)
+                .map_err(|_| corrupt())?
+                .to_owned(),
+        );
+        Ok(Secret {
+            credential_id: credential.id,
+            user_id: credential.user_id,
+            verifier_revision: envelope.generation,
+            value,
+        })
     })
-}
-
-/// Read only the current owner's selected user/credential generation. Exact
-/// DER, peer revision, ownership and epoch are rechecked in the same snapshot
-/// as decryption; a controller's administrator ID is never a local actor.
-pub(in crate::manage) fn reveal_remote(
-    directory: &Path,
-    authorization: &control::RemoteAuthorization,
-    assertion: &admission::Assertion,
-    user: &str,
-    id: &str,
-    expected_generation: u64,
-) -> io::Result<Secret> {
-    if !valid_id(user) || !valid_id(&assertion.node_id) {
-        return Err(corrupt());
-    }
-    reveal_as(
-        directory,
-        id,
-        Some(user),
-        expected_generation,
-        |transaction| {
-            let owner = control::authorize_in(transaction, authorization)?;
-            if super::read_overview(transaction)?.node_id != assertion.node_id {
-                return Err(control::ControlError::TargetMismatch.error());
-            }
-            if owner.epoch != assertion.epoch {
-                return Err(control::ControlError::EpochConflict.error());
-            }
-            Ok(())
-        },
-    )
-}
-
-/// Keep the private key read and AEAD work behind the existing update gate.
-/// Both callers supply their real authorization before any plaintext exists.
-fn reveal_as(
-    directory: &Path,
-    id: &str,
-    user: Option<&str>,
-    expected_generation: u64,
-    authorize: impl FnOnce(&Connection) -> io::Result<()>,
-) -> io::Result<Secret> {
-    if !valid_id(id) || expected_generation == 0 || expected_generation > i64::MAX as u64 {
-        return Err(corrupt());
-    }
-    let _gate = super::update_lock(directory)?;
-    let mut connection = open_existing(directory, false)?;
-    let transaction = connection
-        .transaction_with_behavior(TransactionBehavior::Deferred)
-        .map_err(|e| sqlite_error("cannot begin proxy secret inspection", e))?;
-    require_current(&transaction)?;
-    let overview = super::read_overview(&transaction)?;
-    authorize(&transaction)?;
-    let policy = super::users::read_policy(&transaction)?;
-    let credential = policy
-        .credentials
-        .iter()
-        .find(|item| item.id == id && !item.revoked && user.is_none_or(|user| item.user_id == user))
-        .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
-    if !policy
-        .users
-        .iter()
-        .any(|user| user.id == credential.user_id && !user.deleted)
-    {
-        return Err(io::Error::from(io::ErrorKind::NotFound));
-    }
-    if credential.verifier_revision != expected_generation {
-        return Err(Error::Changed.io());
-    }
-    let envelope: Option<Envelope> = transaction.query_row(
-        "SELECT verifier_revision,key_id,nonce,ciphertext FROM proxy_credential_secrets WHERE credential_id=?1",
-        [id], |r| Ok(Envelope {
-            generation: super::users::read_revision(r, 0)?,
-            key_id: blob(r, 1)?, nonce: blob(r, 2)?, ciphertext: blob(r, 3)?,
-        }),
-    ).optional().map_err(|e| sqlite_error("cannot read encrypted proxy secret", e))?;
-    let envelope = envelope.ok_or_else(|| Error::NotSaved.io())?;
-    if envelope.generation != expected_generation {
-        return Err(corrupt());
-    }
-    let (key, current_id) = key(&transaction, false)?;
-    if envelope.key_id != current_id {
-        return Err(Error::KeyUnavailable.io());
-    }
-    let nonce = Nonce::assume_unique_for_key(envelope.nonce);
-    let mut bytes = Zeroizing::new(envelope.ciphertext.to_vec());
-    let plain = key
-        .open_in_place(
-            nonce,
-            Aad::from(aad(&overview.node_id, credential)?),
-            &mut bytes,
-        )
-        .map_err(|_| Error::Invalid.io())?;
-    if plain.len() != SECRET_BYTES
-        || !bool::from(access::digest_secret(id, plain).ct_eq(&credential.secret_digest))
-    {
-        return Err(Error::Invalid.io());
-    }
-    let value = Zeroizing::new(
-        std::str::from_utf8(plain)
-            .map_err(|_| corrupt())?
-            .to_owned(),
-    );
-    let result = Secret {
-        credential_id: id.to_owned(),
-        user_id: credential.user_id.clone(),
-        verifier_revision: envelope.generation,
-        value,
-    };
-    transaction
-        .commit()
-        .map_err(|e| sqlite_error("cannot complete proxy secret inspection", e))?;
-    Ok(result)
 }
 
 /// A backup checks envelopes without needing the separately protected key.
@@ -410,27 +314,6 @@ pub(super) fn validate_snapshot(connection: &Connection) -> io::Result<()> {
     Ok(())
 }
 
-/// Project current fixtures to their historical one-way representation. Keep
-/// every credential/verifier/tombstone; only validated recoverable copies are
-/// discarded. This is test-only and never a migration or key-repair operation.
-#[cfg(test)]
-pub(in crate::manage) fn project_legacy_for_test(connection: &Connection) -> io::Result<()> {
-    let exists: bool = connection
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='proxy_credential_secrets')",
-            [],
-            |r| r.get(0),
-        )
-        .map_err(|e| sqlite_error("cannot inspect legacy secret fixture", e))?;
-    if exists {
-        validate_snapshot(connection)?;
-        connection
-            .execute_batch("DROP TABLE proxy_credential_secrets;")
-            .map_err(|e| sqlite_error("cannot project one-way credential fixture", e))?;
-    }
-    Ok(())
-}
-
 fn corrupt() -> io::Error {
     invalid_data("recoverable proxy secret storage is malformed")
 }
@@ -446,145 +329,125 @@ fn blob<const N: usize>(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Resu
 
 #[cfg(test)]
 mod tests {
-    use super::super::{ChangeResult, PolicyChange};
     use super::*;
-
-    const PHC: &str = "$argon2id$v=19$m=19456,t=2,p=1$c2FsdA$Zml4dHVyZQ";
+    use crate::manage::store::{self, CredentialChange, CredentialUpdate, apply_policy};
 
     struct Fixture {
-        directory: std::path::PathBuf,
-        administrator: String,
-        assertion: admission::Assertion,
-        user: String,
-        credential: String,
+        node: store::TestNode,
+        user: UserId,
+        credential: CredentialId,
         secret: Zeroizing<String>,
     }
 
     impl Fixture {
         fn new() -> io::Result<Self> {
-            let directory =
-                std::env::temp_dir().join(format!("vproxy-secret-{}", super::super::random_id()?));
-            let overview = super::super::initialize(&directory, "secret test", "admin", PHC)?;
-            let connection = open_existing(&directory, false)?;
-            let administrator: String = connection
-                .query_row("SELECT id FROM administrators", [], |r| r.get(0))
-                .map_err(|e| sqlite_error("cannot inspect test administrator", e))?;
-            let apply = |expected, change| {
-                super::super::apply_policy(
-                    &directory,
-                    &administrator,
-                    expected,
-                    change,
-                    &super::super::update_lock(&directory)?,
-                )
-            };
-            let user = apply(
-                1,
-                PolicyChange::CreateUser {
-                    name: "proxy user".into(),
-                    protocols: vec![access::Protocol::Http],
-                    concurrent_limit: 2,
-                },
-            )?
-            .user
-            .ok_or_else(corrupt)?
-            .id;
-            let created = apply(
-                2,
-                PolicyChange::CreateCredential {
-                    user_id: user.clone(),
-                },
-            )?;
+            let node = store::TestNode::new()?;
+            let created =
+                store::users::fixture_identity(&update_lock(&node.directory)?, &node.writer())?;
             Ok(Self {
-                directory,
-                administrator,
-                assertion: admission::Assertion {
-                    node_id: overview.node_id,
-                    epoch: 1,
-                },
-                user,
-                credential: created.credential.ok_or_else(corrupt)?.id,
+                node,
+                user: created.user.id,
+                credential: created.credential.id,
                 secret: created.secret.ok_or_else(corrupt)?,
             })
         }
-        fn read(&self, generation: u64) -> io::Result<Secret> {
+
+        fn read(&self, user: &UserId, credential: &CredentialId) -> io::Result<Secret> {
             reveal(
-                &self.directory,
-                &self.administrator,
-                &self.assertion,
-                &self.credential,
-                generation,
+                &self.node.directory,
+                &admission::Authority::Local(self.node.administrator.clone()),
+                &self.node.assertion(),
+                user,
+                credential,
+                Revision::INITIAL,
             )
         }
-        fn apply(&self, expected: u64, change: PolicyChange) -> io::Result<ChangeResult> {
-            super::super::apply_policy(
-                &self.directory,
-                &self.administrator,
-                expected,
+
+        fn apply(&self, expected: u64, change: CredentialChange) -> io::Result<CredentialUpdate> {
+            apply_policy(
+                &update_lock(&self.node.directory)?,
+                &self.node.writer(),
+                Revision::new(expected)?,
                 change,
-                &super::super::update_lock(&self.directory)?,
             )
-        }
-    }
-    impl Drop for Fixture {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.directory);
+            .map(|saved| saved.value)
         }
     }
 
     #[test]
     fn missing_key_never_regenerates_or_commits_a_replacement_generation() -> io::Result<()> {
         let fixture = Fixture::new()?;
-        let path = fixture.directory.join(KEY_DIRECTORY).join(KEY_NAME);
-        let saved = fixture.directory.join("test-key-retained");
+        let path = fixture.node.directory.join(KEY_DIRECTORY).join(KEY_NAME);
+        let saved = fixture.node.directory.join("test-key-retained");
         std::fs::rename(&path, &saved)?;
-        assert!(fixture.read(1).is_err());
-        assert!(
-            fixture
-                .apply(
-                    3,
-                    PolicyChange::RotateCredential {
-                        id: fixture.credential.clone()
-                    }
-                )
-                .is_err()
-        );
+        assert!(fixture.read(&fixture.user, &fixture.credential).is_err());
+        let rotate = CredentialChange::RotateCredential {
+            id: fixture.credential.clone(),
+        };
+        assert!(fixture.apply(3, rotate).is_err());
         assert!(!path.exists());
-        assert_eq!(super::super::load_policy(&fixture.directory)?.revision, 3);
+        assert_eq!(
+            store::load_policy(&fixture.node.directory)?.revision.get(),
+            3
+        );
         std::fs::rename(saved, &path)?;
-        assert_eq!(fixture.read(1)?.value.as_str(), fixture.secret.as_str());
+        let recovered = fixture.read(&fixture.user, &fixture.credential)?;
+        assert_eq!(recovered.value.as_str(), fixture.secret.as_str());
         Ok(())
     }
 
     #[test]
-    fn ciphertext_tampering_and_cross_identity_substitution_fail_closed() -> io::Result<()> {
+    fn rotation_preserves_disabled_status_and_revocation_is_final() -> io::Result<()> {
         let fixture = Fixture::new()?;
-        let connection = open_existing(&fixture.directory, true)?;
-        assert_eq!(fixture.read(1)?.value.as_str(), fixture.secret.as_str());
-        let second = fixture
-            .apply(
-                3,
-                PolicyChange::CreateCredential {
-                    user_id: fixture.user.clone(),
-                },
-            )?
-            .credential
-            .ok_or_else(corrupt)?;
-        connection.execute(
-        "UPDATE proxy_credential_secrets SET (key_id,nonce,ciphertext)=(SELECT key_id,nonce,ciphertext
-         FROM proxy_credential_secrets WHERE credential_id=?1) WHERE credential_id=?2",
-        params![fixture.credential, second.id],
-    ).map_err(|e| sqlite_error("cannot substitute test credential envelope", e))?;
-        assert!(
-            reveal(
-                &fixture.directory,
-                &fixture.administrator,
-                &fixture.assertion,
-                &second.id,
-                1
+        let id = &fixture.credential;
+        let set_active = |active| CredentialChange::SetCredentialActive {
+            id: id.clone(),
+            active,
+        };
+        let rotate = CredentialChange::RotateCredential { id: id.clone() };
+        let disabled = fixture.apply(3, set_active(false))?;
+        assert!(disabled.user.active && !disabled.credential.active);
+        assert!(disabled.secret.is_none());
+        let rotated = fixture.apply(4, rotate.clone())?;
+        assert_eq!(rotated.credential.verifier_revision.get(), 2);
+        assert!(!rotated.credential.active && rotated.secret.is_some());
+        let revoked = fixture.apply(5, CredentialChange::RevokeCredential { id: id.clone() })?;
+        assert!(revoked.credential.revoked && !revoked.credential.active);
+        for change in [set_active(true), rotate] {
+            assert_eq!(
+                fixture.apply(6, change).err().unwrap().kind(),
+                io::ErrorKind::AlreadyExists
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn disclosure_is_bound_to_the_selected_user_and_credential() -> io::Result<()> {
+        let fixture = Fixture::new()?;
+        let wrong_user = fixture
+            .read(&UserId::random()?, &fixture.credential)
+            .err()
+            .unwrap();
+        assert_eq!(wrong_user.kind(), io::ErrorKind::NotFound);
+
+        let create = CredentialChange::CreateCredential {
+            user_id: fixture.user.clone(),
+        };
+        let second = fixture.apply(3, create)?.credential;
+        store::open_existing(&fixture.node.directory, true)?
+            .execute(
+                "UPDATE proxy_credential_secrets SET (key_id,nonce,ciphertext)=(
+                    SELECT key_id,nonce,ciphertext FROM proxy_credential_secrets WHERE credential_id=?1
+                 ) WHERE credential_id=?2",
+                params![fixture.credential, second.id],
             )
-            .is_err()
-        );
+            .map_err(io::Error::other)?;
+        let swapped = fixture.read(&fixture.user, &second.id).err().unwrap();
+        assert!(matches!(
+            swapped.get_ref().and_then(|e| e.downcast_ref::<Error>()),
+            Some(Error::Invalid)
+        ));
         Ok(())
     }
 }

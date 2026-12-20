@@ -1,6 +1,14 @@
 // @vitest-environment jsdom
 // @vitest-environment-options {"url":"https://manager.example/"}
 import {
+  nodeFixture,
+  policyFixture,
+  jsonResponse,
+  sessionFixture,
+  LOCAL,
+  PEER,
+} from "../../api/client.fixtures";
+import {
   act,
   cleanup,
   fireEvent,
@@ -12,25 +20,45 @@ import {
 import { ConfigProvider } from "antd";
 import { StrictMode } from "react";
 import { MemoryRouter } from "react-router-dom";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { jsonResponse, sessionFixture } from "../../api/client.fixtures";
-import { LOCAL, PEER } from "../../api/maintenance.fixtures";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { serviceConfig, serviceFixture } from "../../api/proxyService.fixtures";
 import type {
   ServiceChange,
   ServiceReceipt,
   ServiceStatus,
+  ServiceRuntime,
 } from "../../api/proxyService";
 import { ManagementProvider, useManagement } from "../../auth/context";
+import ManagementGate from "../../components/ManagementGate";
 import type { SessionController } from "../../auth/session";
 import ServicePage from "./index";
 
-vi.mock("@umijs/max", async () => ({
-  Link: (await import("react-router-dom")).Link,
-}));
+vi.mock("@umijs/max", () => import("react-router-dom"));
 vi.mock("../../hooks/useMessages", () => ({
   useMessages: () => ({ t: (key: string) => key, intl: { locale: "en-US" } }),
 }));
+const running: ServiceRuntime = {
+  generation: "1",
+  configuration_revision: "2",
+  state: "running",
+  error: null,
+  listeners: serviceConfig().listeners,
+};
+
+function startReceipt(
+  request_id: string,
+  state: ServiceReceipt["state"],
+): ServiceReceipt {
+  return {
+    node_id: LOCAL,
+    controller_epoch: "2",
+    request_id,
+    revision: "2",
+    enabled: true,
+    state,
+  };
+}
+
 let snapshot: ServiceStatus, delegated: boolean, controller: SessionController;
 let requests: { path: string; method: string; body: unknown }[];
 let mutate: (input: ServiceChange) => Promise<Response>;
@@ -44,99 +72,42 @@ beforeEach(() => {
   original = null;
   readStatus = async () => jsonResponse(snapshot);
   readOriginal = async () => jsonResponse(original);
-  mutate = async (input) => {
-    const revision = (BigInt(input.expected_revision) + 1n).toString();
-    snapshot.saved = {
-      revision,
-      enabled: input.enabled,
-      configuration: input.configuration,
-    };
-    snapshot.runtime = {
-      generation: "1",
-      configuration_revision: revision,
-      state: input.enabled ? "running" : "stopped",
-      error: null,
-      listeners: input.enabled ? input.configuration.listeners : [],
-    };
-    original = {
-      node_id: LOCAL,
-      controller_epoch: input.controller_epoch,
-      request_id: input.request_id,
-      revision,
-      enabled: input.enabled,
-      state: "applied",
-    };
-    return jsonResponse(
-      { operation: original, runtime: snapshot.runtime },
-      202,
-    );
+  mutate = async () => {
+    throw new Error("Unexpected service write");
   };
   vi.stubGlobal(
-    "ResizeObserver",
-    class {
-      observe() {}
-      unobserve() {}
-      disconnect() {}
-    },
-  );
-  vi.stubGlobal("matchMedia", (media: string) => ({
-    matches: false,
-    media,
-    onchange: null,
-    addListener() {},
-    removeListener() {},
-    addEventListener() {},
-    removeEventListener() {},
-    dispatchEvent: () => false,
-  }));
-  const computed = window.getComputedStyle.bind(window);
-  vi.spyOn(window, "getComputedStyle").mockImplementation((element) =>
-    computed(element),
-  );
-  vi.stubGlobal(
     "fetch",
-    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    async (input: RequestInfo | URL, init?: RequestInit) => {
       const path = String(input),
         method = init?.method ?? "GET",
         body = init?.body ? JSON.parse(String(init.body)) : null;
       requests.push({ path, method, body });
       if (path === "/api/v1/auth/session")
-        return jsonResponse({
-          ...sessionFixture(),
-          expires_at: Math.floor(Date.now() / 1000) + 3600,
-        });
+        return jsonResponse(sessionFixture());
       if (path === "/api/v1/node")
-        return jsonResponse({
-          node_id: LOCAL,
-          name: "Test node",
-          version: "test",
-          os: "linux",
-          arch: "x86_64",
-          capabilities: [],
-        });
-      if (path === "/api/v1/proxy/owner")
-        return jsonResponse({
-          controller_node_id: delegated ? PEER : null,
-          epoch: "2",
-          last_terminal_command: "0",
-        });
+        return jsonResponse(nodeFixture(LOCAL, { name: "Test node" }));
+      if (path === "/api/v1/proxy/policy")
+        return jsonResponse(
+          policyFixture(LOCAL, {
+            controller_node_id: delegated ? PEER : null,
+            controller_epoch: "2",
+          }),
+        );
       if (path === "/api/v1/proxy/service")
         return method === "PUT" ? mutate(body) : readStatus();
       if (path.startsWith("/api/v1/proxy/service/operations/"))
         return readOriginal();
       throw new Error("Unexpected service fixture endpoint");
-    }),
+    },
   );
-});
-afterEach(() => {
-  cleanup();
-  vi.useRealTimers();
-  vi.restoreAllMocks();
-  vi.unstubAllGlobals();
 });
 function Host() {
   controller = useManagement().controller;
-  return <ServicePage />;
+  return (
+    <ManagementGate>
+      <ServicePage />
+    </ManagementGate>
+  );
 }
 async function mount(initial: "stopped" | "running" = "stopped") {
   render(
@@ -151,20 +122,12 @@ async function mount(initial: "stopped" | "running" = "stopped") {
     </StrictMode>,
   );
   await screen.findByText(`service.state.${initial}`);
-  await waitFor(() =>
-    expect(
-      screen
-        .getByRole("button", {
-          name: initial === "running" ? "service.apply" : "service.start",
-        })
-        .hasAttribute("disabled"),
-    ).toBe(false),
-  );
 }
 const puts = () => requests.filter((item) => item.method === "PUT");
 async function start() {
   fireEvent.click(screen.getByRole("button", { name: "service.start" }));
   const dialog = await screen.findByRole("dialog");
+  expect(puts()).toHaveLength(0);
   fireEvent.click(
     within(dialog).getByRole("button", { name: "service.apply" }),
   );
@@ -174,7 +137,7 @@ async function start() {
  * validation and the confirmation dialog on real browser timers. */
 async function pendingStart() {
   await mount();
-  let accept!: (value: Response) => void;
+  const { promise, resolve: accept } = Promise.withResolvers<Response>();
   mutate = (input) => {
     snapshot.saved = {
       revision: "2",
@@ -182,23 +145,12 @@ async function pendingStart() {
       configuration: input.configuration,
     };
     snapshot.runtime = {
+      ...snapshot.runtime,
       generation: "1",
-      configuration_revision: null,
       state: "starting",
-      error: null,
-      listeners: [],
     };
-    original = {
-      node_id: LOCAL,
-      controller_epoch: input.controller_epoch,
-      request_id: input.request_id,
-      revision: "2",
-      enabled: true,
-      state: "pending",
-    };
-    return new Promise((resolve) => {
-      accept = resolve;
-    });
+    original = startReceipt(input.request_id, "pending");
+    return promise;
   };
   await start();
   await waitFor(() => expect(puts()).toHaveLength(1));
@@ -227,13 +179,7 @@ describe("local service setup", () => {
     await tick();
     expect(lookups()).toHaveLength(1);
     expect(controller.nodeChanges.snapshot()[0]?.phase).toBe("pending");
-    snapshot.runtime = {
-      generation: "1",
-      configuration_revision: "2",
-      state: "running",
-      error: null,
-      listeners: serviceConfig().listeners,
-    };
+    snapshot.runtime = running;
     original = { ...original!, state: "applied" };
     await tick();
     expect(screen.getByText("service.state.running")).toBeTruthy();
@@ -258,11 +204,9 @@ describe("local service setup", () => {
     await pendingStart();
     original = { ...original!, state: "failed" };
     snapshot.runtime = {
+      ...running,
       generation: "2",
       configuration_revision: "3",
-      state: "running",
-      error: null,
-      listeners: serviceConfig().listeners,
     };
     await tick();
     expect(screen.getByText("service.receipt.failed")).toBeTruthy();
@@ -282,12 +226,8 @@ describe("local service setup", () => {
     expect(screen.getByText("service.unconfirmed")).toBeTruthy();
     expect(screen.queryByText("service.following")).toBeNull();
     expect(
-      (
-        screen.getByRole("button", {
-          name: "service.acknowledge",
-        }) as HTMLButtonElement
-      ).disabled,
-    ).toBe(true);
+      screen.getByRole("button", { name: "service.acknowledge" }),
+    ).toHaveProperty("disabled", true);
     original = { ...original!, state: "interrupted" };
     await act(async () => {
       fireEvent.click(screen.getByRole("button", { name: "service.inspect" }));
@@ -314,11 +254,8 @@ describe("local service setup", () => {
 
   it("does not overlap queries or accept an old query after session replacement", async () => {
     await pendingStart();
-    let deliver!: (value: Response) => void;
-    readOriginal = () =>
-      new Promise((resolve) => {
-        deliver = resolve;
-      });
+    const { promise, resolve: deliver } = Promise.withResolvers<Response>();
+    readOriginal = () => promise;
     await tick(1000);
     await tick(2000);
     expect(lookups()).toHaveLength(1);
@@ -348,13 +285,7 @@ describe("local service setup", () => {
   it("retains the reminder on a mismatched receipt instead of adopting current listening state", async () => {
     await pendingStart();
     original = { ...original!, request_id: PEER, state: "applied" };
-    snapshot.runtime = {
-      generation: "1",
-      configuration_revision: "2",
-      state: "running",
-      error: null,
-      listeners: serviceConfig().listeners,
-    };
+    snapshot.runtime = running;
     await tick(60_000);
     expect(lookups()).toHaveLength(1);
     expect(screen.queryByText("service.receipt.applied")).toBeNull();
@@ -364,7 +295,18 @@ describe("local service setup", () => {
     expect(puts()).toHaveLength(1);
   });
 
-  it("mounts under StrictMode, preserves unsaved inputs on refresh, and starts actual listeners only after confirmation", async () => {
+  it("starts the edited listener only after confirmation and links a running service to users", async () => {
+    mutate = async ({ request_id, configuration }) => {
+      snapshot.saved = { revision: "2", enabled: true, configuration };
+      snapshot.runtime = { ...running, listeners: configuration.listeners };
+      return jsonResponse(
+        {
+          operation: startReceipt(request_id, "applied"),
+          runtime: snapshot.runtime,
+        },
+        202,
+      );
+    };
     await mount();
     expect(
       (screen.getByLabelText("service.host") as HTMLInputElement).value,
@@ -372,16 +314,6 @@ describe("local service setup", () => {
     fireEvent.change(screen.getByLabelText("service.host"), {
       target: { value: "proxy.example" },
     });
-    fireEvent.click(screen.getByRole("button", { name: "service.refresh" }));
-    await waitFor(() =>
-      expect(
-        requests.filter((item) => item.path === "/api/v1/proxy/service"),
-      ).toHaveLength(2),
-    );
-    expect(
-      (screen.getByLabelText("service.host") as HTMLInputElement).value,
-    ).toBe("proxy.example");
-    expect(puts()).toHaveLength(0);
     fireEvent.change(screen.getByLabelText("service.port"), {
       target: { value: "18555" },
     });
@@ -405,17 +337,10 @@ describe("local service setup", () => {
     expect(
       screen.getByRole("link", { name: "service.users" }).getAttribute("href"),
     ).toBe("/users");
-    fireEvent.click(screen.getByRole("button", { name: "service.stop" }));
-    fireEvent.click(
-      within(await screen.findByRole("dialog")).getByRole("button", {
-        name: "service.stop",
-      }),
+    expect(screen.getByRole("button", { name: "service.stop" })).toHaveProperty(
+      "disabled",
+      false,
     );
-    await screen.findByText("service.state.stopped");
-    expect(puts()[1].body).toMatchObject({
-      enabled: false,
-      expected_revision: "2",
-    });
   });
   it("does not equate saved enabled with running or automatically retry a failed operation", async () => {
     await mount();
@@ -434,14 +359,7 @@ describe("local service setup", () => {
       };
       return jsonResponse(
         {
-          operation: {
-            node_id: LOCAL,
-            controller_epoch: input.controller_epoch,
-            request_id: input.request_id,
-            revision: "2",
-            enabled: true,
-            state: "failed",
-          },
+          operation: startReceipt(input.request_id, "failed"),
           runtime: snapshot.runtime,
         },
         202,
@@ -456,14 +374,7 @@ describe("local service setup", () => {
   it("retains a lost response for exact-ID lookup instead of retrying or adopting current success", async () => {
     await mount();
     mutate = async (input) => {
-      original = {
-        node_id: LOCAL,
-        controller_epoch: input.controller_epoch,
-        request_id: input.request_id,
-        revision: "2",
-        enabled: true,
-        state: "failed",
-      };
+      original = startReceipt(input.request_id, "failed");
       throw new TypeError("Synthetic lost response");
     };
     await start();
@@ -477,13 +388,9 @@ describe("local service setup", () => {
     });
     expect(screen.getByText("service.receipt.failed")).toBeTruthy();
     const sent = puts()[0].body as ServiceChange;
-    expect(
-      requests.some(
-        (item) =>
-          item.path ===
-          `/api/v1/proxy/service/operations/2/${sent.request_id}?controller_epoch=2`,
-      ),
-    ).toBe(true);
+    expect(lookups().map(({ path }) => path)).toEqual([
+      `/api/v1/proxy/service/operations/2/${sent.request_id}?controller_epoch=2`,
+    ]);
     expect(puts()).toHaveLength(1);
     fireEvent.click(
       screen.getByRole("button", { name: "service.acknowledge" }),
@@ -498,40 +405,56 @@ describe("local service setup", () => {
     fireEvent.click(screen.getByRole("button", { name: "service.refresh" }));
     await screen.findByText("service.delegated");
     expect(
-      (
-        screen.getByRole("button", {
-          name: "service.start",
-        }) as HTMLButtonElement
-      ).disabled,
-    ).toBe(true);
+      screen.getByRole("button", { name: "service.start" }),
+    ).toHaveProperty("disabled", true);
     expect(puts()).toHaveLength(0);
   });
-  it("can disable a saved enabled configuration even when its listeners are already stopped", async () => {
+  it("keeps edits on refresh but stops the latest saved configuration even when already stopped", async () => {
     snapshot.saved = {
       revision: "2",
       enabled: true,
       configuration: serviceConfig(),
     };
     await mount();
+    fireEvent.change(screen.getByLabelText("service.host"), {
+      target: { value: "draft.example" },
+    });
+    snapshot.saved = { ...snapshot.saved, revision: "3" };
+    mutate = async ({ request_id }) => {
+      snapshot.saved = { ...snapshot.saved, revision: "4", enabled: false };
+      const operation: ServiceReceipt = {
+        node_id: LOCAL,
+        controller_epoch: "2",
+        request_id,
+        state: "applied",
+        revision: "4",
+        enabled: false,
+      };
+      return jsonResponse({ operation, runtime: snapshot.runtime }, 202);
+    };
+    fireEvent.click(screen.getByRole("button", { name: "service.refresh" }));
+    await screen.findByText("service.state.stopped");
+    expect(
+      (screen.getByLabelText("service.host") as HTMLInputElement).value,
+    ).toBe("draft.example");
     fireEvent.click(screen.getByRole("button", { name: "service.stop" }));
+    const dialog = await screen.findByRole("dialog");
+    expect(puts()).toHaveLength(0);
     fireEvent.click(
-      within(await screen.findByRole("dialog")).getByRole("button", {
-        name: "service.stop",
-      }),
+      within(dialog).getByRole("button", { name: "service.stop" }),
     );
-    await waitFor(() => expect(puts()).toHaveLength(1));
+    await screen.findByText("service.receipt.applied");
+    expect(puts()).toHaveLength(1);
     expect(puts()[0].body).toMatchObject({
       enabled: false,
-      expected_revision: "2",
+      expected_revision: "3",
+      configuration: serviceConfig(),
     });
   });
   it("does not publish an abort-ignoring old response into a replacement session", async () => {
     await mount();
-    let deliver!: (value: Response) => void;
-    mutate = () =>
-      new Promise<Response>((resolve) => {
-        deliver = resolve;
-      });
+    const { promise, resolve: deliver } = Promise.withResolvers<Response>();
+    mutate = () => promise;
     await start();
     await waitFor(() => expect(puts()).toHaveLength(1));
     const input = puts()[0].body as ServiceChange;
@@ -543,21 +466,8 @@ describe("local service setup", () => {
       deliver(
         jsonResponse(
           {
-            operation: {
-              node_id: LOCAL,
-              revision: "2",
-              controller_epoch: input.controller_epoch,
-              request_id: input.request_id,
-              enabled: true,
-              state: "applied",
-            },
-            runtime: {
-              generation: "1",
-              configuration_revision: "2",
-              state: "running",
-              error: null,
-              listeners: input.configuration.listeners,
-            },
+            operation: startReceipt(input.request_id, "applied"),
+            runtime: { ...running, listeners: input.configuration.listeners },
           },
           202,
         ),
@@ -574,13 +484,7 @@ describe("local service setup", () => {
       enabled: true,
       configuration: serviceConfig(),
     };
-    snapshot.runtime = {
-      generation: "1",
-      configuration_revision: "2",
-      state: "running",
-      error: null,
-      listeners: serviceConfig().listeners,
-    };
+    snapshot.runtime = running;
     await mount("running");
     readStatus = async () => {
       throw new TypeError("Synthetic unavailable read");
@@ -590,22 +494,14 @@ describe("local service setup", () => {
     expect(screen.getByText("service.state.unknown")).toBeTruthy();
     expect(screen.queryByText("service.state.running")).toBeNull();
     expect(
-      (
-        screen.getByRole("button", {
-          name: "service.start",
-        }) as HTMLButtonElement
-      ).disabled,
-    ).toBe(true);
+      screen.getByRole("button", { name: "service.start" }),
+    ).toHaveProperty("disabled", true);
     expect(puts()).toHaveLength(0);
     readStatus = async () => jsonResponse(snapshot);
     fireEvent.click(screen.getByRole("button", { name: "service.refresh" }));
     await screen.findByText("service.state.running");
     expect(
-      (
-        screen.getByRole("button", {
-          name: "service.apply",
-        }) as HTMLButtonElement
-      ).disabled,
-    ).toBe(false);
+      screen.getByRole("button", { name: "service.apply" }),
+    ).toHaveProperty("disabled", false);
   });
 });

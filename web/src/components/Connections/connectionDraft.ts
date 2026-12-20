@@ -1,5 +1,7 @@
+import { schemas } from "../../api/contract";
 import { shape, canonicalId } from "../../api/proxy";
 import {
+  endpointProtocols,
   publicEndpointInput,
   type EndpointProtocol,
 } from "../../api/endpoints";
@@ -18,15 +20,26 @@ export interface ConnectionDraftScope {
   credential: string;
 }
 
-const protocols = ["http", "https", "socks5", "masque"] as const;
 const prefix = "vproxy.connection.v1.";
 type DraftStorage = Pick<Storage, "getItem" | "setItem">;
 
 function key(scope: ConnectionDraftScope): string {
   const ids = [scope.administrator, scope.node, scope.user, scope.credential];
-  if (!ids.every((value) => canonicalId(value) && value.length === 22))
+  if (!ids.every(canonicalId))
     throw new Error("Invalid connection draft scope");
   return prefix + ids.join(".");
+}
+
+function validEndpointKey(value: unknown): value is string {
+  if (value === "manual") return true;
+  if (typeof value !== "string") return false;
+  const match = /^(0|[1-9][0-9]*):([a-z0-9]+)$/.exec(value);
+  return (
+    !!match &&
+    Number(match[1]) <
+      schemas.EndpointSettingsCatalog.properties.listeners.maxItems &&
+    endpointProtocols.some((protocol) => protocol === match[2])
+  );
 }
 
 /** Only an endpoint tuple is retained. Never accept a whole form, login,
@@ -34,11 +47,8 @@ function key(scope: ConnectionDraftScope): string {
 function draft(value: unknown): ConnectionDraft {
   shape(value, ["endpoint", "host", "port", "protocol"]);
   if (
-    typeof value.endpoint !== "string" ||
-    !/^(?:manual|(?:[0-9]|1[0-5]):(?:http|https|socks5|masque))$/.test(
-      value.endpoint,
-    ) ||
-    !protocols.includes(value.protocol as EndpointProtocol)
+    !validEndpointKey(value.endpoint) ||
+    !endpointProtocols.includes(value.protocol as EndpointProtocol)
   )
     throw new Error("Invalid connection draft");
   publicEndpointInput(value.host, value.port);

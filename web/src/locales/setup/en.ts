@@ -5,7 +5,7 @@ export default {
   "setup.firstUse.notTested": "Client connectivity has not been tested.",
   "setup.firstUse.users": "1. Users and credentials",
   "setup.firstUse.userHint":
-    "Choose or create a user, then choose or create one of their credentials. Saved passwords can be read in Connection configuration; older credentials may have no saved copy.",
+    "Choose or create a user, then choose or create one of their credentials. Open Connection configuration to view saved passwords.",
   "setup.firstUse.ownerUnknown":
     "Control ownership is unconfirmed. Refresh node status.",
   "setup.firstUse.delegated":
@@ -91,7 +91,7 @@ export default {
   "setup.stopHint":
     "First arrange a maintenance window and stop that child's manage serve yourself. The offline command refuses a running instance; it never stops a service. Stopping a managed instance also stops its managed proxy listeners.",
   "setup.epochHint":
-    "Requires schema 13 and the owner CLI. After stopping the child, read owner status and use its actual current epoch in grant. Never guess 1 or reuse an old epoch. This manager must already be an active enrolled non-self peer on the child. Even granting the same owner advances the epoch.",
+    "After stopping the child, read owner status and use its actual current epoch in grant. Never guess 1 or reuse an old epoch. This manager must already be an active enrolled non-self peer on the child. Even granting the same owner advances the epoch.",
   "setup.restartHint":
     "Check owner status again for this manager's exact node ID, then restart the child's existing, verified serve configuration. This guide cannot grant trust on the child's behalf or restart it. If a command's outcome is uncertain, inspect status before deciding any next action; do not automatically replay it.",
   "setup.close": "Close guide",
@@ -117,5 +117,5 @@ export default {
     "The verified child policy does not name this manager as its controller. No control success is claimed.",
   "setup.troubleshoot": "What to check if verification fails",
   "setup.failureHint":
-    "Check the fixed node origin, both exact certificate registrations and revisions, CA trust, certificate validity/SAN and dual serverAuth/clientAuth usages, the child's owner status, and software/schema compatibility. An authorization error alone does not identify which side is misconfigured. Do not disable TLS checks, automatically trust a new certificate or replay a mutation to diagnose it.",
+    "Check the fixed node origin, both exact certificate registrations and revisions, CA trust, certificate validity/SAN and dual serverAuth/clientAuth usages, the child's owner status and the software version on both nodes. An authorization error alone does not identify which side is misconfigured. Do not disable TLS checks, automatically trust a new certificate or replay a mutation to diagnose it.",
 };

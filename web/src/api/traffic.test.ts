@@ -1,615 +1,319 @@
 import { describe, expect, it, vi } from "vitest";
-import { ApiError, ManagementClient } from "./client";
-import { jsonResponse, sessionFixture } from "./client.fixtures";
-import { endpointStatus } from "./proxy";
+import { ManagementClient } from "./client";
+import {
+  responseClient,
+  jsonResponse,
+  sessionFixture,
+} from "./client.fixtures";
 import { SessionController } from "../auth/session";
 import {
-  compactBytes,
-  checkpointStages,
-  exactBytes,
+  formatBytes,
   readTrafficView,
-  remoteTraffic,
-  trafficHistory,
-  trafficHref,
-  trafficLocation,
-  trafficQuery,
-  trafficTotals,
+  trafficProtocols,
   type TrafficScope,
 } from "./traffic";
+import {
+  NODE,
+  SUBJECT,
+  node,
+  totals,
+  history,
+  remote,
+} from "./traffic.fixtures";
 
-const NODE = "A".repeat(22);
-const SUBJECT = "AQEBAQEBAQEBAQEBAQEBAQ";
-const EPOCH = "AgICAgICAgICAgICAgICAg";
-const node: TrafficScope = { kind: "node", id: null };
-const metadata = () => ({
-  definition: "accepted_effective_payload_v1",
-  origin_node_id: NODE,
-  meter_epoch: EPOCH,
-  meter_started_at_unix_ms: 1,
-  checkpoint_cursor: "9007199254740993",
-  last_checkpoint_at_unix_ms: 60_000,
-  last_run_clean: false,
-  loss_possible: true,
-  history_gap: true,
-  time_uncertain: false,
-  observed_at_unix_ms: 120_000,
-  scope: node,
-});
-const totals = (active = false) => ({
-  ...metadata(),
-  active_run_id: active ? SUBJECT : null,
-  checkpoint_error: false,
-  last_completed_cycle_at_unix_ms: active ? 60_000 : null,
-  last_completed_cycle_age_millis: active ? 5000 : null,
-  items: (["http", "socks5", "masque"] as const).map((protocol) => ({
-    protocol,
-    durable_upload_bytes: "9007199254740993",
-    durable_download_bytes: "0",
-    durable_saturated: false,
-    live_upload_bytes: active ? "9007199254740994" : null,
-    live_download_bytes: active ? "0" : null,
-    live_saturated: active ? false : null,
-  })),
-});
-const history = () => ({
-  ...metadata(),
-  resolution: "minute",
-  next_cursor: null,
-  retention_floor: "0",
-  retention_gap: false,
-  items: [0, 120_000].map((window) => ({
-    window_id: String(window),
-    items: [
-      {
-        protocol: "http",
-        upload_bytes: "0",
-        download_bytes: "9007199254740993",
-        saturated: false,
-      },
-    ],
-  })),
-});
-const splitTotals = (active = false) => ({
-  ...totals(active),
-  http_split: true,
-  items: ["http_legacy", "socks5", "masque", "http", "https"].map(
-    (protocol) => ({ ...totals(active).items[0], protocol }),
-  ),
-});
-const splitHistory = () => ({ ...history(), http_split: true });
-const signal = () => new AbortController().signal;
-const remote = (data: unknown, state = "ready", cached = true) => ({
-  source: {
-    origin_node_id: NODE,
-    cached,
-    collector_available: true,
-    state,
-    last_success_at_unix_ms: null,
-    age_millis: null,
-    target_revision: "1",
-  },
-  data,
-});
+const signal = new AbortController().signal;
 
 describe("accepted-payload traffic contract", () => {
-  it("requests split counters explicitly and keeps legacy totals separate from HTTP and HTTPS", () => {
-    expect(trafficQuery(node, { protocol: "https" }, false, true)).toBe(
-      "?scope=node&protocol_format=split&protocol=https",
-    );
-    expect(() => trafficQuery(node, { protocol: "https" })).toThrow(ApiError);
-    for (const suffix of [
-      "protocol_format=v2",
-      "protocol_format=split&protocol_format=split",
-      "protocol=http_legacy",
-      "protocol=https",
-    ])
-      expect(() => endpointStatus(`/proxy/traffic?${suffix}`, "GET")).toThrow(
-        ApiError,
-      );
-    const wire = splitTotals();
-    wire.items = wire.items.map((row, index) => ({
-      ...row,
-      durable_upload_bytes: String(index + 1),
-    }));
-    const parsed = trafficTotals(wire, node, undefined, true);
-    expect(
-      parsed.items.map((row) => [row.protocol, row.durable_upload_bytes]),
-    ).toEqual([
-      ["http", "4"],
-      ["https", "5"],
-      ["socks5", "2"],
-      ["masque", "3"],
-      ["http_legacy", "1"],
-    ]);
-    expect(() =>
-      trafficTotals({ ...wire, http_split: undefined }, node, undefined, true),
-    ).toThrow(ApiError);
-    expect(() =>
-      trafficTotals(
-        { ...wire, items: [wire.items[4], ...wire.items.slice(1)] },
-        node,
-        undefined,
-        true,
-      ),
-    ).toThrow(ApiError);
-    const legacy = {
-      ...totals(),
-      http_split: false,
-      items: totals().items.map((row, index) => ({
-        ...row,
-        protocol: index === 0 ? "http_legacy" : row.protocol,
-      })),
+  it("preserves distinct HTTP and HTTPS counters and binds both reads to the filter", async () => {
+    const wire = totals();
+    const [http, https] = wire.items;
+    const filtered = {
+      ...wire,
+      items: [{ ...https, durable_upload_bytes: "23" }],
     };
-    const old = trafficTotals(legacy, node, undefined, true);
-    expect(old.http_split).toBe(false);
-    expect(old.items.map((row) => row.protocol)).toEqual([
-      "socks5",
-      "masque",
-      "http_legacy",
-    ]);
-    expect(
-      trafficTotals({ ...legacy, items: [] }, node, "https", true).items,
-    ).toEqual([]);
-    expect(() =>
-      trafficTotals({ ...legacy, items: wire.items }, node, undefined, true),
-    ).toThrow(ApiError);
-  });
+    const fetcher = vi.fn<typeof fetch>(async () => jsonResponse(filtered));
+    const client = new ManagementClient(fetcher, () => true);
+    const selected = await client.traffic(
+      null,
+      node,
+      { protocol: "https" },
+      signal,
+    );
+    expect(selected.data?.items[0].durable_upload_bytes).toBe("23");
+    expect(fetcher.mock.calls[0][0]).toBe(
+      "/api/v1/proxy/traffic?scope=node&protocol=https",
+    );
+    const httpOnly = responseClient({ ...wire, items: [http] });
+    for (const protocol of [https.protocol, undefined])
+      await expect(
+        httpOnly.traffic(null, node, { protocol }, signal),
+      ).rejects.toMatchObject({ kind: "format" });
 
-  it("validates both history protocols without inventing unsupported legacy samples", () => {
-    const wire = splitHistory();
-    wire.items[0].items.push({
-      ...wire.items[0].items[0],
-      protocol: "https",
-      upload_bytes: "17",
-    });
-    const parsed = trafficHistory(wire, node, { resolution: "minute" }, true);
-    expect(parsed.items[0].items.map((row) => row.protocol)).toEqual([
-      "http",
-      "https",
-    ]);
-    expect(() =>
-      trafficHistory(
-        wire,
+    const samples = history();
+    const entries = samples.items[0].items;
+    entries.push({ ...entries[0], protocol: "https", upload_bytes: "17" });
+    const buckets = responseClient(samples);
+    const result = await buckets.trafficBuckets(
+      null,
+      node,
+      { resolution: "minute" },
+      signal,
+    );
+    expect(result.data?.items[0].items[1].upload_bytes).toBe("17");
+    await expect(
+      buckets.trafficBuckets(
+        null,
         node,
         { resolution: "minute", protocol: "http" },
-        true,
+        signal,
       ),
-    ).toThrow(ApiError);
-    expect(() =>
-      trafficHistory(
-        { ...wire, http_split: false },
-        node,
-        { resolution: "minute" },
-        true,
-      ),
-    ).toThrow(ApiError);
-  });
-  it("accepts optional bounded local stages without trusting remote process health", () => {
-    expect(
-      trafficTotals(totals(), node).checkpoint_failure_stage,
-    ).toBeUndefined();
-    expect(
-      trafficTotals({ ...totals(), checkpoint_failure_stage: null }, node)
-        .checkpoint_failure_stage,
-    ).toBeNull();
-    for (const stage of checkpointStages) {
-      const value = {
-        ...totals(),
-        checkpoint_error: true,
-        checkpoint_failure_stage: stage,
-      };
-      expect(trafficTotals(value, node).checkpoint_failure_stage).toBe(stage);
-      expect(() =>
-        remoteTraffic(remote(value), NODE, node, (data) =>
-          trafficTotals(data, node),
-        ),
-      ).toThrow(ApiError);
-      expect(() =>
-        trafficTotals({ ...value, checkpoint_error: false }, node),
-      ).toThrow(ApiError);
-    }
-    for (const stage of [
-      "sqlite_busy",
-      "private diagnostic",
-      {},
-      1,
-      undefined,
-    ]) {
-      expect(() =>
-        trafficTotals(
-          {
-            ...totals(),
-            checkpoint_error: true,
-            checkpoint_failure_stage: stage,
-          },
-          node,
-        ),
-      ).toThrow(ApiError);
-    }
+    ).rejects.toMatchObject({ kind: "format" });
   });
 
-  it("keeps exact cumulative strings, unknown live counters and persisted warnings separate", () => {
-    const result = trafficTotals(totals(), node);
-    expect(result.items[0].durable_upload_bytes).toBe("9007199254740993");
-    expect(result.items[0].live_upload_bytes).toBeNull();
-    expect(result.items[0].durable_download_bytes).toBe("0");
-    expect(result.loss_possible).toBe(true);
-    expect(trafficTotals(totals(true), node).items[0].live_upload_bytes).toBe(
-      "9007199254740994",
-    );
-    for (const invalid of [
-      { ...totals(), definition: "wire_bytes" },
-      { ...totals(), scope: { kind: "user", id: SUBJECT } },
-      { ...totals(), secret: "unexpected" },
-      {
-        ...totals(),
-        items: [{ ...totals().items[0], live_upload_bytes: "0" }],
-      },
-      {
-        ...totals(),
-        items: totals().items.map((row) => ({
-          ...row,
-          durable_upload_bytes: 9007199254740992,
-        })),
-      },
-      {
-        ...totals(),
-        items: totals().items.map((row) => ({
-          ...row,
-          durable_upload_bytes: "18446744073709551616",
-        })),
-      },
-      {
-        ...totals(true),
-        items: totals(true).items.map((row) => ({
-          ...row,
-          live_upload_bytes: "1",
-        })),
-      },
-    ])
-      expect(() => trafficTotals(invalid, node)).toThrow(ApiError);
-  });
-
-  it("strictly limits methods, scope IDs, query vocabulary, windows and page sizes", () => {
-    expect(trafficQuery(node)).toBe("?scope=node");
-    expect(
-      trafficQuery(
-        { kind: "pool", id: SUBJECT },
-        { resolution: "day", after: "0", limit: 50 },
-        true,
-      ),
-    ).toContain("after=0");
-    for (const endpoint of [
-      "/proxy/traffic?scope=node&id=" + SUBJECT,
-      "/proxy/traffic?scope=user",
-      "/proxy/traffic?scope=unknown",
-      "/proxy/traffic?scope=user&id=AAAAAAAAAAAAAAAAAAAAAB",
-      "/proxy/traffic?scope=node&%73cope=node",
-      "/proxy/traffic?__proto__=node",
-      "/proxy/traffic?protocol=HTTP",
-      "/proxy/traffic?limit=1",
-      "/proxy/traffic?after=0",
-      "/proxy/traffic/buckets?scope=credential&id=" + SUBJECT,
-      "/proxy/traffic/buckets?limit=0",
-      "/proxy/traffic/buckets?limit=51",
-      "/proxy/traffic/buckets?after=01",
-      "/proxy/traffic/buckets?after=9007199254740992",
-      "/proxy/traffic/buckets?after=0&after=0",
-      "/proxy/traffic/buckets?resolution=week",
-      `/targets/${SUBJECT}/proxy/traffic`,
-    ])
-      expect(() => endpointStatus(endpoint, "GET"), endpoint).toThrow(ApiError);
-    expect(() => endpointStatus("/proxy/traffic", "POST")).toThrow(ApiError);
-    expect(() => trafficQuery(node, { limit: "1" } as never, true)).toThrow(
-      ApiError,
-    );
-    expect(
-      endpointStatus("/proxy/traffic/buckets?after=0&limit=50", "GET"),
-    ).toBe(200);
-  });
-
-  it("does not invent a missing bucket or protocol, and validates cursor association", () => {
-    const result = trafficHistory(history(), node, { resolution: "minute" });
-    expect(result.items.map((row) => row.window_id)).toEqual(["0", "120000"]);
-    expect(result.items[0].items).toHaveLength(1);
-    expect(result.items[0].items[0].upload_bytes).toBe("0");
-    const missing = {
-      ...history(),
-      items: [{ window_id: "120000", items: [] }],
+  it("keeps checkpoint diagnostics local to the failed meter", async () => {
+    const value = {
+      ...totals(),
+      checkpoint_error: true,
+      checkpoint_failure_stage: "store",
     };
-    expect(
-      trafficHistory(missing, node, {
-        resolution: "minute",
-        protocol: "socks5",
-      }).items[0].items,
-    ).toEqual([]);
-    for (const invalid of [
-      { ...history(), next_cursor: "120000" },
-      { ...history(), retention_gap: true },
-      { ...history(), items: [history().items[1], history().items[0]] },
-      { ...history(), items: [{ ...history().items[0], window_id: "1" }] },
-      {
-        ...history(),
-        items: [
-          {
-            window_id: "0",
-            items: [history().items[0].items[0], history().items[0].items[0]],
-          },
-        ],
-      },
+    const local = await responseClient(value).traffic(null, node, {}, signal);
+    expect(local.data?.checkpoint_failure_stage).toBe("store");
+    await expect(
+      responseClient(remote(value)).traffic(NODE, node, {}, signal),
+    ).rejects.toMatchObject({ kind: "format" });
+    await expect(
+      responseClient({ ...value, checkpoint_error: false }).traffic(
+        null,
+        node,
+        {},
+        signal,
+      ),
+    ).rejects.toMatchObject({ kind: "format" });
+  });
+
+  it("keeps exact bytes, absent live counters and saved warnings distinct", async () => {
+    const snapshot = totals();
+    const [first, ...rest] = snapshot.items;
+    const active = responseClient(totals(true));
+    const { data } = await active.traffic(null, node, {}, signal);
+    expect(data?.items[0].durable_upload_bytes).toBe("9007199254740993");
+    expect(data?.items[0].live_upload_bytes).toBe("9007199254740994");
+    expect(data?.items[0].live_download_bytes).toBe("0");
+    expect(data?.loss_possible).toBe(true);
+    for (const patch of [
+      { scope: { kind: "user", id: SUBJECT } },
+      { secret: "unexpected" },
+      { items: [{ ...first, live_upload_bytes: "0" }, ...rest] },
+      ...[9007199254740992, "-1", "01", "18446744073709551616"].map(
+        (durable_upload_bytes) => ({
+          items: [{ ...first, durable_upload_bytes }, ...rest],
+        }),
+      ),
     ])
-      expect(() =>
-        trafficHistory(invalid, node, { resolution: "minute" }),
-      ).toThrow(ApiError);
-    expect(() =>
-      trafficHistory(history(), node, { resolution: "minute", after: "0" }),
-    ).toThrow(ApiError);
+      await expect(
+        responseClient({ ...snapshot, ...patch }).traffic(
+          null,
+          node,
+          {},
+          signal,
+        ),
+      ).rejects.toMatchObject({ kind: "format" });
+  });
+
+  it("rejects unsafe window numbers before querying a specific pool", async () => {
+    const scope = { kind: "pool", id: SUBJECT } as const;
+    const fetcher = vi.fn<typeof fetch>(async () =>
+      jsonResponse({ ...history(), scope, resolution: "day", items: [] }),
+    );
+    const client = new ManagementClient(fetcher, () => true);
+    await expect(
+      client.trafficBuckets(null, scope, { after: "9007199254740992" }, signal),
+    ).rejects.toMatchObject({ kind: "format" });
+    expect(fetcher).not.toHaveBeenCalled();
+    await client.trafficBuckets(
+      null,
+      scope,
+      { resolution: "day", after: "0", limit: 50 },
+      signal,
+    );
+    expect(fetcher.mock.calls[0][0]).toBe(
+      `/api/v1/proxy/traffic/buckets?scope=pool&id=${SUBJECT}&resolution=day&after=0&limit=50`,
+    );
+  });
+
+  it("keeps gaps and absent protocols while checking cursor progress and order", async () => {
+    const value = history();
+    const [first, last] = value.items;
+    const options = { resolution: "minute" } as const;
+    const client = responseClient(value);
+    const page = await client.trafficBuckets(null, node, options, signal);
+    expect(page.data?.items[1].window_id).toBe("120000");
+    const missing = { ...value, items: [{ ...last, items: [] }] };
+    const result = await responseClient(missing).trafficBuckets(
+      null,
+      node,
+      { ...options, protocol: "socks5" },
+      signal,
+    );
+    expect(result.data?.items[0].items).toEqual([]);
+    await expect(
+      client.trafficBuckets(null, node, { ...options, after: "0" }, signal),
+    ).rejects.toMatchObject({ kind: "format" });
+    for (const patch of [
+      { next_cursor: "120000" },
+      { items: [last, first] },
+      { items: [{ ...first, items: [...first.items, ...first.items] }] },
+    ])
+      await expect(
+        responseClient({ ...value, ...patch }).trafficBuckets(
+          null,
+          node,
+          options,
+          signal,
+        ),
+      ).rejects.toMatchObject({ kind: "format" });
   });
 
   it("formats values above Number precision using BigInt and retains exact bytes", () => {
-    expect(exactBytes("9007199254740993", "en-US")).toBe(
+    expect(formatBytes("9007199254740993", "en-US").exact).toBe(
       "9,007,199,254,740,993 B",
     );
-    expect(exactBytes("18446744073709551615", "en-US")).toBe(
+    expect(formatBytes("18446744073709551615", "en-US").exact).toBe(
       "18,446,744,073,709,551,615 B",
     );
-    expect(compactBytes("16384", "en-US")).toBe("16.00 KiB");
-    expect(compactBytes("16385", "en-US")).toBe("≈ 16.00 KiB");
-    expect(compactBytes("0", "en-US")).toBe("0 B");
-    expect(compactBytes(null, "en-US")).toBe("—");
-    for (const value of ["-1", "01", "18446744073709551616"])
-      expect(() => exactBytes(value, "en-US")).toThrow(ApiError);
+    expect(formatBytes("16384", "en-US").compact).toBe("16.00 KiB");
+    expect(formatBytes("16385", "en-US").compact).toBe("≈ 16.00 KiB");
+    expect(formatBytes("0", "en-US").compact).toBe("0 B");
+    expect(formatBytes(null, "en-US").compact).toBe("—");
   });
 
-  it("uses fixed same-origin GETs and bounded maximum-size history responses", async () => {
+  it("accepts a full page of history at maximum counter precision", async () => {
     const maximum = {
-      ...splitHistory(),
+      ...history(),
       next_cursor: "2940000",
       items: Array.from({ length: 50 }, (_, index) => ({
         window_id: String(index * 60_000),
-        items: ["http_legacy", "socks5", "masque", "http", "https"].map(
-          (protocol) => ({
-            protocol,
-            upload_bytes: "18446744073709551615",
-            download_bytes: "18446744073709551615",
-            saturated: true,
-          }),
-        ),
+        items: trafficProtocols.map((protocol) => ({
+          protocol,
+          upload_bytes: "18446744073709551615",
+          download_bytes: "18446744073709551615",
+          saturated: true,
+        })),
       })),
     };
-    expect(
-      new TextEncoder().encode(JSON.stringify(maximum)).length,
-    ).toBeLessThan(64 * 1024);
-    const fetcher = vi
-      .fn<typeof fetch>()
-      .mockResolvedValue(jsonResponse(maximum));
-    const client = new ManagementClient(fetcher, () => true);
-    const result = await client.trafficBuckets(
+    const result = await responseClient(maximum).trafficBuckets(
+      null,
       node,
       { resolution: "minute", limit: 50 },
-      signal(),
+      signal,
     );
-    expect(result.items).toHaveLength(50);
-    expect(result.items[49].items[0].upload_bytes).toBe("18446744073709551615");
-    expect(fetcher).toHaveBeenCalledWith(
-      "/api/v1/proxy/traffic/buckets?scope=node&protocol_format=split&resolution=minute&limit=50",
-      expect.objectContaining({
-        method: "GET",
-        credentials: "same-origin",
-        cache: "no-store",
-        redirect: "error",
-      }),
+    expect(result.data?.items).toHaveLength(50);
+    expect(result.data?.items[49].items[0].upload_bytes).toBe(
+      "18446744073709551615",
     );
-    expect(fetcher.mock.calls[0][1]?.headers).toEqual({
-      Accept: "application/json",
-    });
   });
 
   it("reads local and remote chains sequentially, never replacing a pending or failed peer with local data", async () => {
-    const calls: string[] = [];
-    const fetcher = vi.fn<typeof fetch>().mockImplementation(async (input) => {
-      calls.push(String(input));
-      return jsonResponse(
-        String(input).includes("/buckets") ? splitHistory() : splitTotals(),
-      );
-    });
-    const client = new ManagementClient(fetcher, () => true);
-    await readTrafficView(
-      client,
-      null,
-      node,
-      { resolution: "minute" },
-      signal(),
-    );
-    expect(calls).toEqual([
-      "/api/v1/proxy/traffic?scope=node&protocol_format=split",
-      "/api/v1/proxy/traffic/buckets?scope=node&protocol_format=split&resolution=minute",
-    ]);
-    fetcher.mockClear();
-    fetcher.mockResolvedValue(jsonResponse(remote(null, "pending")));
-    const pending = await readTrafficView(client, NODE, node, {}, signal());
-    expect(pending.totals).toBeNull();
-    expect(pending.history).toBeNull();
-    expect(pending.totalsSource).toMatchObject({
-      state: "pending",
-      cached: true,
-      age_millis: null,
-    });
-    expect(fetcher.mock.calls.map(([input]) => input)).toEqual([
-      `/api/v1/targets/${NODE}/traffic?scope=node&protocol_format=split`,
-      `/api/v1/targets/${NODE}/traffic/buckets?scope=node&protocol_format=split`,
-    ]);
-    fetcher
-      .mockClear()
-      .mockResolvedValue(
-        jsonResponse({ error: { code: "remote_traffic_unsupported" } }, 503),
-      );
-    await expect(
-      readTrafficView(client, NODE, node, {}, signal()),
-    ).rejects.toMatchObject({ code: "remote_traffic_unsupported" });
-    expect(fetcher).toHaveBeenCalledTimes(1);
-    expect(String(fetcher.mock.calls[0][0])).toContain(
-      `/targets/${NODE}/traffic`,
-    );
-    fetcher.mockClear();
-    fetcher.mockResolvedValue(
-      jsonResponse({ error: { code: "traffic_unavailable" } }, 503),
-    );
-    await expect(
-      readTrafficView(client, null, node, {}, signal()),
-    ).rejects.toMatchObject({ code: "traffic_unavailable" });
-    expect(fetcher).toHaveBeenCalledTimes(1);
-  });
-
-  it("rejects mixed meter epochs rather than mixing restart/incarnation snapshots", async () => {
     const fetcher = vi
       .fn<typeof fetch>()
-      .mockResolvedValueOnce(jsonResponse(splitTotals()))
-      .mockResolvedValueOnce(
-        jsonResponse({ ...splitHistory(), meter_epoch: SUBJECT }),
-      );
-    const result = await readTrafficView(
-      new ManagementClient(fetcher, () => true),
-      null,
-      node,
-      { resolution: "minute" },
-      signal(),
+      .mockResolvedValueOnce(jsonResponse(totals()))
+      .mockResolvedValueOnce(jsonResponse(history()));
+    const client = new ManagementClient(fetcher, () => true);
+    await readTrafficView(client, null, node, { resolution: "minute" }, signal);
+    expect(fetcher.mock.calls.map(([url]) => url)).toEqual([
+      "/api/v1/proxy/traffic?scope=node",
+      "/api/v1/proxy/traffic/buckets?scope=node&resolution=minute",
+    ]);
+    fetcher.mockClear();
+    fetcher.mockImplementation(async () =>
+      jsonResponse(remote(null, "pending")),
     );
-    expect(result.totals?.meter_epoch).toBe(EPOCH);
-    expect(result.history).toBeNull();
-    expect(result.historyError).toMatchObject({ code: "traffic_changed" });
-  });
-
-  it("retains explicitly historical remote cache for offline, revoked, paused and continuity states", async () => {
-    for (const state of [
-      "stale",
-      "unavailable",
-      "unsupported",
-      "not_authorized",
-      "paused",
-      "continuity_error",
-    ]) {
-      const fetcher = vi
-        .fn<typeof fetch>()
-        .mockImplementation(async (input) =>
-          jsonResponse(
-            remote(
-              String(input).includes("/buckets")
-                ? splitHistory()
-                : splitTotals(),
-              state,
-            ),
-          ),
-        );
-      const result = await readTrafficView(
-        new ManagementClient(fetcher, () => true),
-        NODE,
-        node,
-        { resolution: "minute" },
-        signal(),
-      );
-      expect(result.totalsSource?.state).toBe(state);
-      expect(result.totalsSource?.age_millis).toBeNull();
-      expect(result.totals?.items[0].durable_upload_bytes).toBe(
-        "9007199254740993",
-      );
-      expect(result.totals?.items[0].live_upload_bytes).toBeNull();
-      expect(result.historySource?.state).toBe(state);
-      expect(
-        fetcher.mock.calls.every(([input]) =>
-          String(input).startsWith(`/api/v1/targets/${NODE}/traffic`),
-        ),
-      ).toBe(true);
+    const pending = await readTrafficView(client, NODE, node, {}, signal);
+    expect(pending.totals).toMatchObject({
+      data: null,
+      source: { state: "pending", cached: true, age_millis: null },
+    });
+    expect(fetcher.mock.calls.map(([input]) => input)).toEqual([
+      `/api/v1/targets/${NODE}/proxy/traffic?scope=node`,
+      `/api/v1/targets/${NODE}/proxy/traffic/buckets?scope=node`,
+    ]);
+    for (const [peer, code] of [
+      [NODE, "remote_traffic_unsupported"],
+      [null, "traffic_unavailable"],
+    ] as const) {
+      fetcher
+        .mockClear()
+        .mockResolvedValueOnce(jsonResponse({ error: { code } }, 503));
+      await expect(
+        readTrafficView(client, peer, node, {}, signal),
+      ).rejects.toMatchObject({ code });
+      expect(fetcher).toHaveBeenCalledTimes(1);
     }
   });
 
-  it("does not infer remote loss or a stopped process from an open durable run marker", () => {
+  it("keeps offline cache provenance without inferring a live run or data loss", async () => {
     const durable = {
       ...totals(),
       last_run_clean: false,
       loss_possible: false,
     };
-    const result = remoteTraffic(remote(durable), NODE, node, (value) =>
-      trafficTotals(value, node),
+    const fetcher = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(jsonResponse(remote(durable, "unavailable")))
+      .mockResolvedValueOnce(jsonResponse(remote(history(), "unavailable")));
+    const client = new ManagementClient(fetcher, () => true);
+    const result = await readTrafficView(
+      client,
+      NODE,
+      node,
+      { resolution: "minute" },
+      signal,
     );
-    expect(result.data?.last_run_clean).toBe(false);
-    expect(result.data?.active_run_id).toBeNull();
-    expect(result.data?.loss_possible).toBe(false);
-    expect(
-      result.data?.items.every((row) => row.live_upload_bytes === null),
-    ).toBe(true);
+    expect(result.totals.source).toMatchObject({
+      state: "unavailable",
+      cached: true,
+    });
+    expect(result.totals.data?.loss_possible).toBe(false);
+    expect(result.totals.data?.items[0]).toMatchObject({
+      live_download_bytes: null,
+      durable_download_bytes: "0",
+    });
+    expect(result.history?.source?.state).toBe("unavailable");
+    expect(result.history?.data?.items[0].items[0].upload_bytes).toBe("0");
   });
 
   it("binds remote provenance and durable-only data to the selected node and entity", async () => {
+    const { source, data } = remote(totals());
     for (const invalid of [
-      {
-        ...remote(totals()),
-        source: { ...remote(null).source, origin_node_id: SUBJECT },
-      },
-      { ...remote(totals()), data: { ...totals(), origin_node_id: SUBJECT } },
-      {
-        ...remote(totals()),
-        source: { ...remote(null).source, cached: false },
-      },
+      { data, source: { ...source, origin_node_id: SUBJECT } },
+      remote({ ...totals(), origin_node_id: SUBJECT }),
+      remote(totals(), "ready", false),
       remote(totals(true)),
-      {
-        ...remote(totals()),
-        source: { ...remote(null).source, secret: "unexpected" },
-      },
+      { data, source: { ...source, secret: "unexpected" } },
     ])
-      expect(() =>
-        remoteTraffic(invalid, NODE, node, (value) =>
-          trafficTotals(value, node),
-        ),
-      ).toThrow(ApiError);
+      await expect(
+        responseClient(invalid).traffic(NODE, node, {}, signal),
+      ).rejects.toMatchObject({ kind: "format" });
     const credential: TrafficScope = { kind: "credential", id: SUBJECT };
-    const wire = remote(
-      { ...splitTotals(), scope: credential },
-      "ready",
-      false,
-    );
+    const wire = remote({ ...totals(), scope: credential }, "ready", false);
     const fetcher = vi.fn<typeof fetch>().mockResolvedValue(jsonResponse(wire));
     const result = await readTrafficView(
       new ManagementClient(fetcher, () => true),
       NODE,
       credential,
       {},
-      signal(),
+      signal,
     );
-    expect(result.totalsSource?.cached).toBe(false);
+    expect(result.totals.source?.cached).toBe(false);
     expect(result.history).toBeNull();
     expect(fetcher).toHaveBeenCalledTimes(1);
-  });
-
-  it("keeps a verified cumulative snapshot when a separate history read fails", async () => {
-    const fetcher = vi
-      .fn<typeof fetch>()
-      .mockResolvedValueOnce(jsonResponse(remote(splitTotals())))
-      .mockResolvedValueOnce(
-        jsonResponse({ error: { code: "remote_traffic_unavailable" } }, 503),
-      );
-    const result = await readTrafficView(
-      new ManagementClient(fetcher, () => true),
-      NODE,
-      node,
-      {},
-      signal(),
-    );
-    expect(result.totals?.items[0].durable_upload_bytes).toBe(
-      "9007199254740993",
-    );
-    expect(result.history).toBeNull();
-    expect(result.historyError).toMatchObject({
-      code: "remote_traffic_unavailable",
-    });
-    expect(fetcher).toHaveBeenCalledTimes(2);
   });
 
   it("does not hide browser session expiry behind a partial history result", async () => {
     const fetcher = vi
       .fn<typeof fetch>()
       .mockResolvedValueOnce(jsonResponse(sessionFixture()))
-      .mockResolvedValueOnce(jsonResponse(splitTotals()))
+      .mockResolvedValueOnce(jsonResponse(totals()))
       .mockResolvedValueOnce(
         jsonResponse({ error: { code: "authentication_required" } }, 403),
       );
@@ -628,14 +332,11 @@ describe("accepted-payload traffic contract", () => {
   });
 
   it("cancels a late old-session read before starting history or delivering a result", async () => {
-    let deliver!: (response: Response) => void;
-    const fetcher = vi.fn<typeof fetch>().mockImplementation(async (input) => {
-      if (String(input).endsWith("/auth/session"))
-        return jsonResponse(sessionFixture());
-      return new Promise<Response>((resolve) => {
-        deliver = resolve;
-      });
-    });
+    const { promise, resolve: deliver } = Promise.withResolvers<Response>();
+    const fetcher = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(jsonResponse(sessionFixture()))
+      .mockReturnValueOnce(promise);
     const controller = new SessionController(
       new ManagementClient(fetcher, () => true),
     );
@@ -653,21 +354,5 @@ describe("accepted-payload traffic contract", () => {
     expect(
       fetcher.mock.calls.some(([input]) => String(input).includes("/buckets")),
     ).toBe(false);
-  });
-
-  it("keeps entity/node selection canonical and navigation on the fixed traffic route", () => {
-    expect(
-      trafficLocation(
-        trafficHref({ kind: "user", id: SUBJECT }, NODE).split("?")[1],
-      ),
-    ).toMatchObject({ peer: NODE, scope: { kind: "user", id: SUBJECT } });
-    for (const search of [
-      "?target=https://outside.invalid",
-      "?target=bad",
-      "?returnTo=https://outside.invalid",
-      "?scope=node&id=" + SUBJECT,
-      "?target=" + NODE + "&target=" + NODE,
-    ])
-      expect(() => trafficLocation(search)).toThrow(ApiError);
   });
 });

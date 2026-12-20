@@ -4,7 +4,7 @@
 //! the key again in the same transaction that reads users or manages operations.
 
 use super::*;
-use crate::manage::store::automation::{Credential, Error};
+use crate::manage::store::automation::{Credential, Error, Scope};
 
 pub(super) type Key = Arc<Credential>;
 
@@ -14,33 +14,41 @@ const INVALID_REQUEST: &str = "Bearer realm=\"vproxy\", error=\"invalid_request\
 const WRITE_SCOPE: &str =
     "Bearer realm=\"vproxy\", error=\"insufficient_scope\", scope=\"users:write\"";
 
-/// Exact resources, not a path prefix: target control and credential metadata
-/// are deliberately outside this grant. HEAD has the same authority as GET.
-pub(super) fn enabled(method: &Method, uri: &Uri) -> bool {
+/// A literal request and an OpenAPI template share the same grants. Only
+/// their spelling of the operation id differs. HEAD follows the GET grant.
+pub(in crate::manage) fn grant(
+    method: &Method,
+    path: &str,
+    operation_id: impl FnOnce(&str) -> bool,
+) -> Option<Scope> {
     let read = matches!(*method, Method::GET | Method::HEAD);
-    match uri.path() {
-        "/api/v1/proxy/users" | "/api/v1/proxy/users/search" => read,
+    let allowed = match path {
+        "/api/v1/proxy/users" | "/api/v1/proxy/users/search" => {
+            return read.then_some(Scope::UsersRead);
+        }
         "/api/v1/proxy/user-operations" => read || *method == Method::POST,
         "/api/v1/proxy/user-operations/context" => read,
-        path => path
-            .strip_prefix("/api/v1/proxy/user-operations/")
-            .is_some_and(|tail| {
-                let (id, execute) = tail
-                    .strip_suffix("/execute")
-                    .map_or((tail, false), |id| (id, true));
-                // Match one literal ID segment, never a prefix, encoded slash
-                // or another operation subtree. Handlers still validate IDs.
-                id.len() == 22
-                    && id
-                        .bytes()
-                        .all(|byte| byte.is_ascii_alphanumeric() || b"_-".contains(&byte))
-                    && if execute {
-                        *method == Method::POST
-                    } else {
-                        read
-                    }
-            }),
-    }
+        path => {
+            let tail = path.strip_prefix("/api/v1/proxy/user-operations/")?;
+            match tail.strip_suffix("/execute") {
+                Some(id) => *method == Method::POST && operation_id(id),
+                None => read && operation_id(tail),
+            }
+        }
+    };
+    allowed.then_some(Scope::UsersWrite)
+}
+
+pub(super) fn enabled(method: &Method, uri: &Uri) -> bool {
+    grant(method, uri.path(), |id| {
+        // Reject nested or encoded separators before looking up a credential.
+        // The handler validates the canonical resource id.
+        id.len() == 22
+            && id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"_-".contains(&byte))
+    })
+    .is_some()
 }
 
 /// Run at the outer boundary, including login, session and static fallbacks.
@@ -152,45 +160,44 @@ pub(super) fn storage_error(error: io::Error) -> ApiError {
                 code: "insufficient_scope",
                 challenge: Some(WRITE_SCOPE),
             },
-            Error::UpgradeRequired => ApiError::new(StatusCode::SERVICE_UNAVAILABLE, error.code()),
             Error::InvalidInput => ApiError::new(StatusCode::BAD_REQUEST, error.code()),
             Error::Conflict | Error::Capacity => ApiError::new(StatusCode::CONFLICT, error.code()),
         };
     }
     // I/O, SQL, worker and search errors keep their original storage class;
     // they must not become a false credential rejection.
-    users::storage_error(error)
+    policy_error(error)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::manage::{
-        api::tests::{call, managed_state, request},
-        store,
+        api::tests::{managed_app, request},
+        store::automation::{self as identities, Scope},
     };
     use axum::body::Body;
     use http_body_util::BodyExt as _;
-    use serde_json::{Value, json};
+    use serde_json::Value;
     use zeroize::Zeroizing;
 
     const USERS: &str = "/api/v1/proxy/users";
 
-    fn issue(state: &AppState) -> (store::automation::View, Zeroizing<String>) {
-        issue_scope(state, store::automation::Scope::UsersRead)
-    }
+    const OPERATIONS: &str = "/api/v1/proxy/user-operations";
 
-    fn issue_scope(
-        state: &AppState,
-        scope: store::automation::Scope,
-    ) -> (store::automation::View, Zeroizing<String>) {
+    fn issue(state: &AppState, scope: Scope) -> (identities::View, Zeroizing<String>) {
         let mut token = Zeroizing::new(String::new());
-        let view =
-            store::automation::create(&state.directory, "API automation", scope, 3600, |value| {
+        let view = identities::create(
+            &state.directory,
+            "API automation".parse().unwrap(),
+            scope,
+            3600,
+            |value| {
                 token.push_str(value);
                 Ok(())
-            })
-            .unwrap();
+            },
+        )
+        .unwrap();
         (view, token)
     }
 
@@ -204,6 +211,20 @@ mod tests {
         input
     }
 
+    fn submission(node: &crate::manage::NodeId, path: &str, token: &str) -> Request {
+        let mut input = authorized(Method::POST, path, token);
+        input.headers_mut().remove(header::ORIGIN);
+        *input.body_mut() = Body::from(
+            serde_json::json!({
+                "expected_node_id": node, "expected_revision":"1", "expected_epoch":"1",
+                "change": { "action":"create_user", "name":"Automation user",
+                            "protocols":["http"], "concurrent_limit":2 }
+            })
+            .to_string(),
+        );
+        input
+    }
+
     async fn body(response: Response) -> Value {
         assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
         let bytes = response.into_body().collect().await.unwrap().to_bytes();
@@ -212,17 +233,18 @@ mod tests {
 
     #[tokio::test]
     async fn the_outer_guard_never_falls_back_to_cookie_or_another_resource() {
-        let (_directory, state, cookie) = managed_state();
-        let (_identity, token) = issue(&state);
-        for scheme in ["Bearer malformed", "Basic malformed"] {
+        let app = managed_app();
+        let (_, token) = issue(&app.state, Scope::UsersRead);
+        let valid = Zeroizing::new(format!("Bearer {}", token.as_str()));
+        for scheme in ["Bearer malformed", "Basic malformed", valid.as_str()] {
             let mut input = request(Method::GET, USERS, "");
             input
                 .headers_mut()
                 .insert(header::AUTHORIZATION, scheme.parse().unwrap());
             input
                 .headers_mut()
-                .insert(header::COOKIE, cookie.parse().unwrap());
-            let response = call(state.clone(), input).await;
+                .insert(header::COOKIE, app.cookie.parse().unwrap());
+            let response = app.call(input).await;
             assert_eq!(response.status(), StatusCode::BAD_REQUEST);
             assert_eq!(
                 response.headers()[header::WWW_AUTHENTICATE],
@@ -234,7 +256,7 @@ mod tests {
             (Method::GET, "/api/v1/targets"),
             (Method::GET, "/index.html"),
         ] {
-            let response = call(state.clone(), authorized(method, path, &token)).await;
+            let response = app.call(authorized(method, path, &token)).await;
             assert_eq!(response.status(), StatusCode::FORBIDDEN);
             assert!(!response.headers().contains_key(header::WWW_AUTHENTICATE));
             assert_eq!(
@@ -242,75 +264,56 @@ mod tests {
                 "automation_route_denied"
             );
         }
-        for name in [header::COOKIE] {
-            let mut input = authorized(Method::GET, USERS, &token);
-            input
-                .headers_mut()
-                .insert(name, HeaderValue::from_static("ambiguous"));
-            assert_eq!(
-                call(state.clone(), input).await.status(),
-                StatusCode::BAD_REQUEST
-            );
-        }
+        let response = app
+            .call(submission(&app.state.node.node_id, OPERATIONS, &token))
+            .await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert_eq!(response.headers()[header::WWW_AUTHENTICATE], WRITE_SCOPE);
         let mut duplicate = authorized(Method::GET, USERS, &token);
         duplicate.headers_mut().append(
             header::AUTHORIZATION,
             HeaderValue::from_static("Bearer malformed"),
         );
-        assert_eq!(
-            call(state.clone(), duplicate).await.status(),
-            StatusCode::BAD_REQUEST
-        );
+        assert_eq!(app.call(duplicate).await.status(), StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]
     async fn write_scope_uses_canonical_operations_and_same_principal_history_after_rotation() {
-        let (_directory, state, cookie) = managed_state();
-        let (identity, token) = issue_scope(&state, store::automation::Scope::UsersWrite);
-        const BASE: &str = "/api/v1/proxy/user-operations";
-        let index = 0_usize;
-        let action = "create_user";
-        let change = json!({"action":action,"name":"Automation user","protocols":["http"],"concurrent_limit":2});
-        let input =
-            json!({"expected_revision":(index+1).to_string(),"expected_epoch":"1","change":change});
-        let mut reserve_request = authorized(Method::POST, BASE, &token);
-        reserve_request.headers_mut().remove(header::ORIGIN);
-        *reserve_request.body_mut() = Body::from(input.to_string());
-        let reserved = call(state.clone(), reserve_request).await;
+        let app = managed_app();
+        let (identity, token) = issue(&app.state, Scope::UsersWrite);
+        let reserved = app
+            .call(submission(&app.state.node.node_id, OPERATIONS, &token))
+            .await;
         assert_eq!(reserved.status(), StatusCode::CREATED);
         let reserved = body(reserved).await;
         let id = reserved["id"].as_str().unwrap();
-        let mut execute_request = authorized(Method::POST, &format!("{BASE}/{id}/execute"), &token);
-        execute_request.headers_mut().remove(header::ORIGIN);
-        *execute_request.body_mut() = Body::from(input.to_string());
-        let saved = call(state.clone(), execute_request).await;
+        let path = format!("{OPERATIONS}/{id}");
+        let execute = format!("{path}/execute");
+        let saved = app
+            .call(submission(&app.state.node.node_id, &execute, &token))
+            .await;
         assert_eq!(saved.status(), StatusCode::OK);
         let saved = body(saved).await;
-        assert_eq!(saved["state"], "saved");
-        assert_eq!(saved["saved_revision"], (index + 2).to_string());
-        let first_id = id.to_owned();
-        let first_result = saved;
-        let first_input = input;
+        assert_eq!(
+            saved["result"],
+            serde_json::json!({"state":"saved", "saved_revision":"2"})
+        );
 
-        let path = format!("{BASE}/{first_id}");
         let mut browser = request(Method::GET, &path, "null");
         browser
             .headers_mut()
-            .insert(header::COOKIE, cookie.parse().unwrap());
+            .insert(header::COOKIE, app.cookie.parse().unwrap());
+        assert_eq!(app.call(browser).await.status(), StatusCode::NOT_FOUND);
+        let (_, other) = issue(&app.state, Scope::UsersWrite);
         assert_eq!(
-            call(state.clone(), browser).await.status(),
-            StatusCode::NOT_FOUND
-        );
-        let (_, other) = issue_scope(&state, store::automation::Scope::UsersWrite);
-        assert_eq!(
-            call(state.clone(), authorized(Method::GET, &path, &other))
+            app.call(authorized(Method::GET, &path, &other))
                 .await
                 .status(),
             StatusCode::NOT_FOUND
         );
         let mut current = Zeroizing::new(String::new());
-        store::automation::rotate(
-            &state.directory,
+        identities::rotate(
+            &app.state.directory,
             &identity.id,
             identity.generation,
             3600,
@@ -321,25 +324,25 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            call(state.clone(), authorized(Method::GET, &path, &token))
+            app.call(authorized(Method::GET, &path, &token))
                 .await
                 .status(),
             StatusCode::UNAUTHORIZED
         );
-        let recovered = call(state.clone(), authorized(Method::GET, &path, &current)).await;
+        let recovered = app.call(authorized(Method::GET, &path, &current)).await;
         assert_eq!(recovered.status(), StatusCode::OK);
-        assert_eq!(body(recovered).await, first_result);
-        let mut replay = authorized(Method::POST, &format!("{path}/execute"), &current);
-        *replay.body_mut() = Body::from(first_input.to_string());
-        let replay = call(state.clone(), replay).await;
+        assert_eq!(body(recovered).await, saved);
+        let replay = app
+            .call(submission(&app.state.node.node_id, &execute, &current))
+            .await;
         assert_eq!(replay.status(), StatusCode::OK);
-        assert_eq!(body(replay).await, first_result);
-        let read = call(state, authorized(Method::GET, USERS, &current)).await;
+        assert_eq!(body(replay).await, saved);
+        let read = app.call(authorized(Method::GET, USERS, &current)).await;
         assert_eq!(read.status(), StatusCode::OK);
     }
 
     #[test]
-    fn a_queued_write_rechecks_revocation_inside_its_owned_sql_worker() {
+    fn queued_reads_and_write_check_revocation_in_their_sql_workers() {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
             .max_blocking_threads(1)
@@ -347,40 +350,49 @@ mod tests {
             .build()
             .unwrap();
         runtime.block_on(async {
-        let (_directory, state, _cookie) = managed_state();
-        let (identity, token) = issue_scope(&state, store::automation::Scope::UsersWrite);
-        let (started, entered) = tokio::sync::oneshot::channel();
-        let (release, wait) = std::sync::mpsc::channel::<()>();
-        struct Release(std::sync::mpsc::Sender<()>);
-        impl Drop for Release {
-            fn drop(&mut self) {
-                let _ = self.0.send(());
+            let app = managed_app();
+            let (identity, token) = issue(&app.state, Scope::UsersWrite);
+            let (started, entered) = tokio::sync::oneshot::channel();
+            let (release, wait) = std::sync::mpsc::channel::<()>();
+            // Dropping the sender on panic releases the worker too.
+            let worker = tokio::task::spawn_blocking(move || {
+                let _ = started.send(());
+                wait.recv_timeout(Duration::from_secs(5))
+            });
+            entered.await.unwrap();
+            // The third page read must wait for a reader even when both
+            // workers are occupied. No request may reuse the old authority.
+            let mut pending = [
+                submission(&app.state.node.node_id, OPERATIONS, &token),
+                authorized(Method::GET, USERS, &token),
+                authorized(Method::GET, OPERATIONS, &token),
+                authorized(Method::GET, USERS, &token),
+            ]
+            .map(|request| Box::pin(app.call(request)));
+            for request in &mut pending {
+                assert!(futures_util::poll!(request).is_pending());
             }
-        }
-        // An assertion failure still releases the blocker before runtime drop.
-        let release = Release(release);
-        let worker = tokio::task::spawn_blocking(move || {
-            let _ = started.send(());
-            wait.recv_timeout(Duration::from_secs(5))
+            identities::revoke(&app.state.directory, &identity.id, identity.generation).unwrap();
+            release.send(()).unwrap();
+            for request in pending {
+                let response = tokio::time::timeout(Duration::from_secs(5), request)
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+                assert_eq!(response.headers()[header::WWW_AUTHENTICATE], INVALID_TOKEN);
+                assert_eq!(body(response).await["error"]["code"], "invalid_token");
+            }
+            worker.await.unwrap().unwrap();
+            let connection =
+                rusqlite::Connection::open(app.state.directory.join("management.sqlite3")).unwrap();
+            let reserved: i64 = connection
+                .query_row("SELECT count(*) FROM user_operations", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(reserved, 0);
+            assert_eq!(
+                app.state.policy.reader().revision().unwrap(),
+                Revision::INITIAL
+            );
         });
-        entered.await.unwrap();
-        let mut request = authorized(Method::POST, "/api/v1/proxy/user-operations", &token);
-        *request.body_mut() = Body::from(json!({"expected_revision":"1","expected_epoch":"1","change":{
-            "action":"create_user","name":"Must not be reserved","protocols":["http"],"concurrent_limit":1
-        }}).to_string());
-        let mut pending = Box::pin(call(state.clone(), request));
-        assert!(futures_util::poll!(&mut pending).is_pending());
-        store::automation::revoke(&state.directory, &identity.id, identity.generation).unwrap();
-        drop(release);
-        let response = tokio::time::timeout(Duration::from_secs(5), pending).await.unwrap();
-        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
-        assert_eq!(response.headers()[header::WWW_AUTHENTICATE], INVALID_TOKEN);
-        assert_eq!(body(response).await["error"]["code"], "invalid_token");
-        worker.await.unwrap().unwrap();
-        let connection = rusqlite::Connection::open(state.directory.join("management.sqlite3")).unwrap();
-        let reserved: i64 = connection.query_row("SELECT count(*) FROM user_operations", [], |row| row.get(0)).unwrap();
-        assert_eq!(reserved, 0);
-        assert_eq!(state.policy.as_ref().unwrap().reader().revision().unwrap(), 1);
-    });
     }
 }

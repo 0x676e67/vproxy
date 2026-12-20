@@ -415,7 +415,7 @@ fn parse_checksum(bytes: &[u8], name: &str) -> io::Result<[u8; 32]> {
         })
         .ok_or_else(|| invalid("invalid update checksum file"))?;
     let mut decoded = [0_u8; 32];
-    for (out, pair) in decoded.iter_mut().zip(digest.chunks_exact(2)) {
+    for (out, pair) in decoded.iter_mut().zip(digest.as_chunks::<2>().0) {
         let high = (pair[0] as char)
             .to_digit(16)
             .ok_or_else(|| invalid("invalid update checksum file"))?;

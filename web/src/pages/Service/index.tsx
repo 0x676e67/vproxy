@@ -1,3 +1,4 @@
+import { policyOwner } from "../../api/targets";
 import { PageContainer, ProCard } from "@ant-design/pro-components";
 import { Link } from "@umijs/max";
 import {
@@ -16,9 +17,16 @@ import {
   Typography,
 } from "antd";
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
-import { ApiError, apiError, type ManagementClient } from "../../api/client";
+import {
+  ApiError,
+  apiError,
+  waitForRead,
+  type ManagementClient,
+} from "../../api/client";
+import { enums, schemas } from "../../api/contract";
 import { errorMessage } from "../../api/messages";
 import {
+  listenerBinding,
   publicEndpointAddress,
   publicEndpointInput,
   type ListenerProtocol,
@@ -32,7 +40,6 @@ import {
 import { drainNonce } from "../../api/runtime";
 import { useManagement } from "../../auth/context";
 import type { Token } from "../../auth/node-changes";
-import ManagementGate from "../../components/ManagementGate";
 import EndpointButton from "../../components/Connections/Endpoints";
 import { useMessages } from "../../hooks/useMessages";
 
@@ -43,46 +50,46 @@ interface ListenerFields {
   host: string;
   publicPort: number;
 }
-interface Fields {
+type Fields = Omit<ServiceConfiguration, "listeners"> & {
   listeners: ListenerFields[];
-  workers: number;
-  concurrent: number;
-  connect_timeout: number;
-}
+};
+const limits = schemas.ProxyServiceConfiguration.properties;
+const serviceLimits = [
+  ["workers", "service.workers"],
+  ["concurrent", "service.concurrent"],
+  ["connect_timeout", "service.timeout"],
+] as const;
+
 function fields(config: ServiceConfiguration): Fields {
   return {
     ...config,
     listeners: config.listeners.map((item) => {
-      const bind = /^(?:\[(.+)\]|([^:]+)):([0-9]+)$/.exec(item.bind);
-      if (!bind) throw new ApiError("format");
+      const bind = listenerBinding(item.bind);
       const address =
         item.public_address === null
           ? null
           : publicEndpointAddress(item.public_address);
       return {
         protocol: item.protocol,
-        ip: bind[1] ?? bind[2],
-        port: Number(bind[3]),
+        ip: bind.host,
+        port: bind.port,
         host: address?.host ?? "",
-        publicPort: address?.port ?? Number(bind[3]),
+        publicPort: address?.port ?? bind.port,
       };
     }),
   };
 }
-function configuration(value: Fields, node: string): ServiceConfiguration {
-  return serviceConfiguration(
-    {
-      ...value,
-      listeners: value.listeners.map((item) => ({
-        protocol: item.protocol,
-        bind: `${item.ip.includes(":") ? `[${item.ip}]` : item.ip}:${item.port}`,
-        public_address: item.host
-          ? publicEndpointInput(item.host, String(item.publicPort))
-          : null,
-      })),
-    },
-    node,
-  );
+function configuration(value: Fields): ServiceConfiguration {
+  return serviceConfiguration({
+    ...value,
+    listeners: value.listeners.map((item) => ({
+      protocol: item.protocol,
+      bind: `${item.ip.includes(":") ? `[${item.ip}]` : item.ip}:${item.port}`,
+      public_address: item.host
+        ? publicEndpointInput(item.host, String(item.publicPort))
+        : null,
+    })),
+  });
 }
 function defaultListener(): ListenerFields {
   return {
@@ -102,29 +109,12 @@ async function readService(
   const node = await client.node(signal);
   if (expectedNode !== null && node.node_id !== expectedNode)
     throw new ApiError("format");
-  const [owner, status] = await Promise.all([
-    client.owner(signal),
+  const [policy, status] = await Promise.all([
+    client.policy(null, signal),
     client.proxyService(node.node_id, signal),
   ]);
-  return { node, owner, status };
-}
-
-/** Only delays an exact receipt read. Cancelling must not leave a timer or
- * cause another service submission, including after navigating away. */
-function waitForFollowUp(signal: AbortSignal): Promise<void> {
-  return new Promise((resolve, reject) => {
-    const abort = () => {
-      clearTimeout(timer);
-      signal.removeEventListener("abort", abort);
-      reject(new DOMException("Aborted", "AbortError"));
-    };
-    const timer = setTimeout(() => {
-      signal.removeEventListener("abort", abort);
-      resolve();
-    }, 1000);
-    signal.addEventListener("abort", abort, { once: true });
-    if (signal.aborted) abort();
-  });
+  if (policy.node_id !== node.node_id) throw new ApiError("format");
+  return { node, owner: policyOwner(policy), status };
 }
 
 /** Local Native service only. Unknown writes retain their exact non-secret
@@ -150,7 +140,6 @@ export function LiveService() {
   const [form] = Form.useForm<Fields>();
   const watchedListeners = Form.useWatch("listeners", form) as
     ListenerFields[] | undefined;
-  const initialized = useRef(false);
   const alive = useRef(false);
   const read = useRef<AbortController | null>(null);
   const write = useRef<AbortController | null>(null);
@@ -187,9 +176,9 @@ export function LiveService() {
       );
       if (!current() || request.signal.aborted) return;
       setView(next);
-      if (reset || !initialized.current) {
+      if (reset || base === null) {
         form.setFieldsValue(
-          next.status.saved?.configuration
+          next.status.saved.configuration
             ? fields(next.status.saved.configuration)
             : {
                 listeners: [defaultListener()],
@@ -198,8 +187,7 @@ export function LiveService() {
                 connect_timeout: 10,
               },
         );
-        initialized.current = true;
-        setBase(next.status.saved?.revision ?? null);
+        setBase(next.status.saved.revision);
         setInvalid(false);
       }
       if (inspect && own?.intent.kind === "proxy-service") {
@@ -245,11 +233,11 @@ export function LiveService() {
   }, []);
 
   function propose(enabled: boolean, values?: Fields) {
-    if (!current() || blocked || !view?.status.saved || !base) return;
+    if (!current() || blocked || !view || !base) return;
     try {
       const config =
         enabled && values
-          ? configuration(values, view.node.node_id)
+          ? configuration(values)
           : view.status.saved.configuration;
       if (!config) return;
       setConfirmation({
@@ -322,7 +310,7 @@ export function LiveService() {
         const deadline = setTimeout(() => request.abort(), 30_000);
         try {
           for (let attempt = 0; attempt < 15; attempt += 1) {
-            await waitForFollowUp(request.signal);
+            await waitForRead(request.signal, 1000);
             if (!current()) throw new ApiError("network");
             const observed = await controller.resource(
               session,
@@ -440,14 +428,8 @@ export function LiveService() {
         {error && (
           <Alert type="error" showIcon title={t(errorMessage(error))} />
         )}
-        {status && status.mode !== "web" && (
-          <Alert
-            type="info"
-            showIcon
-            title={t(
-              status.mode === "startup" ? "service.startup" : "service.upgrade",
-            )}
-          />
+        {status?.mode === "startup" && (
+          <Alert type="info" showIcon title={t("service.startup")} />
         )}
         {view?.owner.controller_node_id && (
           <Alert type="warning" showIcon title={t("service.delegated")} />
@@ -543,7 +525,7 @@ export function LiveService() {
                       variant="outlined"
                       title={t("service.listener", { number: name + 1 })}
                       extra={
-                        items.length > 1 && (
+                        items.length > limits.listeners.minItems && (
                           <Button
                             type="text"
                             disabled={blocked || !!confirmation}
@@ -563,13 +545,7 @@ export function LiveService() {
                             rules={[{ required: true }]}
                           >
                             <Select
-                              options={[
-                                "https",
-                                "socks5",
-                                "http",
-                                "masque",
-                                "auto",
-                              ].map((value) => ({
+                              options={enums.ListenerProtocol.map((value) => ({
                                 value,
                                 label: value.toUpperCase(),
                               }))}
@@ -654,7 +630,11 @@ export function LiveService() {
                     </ProCard>
                   ))}
                   <Button
-                    disabled={blocked || !!confirmation || items.length >= 16}
+                    disabled={
+                      blocked ||
+                      !!confirmation ||
+                      items.length >= limits.listeners.maxItems
+                    }
                     onClick={() =>
                       add({
                         ...defaultListener(),
@@ -680,48 +660,22 @@ export function LiveService() {
                   forceRender: true,
                   children: (
                     <Row gutter={16}>
-                      <Col xs={24} sm={8}>
-                        <Form.Item
-                          name="workers"
-                          label={t("service.workers")}
-                          rules={[{ required: true }]}
-                        >
-                          <InputNumber
-                            min={1}
-                            max={256}
-                            precision={0}
-                            className="full-width"
-                          />
-                        </Form.Item>
-                      </Col>
-                      <Col xs={24} sm={8}>
-                        <Form.Item
-                          name="concurrent"
-                          label={t("service.concurrent")}
-                          rules={[{ required: true }]}
-                        >
-                          <InputNumber
-                            min={1}
-                            max={2147483647}
-                            precision={0}
-                            className="full-width"
-                          />
-                        </Form.Item>
-                      </Col>
-                      <Col xs={24} sm={8}>
-                        <Form.Item
-                          name="connect_timeout"
-                          label={t("service.timeout")}
-                          rules={[{ required: true }]}
-                        >
-                          <InputNumber
-                            min={1}
-                            max={300}
-                            precision={0}
-                            className="full-width"
-                          />
-                        </Form.Item>
-                      </Col>
+                      {serviceLimits.map(([name, label]) => (
+                        <Col key={name} xs={24} sm={8}>
+                          <Form.Item
+                            name={name}
+                            label={t(label)}
+                            rules={[{ required: true }]}
+                          >
+                            <InputNumber
+                              min={limits[name].minimum}
+                              max={limits[name].maximum}
+                              precision={0}
+                              className="full-width"
+                            />
+                          </Form.Item>
+                        </Col>
+                      ))}
                     </Row>
                   ),
                 },
@@ -742,8 +696,8 @@ export function LiveService() {
                 danger
                 disabled={
                   blocked ||
-                  !status?.saved?.configuration ||
-                  (runtime?.state === "stopped" && !status?.saved?.enabled)
+                  !status?.saved.configuration ||
+                  (runtime?.state === "stopped" && !status?.saved.enabled)
                 }
                 onClick={() => propose(false)}
               >
@@ -782,14 +736,7 @@ export function LiveService() {
     </PageContainer>
   );
 }
-function AuthenticatedService() {
+export default function ServicePage() {
   const { controller } = useManagement();
   return <LiveService key={controller.generation()} />;
-}
-export default function ServicePage() {
-  return (
-    <ManagementGate>
-      <AuthenticatedService />
-    </ManagementGate>
-  );
 }

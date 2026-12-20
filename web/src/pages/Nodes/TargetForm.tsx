@@ -1,50 +1,63 @@
-import { Alert, Form, Input, Modal, Switch } from "antd";
-import { useEffect, type ReactNode } from "react";
+import { Alert, Form, Input, Modal, Switch, type FormInstance } from "antd";
+import type { ReactNode } from "react";
+import { schemas } from "../../api/contract";
 import { canonicalId } from "../../api/proxy";
-import { canonicalOrigin, validServerIp, type Target } from "../../api/targets";
+import {
+  canonicalOrigin,
+  validServerIp,
+  type Target,
+  type TargetInput,
+} from "../../api/targets";
 import { useMessages } from "../../hooks/useMessages";
+import { fieldRule } from "../../components/fieldRule";
 
-export interface TargetInput {
-  node_id: string;
-  origin: string;
-  active: boolean;
-  server_ip: string | null;
-}
-
-/** Share the same admission fields with onboarding, not a second form contract. */
-export function TargetFields({ target }: { target: Target | null }) {
+export function TargetFields({
+  target,
+  form,
+  disabled,
+  submit,
+}: {
+  target?: Target;
+  form: FormInstance<TargetInput>;
+  disabled: boolean;
+  submit: (value: TargetInput) => Promise<unknown>;
+}) {
   const { t } = useMessages();
   return (
-    <>
+    <Form
+      form={form}
+      layout="vertical"
+      preserve={false}
+      disabled={disabled}
+      initialValues={{
+        node_id: target?.node_id ?? "",
+        origin: target?.origin ?? "",
+        active: !target || target.state === "active",
+        server_ip: target?.server_ip ?? "",
+      }}
+      onFinish={(value) =>
+        void submit({ ...value, server_ip: value.server_ip || null })
+      }
+    >
       <Form.Item
         name="node_id"
         label={t("control.nodeId")}
-        rules={[
-          {
-            validator: (_, value) =>
-              canonicalId(value)
-                ? Promise.resolve()
-                : Promise.reject(new Error(t("control.idRule"))),
-          },
-        ]}
+        rules={[fieldRule(canonicalId, t("control.idRule"))]}
       >
-        <Input disabled={!!target} maxLength={22} autoComplete="off" />
+        <Input
+          disabled={!!target}
+          maxLength={schemas.Id.maxLength}
+          autoComplete="off"
+        />
       </Form.Item>
       <Form.Item
         name="origin"
         label={t("control.origin")}
         extra={t("control.originHint")}
-        rules={[
-          {
-            validator: (_, value) =>
-              canonicalOrigin(value)
-                ? Promise.resolve()
-                : Promise.reject(new Error(t("control.originRule"))),
-          },
-        ]}
+        rules={[fieldRule(canonicalOrigin, t("control.originRule"))]}
       >
         <Input
-          maxLength={300}
+          maxLength={schemas.TargetOrigin.maxLength}
           autoComplete="off"
           placeholder="https://node.example:9443"
         />
@@ -54,24 +67,23 @@ export function TargetFields({ target }: { target: Target | null }) {
         label={t("control.serverIp")}
         extra={t("control.serverIpHint")}
         rules={[
-          {
-            validator: (_, value) =>
-              value === undefined || value === "" || validServerIp(value)
-                ? Promise.resolve()
-                : Promise.reject(new Error(t("control.serverIpRule"))),
-          },
+          fieldRule(
+            (value) =>
+              value === undefined || value === "" || validServerIp(value),
+            t("control.serverIpRule"),
+          ),
         ]}
       >
         <Input maxLength={45} autoComplete="off" />
       </Form.Item>
       <Form.Item
         name="active"
-        label={t("control.deliveryEnabled")}
+        label={t("control.managementEnabled")}
         valuePropName="checked"
       >
         <Switch />
       </Form.Item>
-    </>
+    </Form>
   );
 }
 
@@ -83,7 +95,7 @@ export default function TargetForm({
   close,
   submit,
 }: {
-  target: Target | null;
+  target: Target;
   busy: boolean;
   blocked: boolean;
   notice: ReactNode;
@@ -91,19 +103,11 @@ export default function TargetForm({
   submit: (value: TargetInput) => Promise<boolean>;
 }) {
   const { t } = useMessages();
-  const [form] = Form.useForm();
-  useEffect(() => {
-    form.setFieldsValue({
-      node_id: target?.node_id ?? "",
-      origin: target?.origin ?? "",
-      active: target?.active ?? true,
-      server_ip: target?.server_ip ?? "",
-    });
-  }, [form, target]);
+  const [form] = Form.useForm<TargetInput>();
   return (
     <Modal
       open
-      title={t(target ? "control.editTarget" : "control.addTarget")}
+      title={t("control.editTarget")}
       okText={t("users.save")}
       cancelText={t("users.cancel")}
       confirmLoading={busy}
@@ -117,17 +121,12 @@ export default function TargetForm({
     >
       <Alert type="info" showIcon title={t("control.enrollmentRequired")} />
       {notice}
-      <Form
+      <TargetFields
+        target={target}
         form={form}
-        layout="vertical"
-        preserve={false}
         disabled={busy || blocked}
-        onFinish={(value) =>
-          void submit({ ...value, server_ip: value.server_ip || null })
-        }
-      >
-        <TargetFields target={target} />
-      </Form>
+        submit={submit}
+      />
     </Modal>
   );
 }

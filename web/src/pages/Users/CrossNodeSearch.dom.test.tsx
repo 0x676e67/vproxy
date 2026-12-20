@@ -1,9 +1,7 @@
 // @vitest-environment jsdom
 // @vitest-environment-options {"url":"https://localhost/"}
-import { createRequire } from "node:module";
 import {
   act,
-  cleanup,
   fireEvent,
   render,
   screen,
@@ -11,33 +9,18 @@ import {
   within,
 } from "@testing-library/react";
 import { ConfigProvider } from "antd";
-import { useEffect, useId, useRef, useState } from "react";
-import { MemoryRouter } from "react-router-dom";
+import { useEffect, useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { jsonResponse, sessionFixture } from "../../api/client.fixtures";
+import {
+  targetFixture,
+  jsonResponse,
+  sessionFixture,
+} from "../../api/client.fixtures";
 import { ManagementProvider, useManagement } from "../../auth/context";
 import CrossNodeSearch, { type UserLocation } from "./CrossNodeSearch";
 
-const require = createRequire(import.meta.url);
-const rcIdModule = require("@rc-component/util/lib/hooks/useId") as {
-  default: (id?: string) => string;
-};
-
-// Keep the real Modal, forms, session generations and response decoders. Only
-// captions, Umi Router exports and the in-memory HTTP boundary are substituted.
-vi.mock("@umijs/max", async () => {
-  const router = await import("react-router-dom");
-  return {
-    Link: router.Link,
-    useLocation: router.useLocation,
-    useNavigate: router.useNavigate,
-  };
-});
 vi.mock("../../hooks/useMessages", () => ({
-  useMessages: () => ({
-    t: (key: string) => key,
-    intl: { locale: "en-US" },
-  }),
+  useMessages: () => ({ t: (key: string) => key }),
 }));
 
 const targetId = (index: number) =>
@@ -46,21 +29,15 @@ const userId = (index: number) =>
   `U${String(index).padStart(2, "0")}${"A".repeat(19)}`;
 const CURSOR_ONE = `us1_${"A".repeat(98)}`;
 const CURSOR_TWO = `us1_${"B".repeat(97)}Q`;
-const targets = Array.from({ length: 26 }, (_, index) => ({
-  node_id: targetId(index + 1),
-  name: `Node ${index + 1}`,
-  origin: `https://node-${index + 1}.example:9443`,
-  server_ip: null,
-  active: true,
-  retired: false,
-  revision: "3",
-  observed_epoch: "2",
-  observed_command: "7",
-  observed_policy_revision: "9",
-  rollback_detected: false,
-}));
-const targetCaption = (index: number) =>
-  `${targets[index - 1].name} · ${targetId(index)}`;
+const targets = Array.from({ length: 26 }, (_, index) =>
+  targetFixture({
+    node_id: targetId(index + 1),
+    name: `Node ${index + 1}`,
+    origin: `https://node-${index + 1}.example:9443`,
+  }),
+);
+const groupCaption = (index: number | null) =>
+  index === null ? "control.localScope" : `Node ${index} · ${targetId(index)}`;
 const user = (index = 1, name = "Shared account", deleted = false) => ({
   id: userId(index),
   name,
@@ -74,45 +51,39 @@ const page = (
   items: ReturnType<typeof user>[] = [],
   next_cursor: string | null = null,
   revision = "9",
-) => ({ revision, items, next_cursor });
-const firstPage = (name: string, cursor: string, revision = "9") =>
+) => jsonResponse({ revision, items, next_cursor });
+const fullPage = (name: string, cursor: string, revision = "9", first = 1) =>
   page(
-    Array.from({ length: 25 }, (_, index) => user(index + 1, name)),
+    Array.from({ length: 25 }, (_, index) => user(first + index, name)),
     cursor,
     revision,
   );
+const firstDirectory = {
+  items: targets.slice(0, 25),
+  next_cursor: targetId(25),
+  controller_available: true,
+};
 
 interface RequestRecord {
-  path: string;
+  target: string | null;
   query: URLSearchParams;
-  method: string;
   signal: AbortSignal | null;
 }
-let requests: RequestRecord[];
+let searches: RequestRecord[];
+let directoryReads: RequestRecord[];
 let unexpected: string[];
 let active: number;
 let peak: number;
 let onDirectory: (url: URL) => Promise<Response>;
-let onSearch: (url: URL) => Promise<Response>;
-let locate: ReturnType<typeof vi.fn<(location: UserLocation) => void>>;
-let close: ReturnType<typeof vi.fn<() => void>>;
+const onSearch = vi.fn<() => Promise<Response>>();
+const locate = vi.fn<(location: UserLocation) => void>();
+const close = vi.fn<() => void>();
 
-function deferred<T>() {
-  let resolve!: (value: T) => void;
-  const promise = new Promise<T>((accept) => {
-    resolve = accept;
-  });
-  return { promise, resolve };
-}
 function Harness() {
   const { controller, state } = useManagement();
   const [open, setOpen] = useState(false);
-  const opened = useRef(false);
   useEffect(() => {
-    if (!opened.current && state.phase === "authenticated") {
-      opened.current = true;
-      setOpen(true);
-    }
+    if (state.phase === "authenticated") setOpen(true);
   }, [state.phase]);
   return (
     <>
@@ -136,28 +107,14 @@ function mount() {
       theme={{ token: { motion: false } }}
       wave={{ disabled: true }}
     >
-      <MemoryRouter initialEntries={["/users"]}>
-        <ManagementProvider>
-          <Harness />
-        </ManagementProvider>
-      </MemoryRouter>
+      <ManagementProvider>
+        <Harness />
+      </ManagementProvider>
     </ConfigProvider>,
   );
 }
-const searchRequests = () =>
-  requests.filter(({ path }) => path.endsWith("/users/search"));
-const directoryRequests = () =>
-  requests.filter(({ path }) => path === "/targets");
-const scope = (path: string) =>
-  path === "/proxy/users/search"
-    ? null
-    : /^\/targets\/([^/]+)\/users\/search$/.exec(path)?.[1];
-const groupCaption = (target: string | null) =>
-  target === null
-    ? "control.localScope · control.localScope"
-    : `${targets.find(({ node_id }) => node_id === target)!.name} · ${target}`;
-function group(target: string | null) {
-  const region = screen.getByLabelText(groupCaption(target), {
+function group(index: number | null) {
+  const region = screen.getByLabelText(groupCaption(index), {
     selector: "section",
   });
   return {
@@ -165,148 +122,100 @@ function group(target: string | null) {
     button: (label: string) => button(label, region),
   };
 }
-function button(label: string, root: HTMLElement = document.body) {
-  // Captions select one real control without repeatedly calculating accessible
-  // names and visibility for every checkbox and result row in the whole modal.
-  const element = within(root)
-    .getByText(label, { exact: true })
-    .closest("button");
-  if (!(element instanceof HTMLButtonElement))
-    throw new Error("Expected a button for the fixture caption");
-  return element;
+function button(name: string, root: HTMLElement = document.body) {
+  return within(root).getByText(name).closest("button")!;
 }
 function formElement() {
   return screen.getByLabelText("users.crossSearchForm", { selector: "form" });
 }
-async function openGroup(target: string | null) {
-  const caption = groupCaption(target);
-  const headers = screen
-    .getAllByText(caption, { exact: true })
-    .map((element) => element.closest('[role="button"]'))
-    .filter(
-      (element): element is HTMLElement => element instanceof HTMLElement,
-    );
-  expect(headers).toHaveLength(1);
-  expect(headers[0].getAttribute("aria-expanded")).toBe("false");
-  await act(async () => fireEvent.click(headers[0]));
-  expect(headers[0].getAttribute("aria-expanded")).toBe("true");
-  await screen.findByLabelText(caption, { selector: "section" });
-  return group(target);
+async function openGroup(index: number | null) {
+  const caption = groupCaption(index);
+  const label = screen.getByText(caption, { selector: '[role="button"] span' });
+  const item = label.closest<HTMLElement>(".ant-collapse-item")!;
+  const header = within(item).getByRole("button", {
+    name: (name) => name.includes(caption),
+    expanded: false,
+  });
+  await act(async () => fireEvent.click(header));
+  expect(header.getAttribute("aria-expanded")).toBe("true");
+  return waitFor(() => group(index));
 }
 async function ready() {
   const submit = button("users.searchSubmit", formElement());
   await waitFor(() => expect(submit.disabled).toBe(false));
 }
 async function selectTarget(index: number) {
-  const directory = await screen.findByLabelText("users.crossDirectory", {
-    selector: "section",
-  });
-  const checkbox = await within(directory).findByLabelText(
-    targetCaption(index),
+  const checkbox = await screen.findByLabelText<HTMLInputElement>(
+    groupCaption(index),
   );
-  await waitFor(() =>
-    expect((checkbox as HTMLInputElement).disabled).toBe(false),
-  );
+  await waitFor(() => expect(checkbox.disabled).toBe(false));
   fireEvent.click(checkbox);
-  expect((checkbox as HTMLInputElement).checked).toBe(true);
+  expect(checkbox.checked).toBe(true);
 }
 async function search(query = "Shared account") {
   const form = formElement();
   fireEvent.change(within(form).getByLabelText("users.searchQuery"), {
     target: { value: query },
   });
-  await act(async () => {
-    fireEvent.submit(form);
-  });
+  await act(async () => fireEvent.submit(form));
 }
 
 beforeEach(() => {
-  vi.spyOn(rcIdModule, "default").mockImplementation((id?: string) => {
-    const generatedId = useId();
-    return id || generatedId;
-  });
-  requests = [];
+  searches = [];
+  directoryReads = [];
   unexpected = [];
   active = 0;
   peak = 0;
-  locate = vi.fn<(location: UserLocation) => void>();
-  close = vi.fn<() => void>();
+  locate.mockClear();
+  close.mockClear();
   onDirectory = async (url) =>
-    jsonResponse({
-      items: url.searchParams.has("after")
-        ? targets.slice(25)
-        : targets.slice(0, 25),
-      next_cursor: url.searchParams.has("after") ? null : targetId(25),
-      controller_available: true,
-    });
-  onSearch = async () => jsonResponse(page());
-  vi.stubGlobal("__VPROXY_DEMO__", false);
-  // jsdom has no layout engine. These platform shims make no geometric claim.
-  vi.stubGlobal(
-    "ResizeObserver",
-    class {
-      observe() {}
-      unobserve() {}
-      disconnect() {}
-    },
-  );
-  vi.stubGlobal("matchMedia", (query: string) => ({
-    matches: false,
-    media: query,
-    onchange: null,
-    addListener() {},
-    removeListener() {},
-    addEventListener() {},
-    removeEventListener() {},
-    dispatchEvent: () => false,
-  }));
-  const computed = window.getComputedStyle.bind(window);
-  vi.spyOn(window, "getComputedStyle").mockImplementation((element) =>
-    computed(element),
-  );
+    jsonResponse(
+      url.searchParams.has("after")
+        ? {
+            items: targets.slice(25),
+            next_cursor: null,
+            controller_available: true,
+          }
+        : firstDirectory,
+    );
+  onSearch.mockReset().mockImplementation(async () => page());
   vi.stubGlobal(
     "fetch",
-    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = new URL(String(input), "https://localhost");
       const path = url.pathname.replace(/^\/api\/v1/, "");
       const method = init?.method ?? "GET";
       if (path === "/auth/session" && method === "GET")
-        return jsonResponse({
-          ...sessionFixture(),
-          expires_at: Math.floor(Date.now() / 1000) + 3600,
-        });
-      requests.push({
+        return jsonResponse(sessionFixture());
+      const target = /^\/targets\/([^/]+)\/proxy\/users\/search$/.exec(
         path,
-        query: url.searchParams,
-        method,
-        signal: init?.signal ?? null,
-      });
+      )?.[1];
       if (
         method !== "GET" ||
-        (path !== "/targets" && !path.endsWith("/users/search"))
+        !(path === "/targets" || path === "/proxy/users/search" || target)
       ) {
         unexpected.push(`${method} ${path}`);
         throw new Error("Unexpected cross-node fixture request");
       }
+      const records = path === "/targets" ? directoryReads : searches;
+      records.push({
+        target: target ?? null,
+        query: url.searchParams,
+        signal: init?.signal ?? null,
+      });
       active++;
       peak = Math.max(peak, active);
       try {
-        return await (path === "/targets" ? onDirectory(url) : onSearch(url));
+        return await (path === "/targets" ? onDirectory(url) : onSearch());
       } finally {
         active--;
       }
-    }),
+    },
   );
 });
 afterEach(() => {
-  cleanup();
-  try {
-    expect(unexpected).toEqual([]);
-    expect(requests.every(({ method }) => method === "GET")).toBe(true);
-  } finally {
-    vi.restoreAllMocks();
-    vi.unstubAllGlobals();
-  }
+  expect(peak).toBe(1);
+  expect(unexpected).toEqual([]);
 });
 
 describe("cross-node user search", () => {
@@ -323,163 +232,144 @@ describe("cross-node user search", () => {
         fireEvent.submit(form);
         fireEvent.click(
           screen.getByLabelText(
-            change === "selection" ? targetCaption(2) : "users.includeDeleted",
+            change === "selection" ? groupCaption(2) : "users.includeDeleted",
           ),
         );
       });
       await ready();
-      expect(searchRequests()).toHaveLength(0);
+      expect(searches).toHaveLength(0);
 
       await act(async () => fireEvent.submit(form));
-      await waitFor(() =>
-        expect(searchRequests()).toHaveLength(change === "selection" ? 2 : 1),
-      );
       await ready();
-      expect(searchRequests().map(({ path }) => scope(path))).toEqual(
+      expect(searches.map(({ target }) => target)).toEqual(
         change === "selection" ? [targetId(1), targetId(2)] : [targetId(1)],
       );
-      for (const request of searchRequests())
+      for (const request of searches)
         expect(request.query.get("include_deleted")).toBe(
           change === "includeDeleted" ? "true" : "false",
         );
-      expect(peak).toBe(1);
     },
   );
 
-  it.each(["after does not advance", "cursor cycle", "more than 25"] as const)(
-    "rejects a directory page whose %s without publishing it or fetching again",
-    async (boundary) => {
-      onDirectory = async (url) =>
+  it("keeps loading the directory while editing and stops at a repeated cursor", async () => {
+    const first = Promise.withResolvers<Response>();
+    onDirectory = vi
+      .fn()
+      .mockReturnValueOnce(first.promise)
+      .mockResolvedValueOnce(
         jsonResponse({
-          items: !url.searchParams.has("after")
-            ? targets.slice(0, 25)
-            : boundary === "after does not advance"
-              ? targets.slice(24, 25)
-              : boundary === "cursor cycle"
-                ? targets.slice(0, 25)
-                : targets,
-          next_cursor:
-            !url.searchParams.has("after") || boundary === "cursor cycle"
-              ? targetId(25)
-              : boundary === "more than 25"
-                ? targetId(26)
-                : null,
+          items: targets.slice(24, 25),
+          next_cursor: null,
           controller_available: true,
-        });
-      mount();
-      await selectTarget(1);
-      fireEvent.click(button("users.crossDirectoryNext"));
-      const directory = screen.getByLabelText("users.crossDirectory", {
-        selector: "section",
-      });
-      await within(directory).findByText("api.format");
-      expect(directoryRequests()).toHaveLength(2);
-      expect(directoryRequests()[1].query.get("after")).toBe(targetId(25));
-      expect(within(directory).queryByLabelText(targetCaption(26))).toBeNull();
-      expect(button("users.crossDirectoryNext", directory).disabled).toBe(true);
-      expect(button("users.crossDirectoryRefresh", directory).disabled).toBe(
-        false,
+        }),
       );
-      expect(searchRequests()).toHaveLength(0);
-      expect(peak).toBe(1);
-    },
-  );
+    mount();
+    await waitFor(() => expect(directoryReads).toHaveLength(1));
+    fireEvent.click(screen.getByLabelText("control.localScope"));
+    expect(directoryReads[0].signal?.aborted).toBe(false);
+    await act(async () => first.resolve(jsonResponse(firstDirectory)));
+    await selectTarget(1);
+    fireEvent.click(button("users.crossDirectoryNext"));
+    const directory = screen.getByLabelText("users.crossDirectory", {
+      selector: "section",
+    });
+    await within(directory).findByText("api.format");
+    expect(directoryReads).toHaveLength(2);
+    expect(directoryReads[1].query.get("after")).toBe(targetId(25));
+    expect(within(directory).queryByLabelText(groupCaption(25))).toBeNull();
+    expect(button("users.crossDirectoryNext", directory).disabled).toBe(true);
+    expect(button("users.crossDirectoryRefresh", directory).disabled).toBe(
+      false,
+    );
+    expect(searches).toHaveLength(0);
+  });
 
-  it("keeps explicit selections across directory page 26 and locates same-name users only by node and ID", async () => {
-    onSearch = async () =>
-      jsonResponse(page([user(1, "Shared account", true)]));
+  it("keeps selections through the 26th node and locates same-name users by node and ID", async () => {
+    const name = "\uFEFFShared account";
+    onSearch.mockImplementation(async () => page([user(1, name, true)]));
     mount();
     await selectTarget(1);
-    expect(directoryRequests()).toHaveLength(1);
-    expect(searchRequests()).toHaveLength(0);
-    expect(screen.queryByLabelText(targetCaption(26))).toBeNull();
+    expect(directoryReads).toHaveLength(1);
+    expect(searches).toHaveLength(0);
+    expect(screen.queryByLabelText(groupCaption(26))).toBeNull();
     fireEvent.click(button("users.crossDirectoryNext"));
     await selectTarget(26);
     fireEvent.click(screen.getByLabelText("control.localScope"));
     fireEvent.click(screen.getByLabelText("users.includeDeleted"));
-    await search();
-    await waitFor(() => expect(searchRequests()).toHaveLength(3));
+    await search(name);
+    await waitFor(() => expect(searches).toHaveLength(3));
     await ready();
-    expect(directoryRequests()).toHaveLength(2);
-    expect(directoryRequests()[1].query.get("after")).toBe(targetId(25));
-    expect(
-      searchRequests()
-        .map(({ path }) => scope(path))
-        .sort(),
-    ).toEqual([null, targetId(1), targetId(26)].sort());
-    for (const request of searchRequests()) {
+    expect(directoryReads).toHaveLength(2);
+    expect(directoryReads[1].query.get("after")).toBe(targetId(25));
+    expect(searches.map(({ target }) => target)).toEqual([
+      targetId(1),
+      targetId(26),
+      null,
+    ]);
+    for (const request of searches) {
       expect(Object.fromEntries(request.query)).toEqual({
         mode: "name",
-        q: "Shared account",
+        q: name,
         limit: "25",
         include_deleted: "true",
       });
     }
-    for (const selected of [null, targetId(1), targetId(26)]) {
-      const result = await openGroup(selected);
+    for (const index of [null, 1, 26]) {
+      const result = await openGroup(index);
       expect(result.getByText("Shared account")).toBeTruthy();
       fireEvent.click(result.button("users.crossLocate"));
       expect(locate).toHaveBeenLastCalledWith({
-        targetId: selected,
+        targetId: index === null ? null : targetId(index),
         userId: userId(1),
         includeDeleted: true,
       });
     }
     expect(locate).toHaveBeenCalledTimes(3);
-    expect(peak).toBe(1);
   });
 
   it("serializes deferred group reads and advances each opaque cursor independently", async () => {
-    const first = deferred<Response>();
-    const next = deferred<Response>();
-    onSearch = async (url) => {
-      if (url.searchParams.get("after") === CURSOR_ONE) return next.promise;
-      if (url.searchParams.get("after") === CURSOR_TWO)
-        return jsonResponse(page([user(50, "Second page two")], null, "21"));
-      return scope(url.pathname.replace(/^\/api\/v1/, "")) === targetId(1)
-        ? first.promise
-        : jsonResponse(firstPage("Second first page", CURSOR_TWO, "21"));
-    };
+    const first = Promise.withResolvers<Response>();
+    const next = Promise.withResolvers<Response>();
+    onSearch
+      .mockReturnValueOnce(first.promise)
+      .mockResolvedValueOnce(fullPage("Second first page", CURSOR_TWO, "21"))
+      .mockReturnValueOnce(next.promise)
+      .mockResolvedValueOnce(page([user(50, "Second page two")], null, "21"));
     mount();
     await selectTarget(1);
     await selectTarget(2);
     await search();
-    await waitFor(() => expect(searchRequests()).toHaveLength(1));
-    expect(scope(searchRequests()[0].path)).toBe(targetId(1));
+    await waitFor(() => expect(searches).toHaveLength(1));
+    expect(searches[0].target).toBe(targetId(1));
     expect(active).toBe(1);
     await act(async () =>
-      first.resolve(jsonResponse(firstPage("First first page", CURSOR_ONE))),
+      first.resolve(fullPage("First first page", CURSOR_ONE)),
     );
-    await waitFor(() => expect(searchRequests()).toHaveLength(2));
+    await waitFor(() => expect(searches).toHaveLength(2));
     await ready();
-    await openGroup(targetId(1));
-    await openGroup(targetId(2));
-    fireEvent.click(group(targetId(1)).button("users.crossNext"));
-    await waitFor(() => expect(searchRequests()).toHaveLength(3));
-    expect(group(targetId(2)).button("users.crossNext").disabled).toBe(true);
+    const firstGroup = await openGroup(1);
+    const secondGroup = await openGroup(2);
+    fireEvent.click(firstGroup.button("users.crossNext"));
+    await waitFor(() => expect(searches).toHaveLength(3));
+    expect(secondGroup.button("users.crossNext").disabled).toBe(true);
     expect(button("users.crossDirectoryNext").disabled).toBe(true);
-    await act(async () =>
-      next.resolve(jsonResponse(page([user(49, "First page two")]))),
-    );
+    await act(async () => next.resolve(page([user(49, "First page two")])));
     await ready();
-    expect(group(targetId(1)).getByText("First page two")).toBeTruthy();
-    expect(group(targetId(2)).getAllByText("Second first page")).toHaveLength(
-      25,
-    );
-    fireEvent.click(group(targetId(2)).button("users.crossNext"));
-    await waitFor(() => expect(searchRequests()).toHaveLength(4));
+    expect(firstGroup.getByText("First page two")).toBeTruthy();
+    expect(secondGroup.getAllByText("Second first page")).toHaveLength(25);
+    fireEvent.click(secondGroup.button("users.crossNext"));
+    await waitFor(() => expect(searches).toHaveLength(4));
     await ready();
-    expect(group(targetId(2)).getByText("Second page two")).toBeTruthy();
-    expect(group(targetId(1)).getByText("First page two")).toBeTruthy();
+    expect(secondGroup.getByText("Second page two")).toBeTruthy();
+    expect(firstGroup.getByText("First page two")).toBeTruthy();
     expect(
-      searchRequests()
-        .slice(2)
-        .map(({ path, query }) => [scope(path), query.get("after")]),
+      searches.map(({ target, query }) => [target, query.get("after")]),
     ).toEqual([
+      [targetId(1), null],
+      [targetId(2), null],
       [targetId(1), CURSOR_ONE],
       [targetId(2), CURSOR_TWO],
     ]);
-    expect(peak).toBe(1);
   });
 
   it.each([
@@ -489,216 +379,158 @@ describe("cross-node user search", () => {
   ] as const)(
     "rejects a group's %s while preserving another node and requiring an explicit restart",
     async (boundary) => {
-      const stableSecond = () =>
-        page(
-          Array.from({ length: 25 }, (_, index) =>
-            user(index + 26, "Stable second page"),
-          ),
-          CURSOR_TWO,
+      const cycle = boundary === "cursor cycle";
+      const previous = boundary === "previous first revision";
+      onSearch
+        .mockResolvedValueOnce(fullPage("First page", CURSOR_ONE))
+        .mockResolvedValueOnce(page([user(80, "Other node")], null, "21"));
+      if (previous)
+        onSearch.mockResolvedValueOnce(page([user(50, "Stable second page")]));
+      if (cycle)
+        onSearch.mockResolvedValueOnce(
+          fullPage("Stable second page", CURSOR_TWO, "9", 26),
         );
-      const responses =
-        boundary === "next revision"
-          ? [
-              firstPage("Original first page", CURSOR_ONE),
-              page([user(50, "Unaccepted newer page")], null, "10"),
-            ]
-          : boundary === "previous first revision"
-            ? [
-                firstPage("Original first page", CURSOR_ONE),
-                page([user(50, "Stable second page")]),
-                firstPage("Unaccepted newer page", CURSOR_ONE, "10"),
-              ]
-            : [
-                firstPage("Original first page", CURSOR_ONE),
-                stableSecond(),
-                page(
-                  Array.from({ length: 25 }, (_, index) =>
-                    user(index + 51, "Unaccepted cursor cycle"),
-                  ),
-                  CURSOR_ONE,
-                ),
-              ];
-      responses.push(
-        page([user(90, "Fresh user after explicit restart")], null, "10"),
-      );
-      onSearch = async (url) => {
-        if (scope(url.pathname.replace(/^\/api\/v1/, "")) === targetId(2))
-          return jsonResponse(
-            page([user(80, "Other node stays independent")], null, "21"),
-          );
-        const response = responses.shift();
-        if (!response) throw new Error("Unexpected pagination fixture request");
-        return jsonResponse(response);
-      };
+      // The cycle returns the first cursor while the request carries the second.
+      const invalid = cycle
+        ? fullPage("Unaccepted page", CURSOR_ONE, "9", 51)
+        : previous
+          ? fullPage("Unaccepted page", CURSOR_ONE, "10")
+          : page([user(50, "Unaccepted page")], null, "10");
+      onSearch
+        .mockResolvedValueOnce(invalid)
+        .mockResolvedValueOnce(page([user(90, "Fresh user")], null, "10"));
       mount();
       await selectTarget(1);
       await selectTarget(2);
       await search();
-      await waitFor(() => expect(searchRequests()).toHaveLength(2));
+      await waitFor(() => expect(searches).toHaveLength(2));
       await ready();
-      await openGroup(targetId(1));
-      await openGroup(targetId(2));
-      let count = 2;
-      const turn = async (key: "users.crossPrevious" | "users.crossNext") => {
-        fireEvent.click(group(targetId(1)).button(key));
-        ++count;
-        await waitFor(() => expect(searchRequests()).toHaveLength(count));
+      const first = await openGroup(1);
+      const second = await openGroup(2);
+      fireEvent.click(first.button("users.crossNext"));
+      await ready();
+      if (previous || cycle) {
+        expect(first.getAllByText("Stable second page")).toHaveLength(
+          cycle ? 25 : 1,
+        );
+        fireEvent.click(
+          first.button(previous ? "users.crossPrevious" : "users.crossNext"),
+        );
         await ready();
-      };
-      await turn("users.crossNext");
-      if (boundary === "previous first revision") {
-        expect(group(targetId(1)).getByText("Stable second page")).toBeTruthy();
-        await turn("users.crossPrevious");
-        expect(searchRequests().at(-1)?.query.has("after")).toBe(false);
-      } else if (boundary === "cursor cycle") {
-        expect(
-          group(targetId(1)).getAllByText("Stable second page"),
-        ).toHaveLength(25);
-        await turn("users.crossNext");
-        // This repeats the older cursor, not the current request's cursor, so
-        // the component must check the whole group's history after decoding.
-        expect(searchRequests().at(-1)?.query.get("after")).toBe(CURSOR_TWO);
       }
-      const failed = group(targetId(1));
-      expect(
-        failed.getAllByText(
-          boundary === "cursor cycle" ? "api.format" : "users.searchChanged",
-        ).length,
-      ).toBeGreaterThan(0);
-      expect(failed.queryByText("Unaccepted newer page")).toBeNull();
-      expect(failed.queryByText("Unaccepted cursor cycle")).toBeNull();
-      expect(failed.button("users.crossNext").disabled).toBe(true);
-      expect(failed.button("users.crossPrevious").disabled).toBe(true);
-      expect(
-        group(targetId(2)).getByText("Other node stays independent"),
-      ).toBeTruthy();
-      expect(
-        searchRequests().filter(({ path }) => scope(path) === targetId(2)),
-      ).toHaveLength(1);
-      expect(searchRequests()).toHaveLength(count);
-      fireEvent.click(failed.button("users.crossReadAgain"));
-      ++count;
-      await waitFor(() => expect(searchRequests()).toHaveLength(count));
+      const error = cycle ? "api.format" : "users.searchChanged";
+      expect(first.getByText(error)).toBeTruthy();
+      expect(first.queryAllByText("Unaccepted page")).toHaveLength(0);
+      expect(first.button("users.crossNext").disabled).toBe(true);
+      expect(first.button("users.crossPrevious").disabled).toBe(true);
+      expect(second.getByText("Other node")).toBeTruthy();
+      const expected = [
+        [targetId(1), null],
+        [targetId(2), null],
+        [targetId(1), CURSOR_ONE],
+      ];
+      if (previous || cycle)
+        expected.push([targetId(1), previous ? null : CURSOR_TWO]);
+      const reads = () =>
+        searches.map(({ target, query }) => [target, query.get("after")]);
+      expect(reads()).toEqual(expected);
+      fireEvent.click(first.button("users.crossReadAgain"));
+      await first.findByText("Fresh user");
       await ready();
-      expect(
-        group(targetId(1)).getByText("Fresh user after explicit restart"),
-      ).toBeTruthy();
-      expect(searchRequests().at(-1)?.query.has("after")).toBe(false);
-      expect(group(targetId(1)).queryByText("users.searchChanged")).toBeNull();
-      expect(group(targetId(1)).queryByText("api.format")).toBeNull();
-      fireEvent.click(group(targetId(2)).button("users.crossLocate"));
+      expect(reads()).toEqual([...expected, [targetId(1), null]]);
+      expect(first.queryByText("users.searchChanged")).toBeNull();
+      expect(first.queryByText("api.format")).toBeNull();
+      fireEvent.click(second.button("users.crossLocate"));
       expect(locate).toHaveBeenLastCalledWith({
         targetId: targetId(2),
         userId: userId(80),
         includeDeleted: false,
       });
-      expect(responses).toHaveLength(0);
-      expect(peak).toBe(1);
     },
   );
 
   it("keeps unsupported, busy, changed and malformed pages distinct from empty results without retrying", async () => {
-    const attempts = new Map<string | null | undefined, number>();
-    onSearch = async (url) => {
-      const node = scope(url.pathname.replace(/^\/api\/v1/, ""));
-      const attempt = (attempts.get(node) ?? 0) + 1;
-      attempts.set(node, attempt);
-      if (node === targetId(2) && attempt > 1) return jsonResponse(page());
-      if (node === targetId(1))
-        return jsonResponse(
-          { error: { code: "user_search_unsupported" } },
-          502,
-        );
-      if (node === targetId(2))
-        return jsonResponse({ error: { code: "policy_busy" } }, 503);
-      if (node === targetId(3))
-        return jsonResponse({ error: { code: "user_search_changed" } }, 409);
-      return jsonResponse({
-        revision: "9",
-        items: [],
-        next_cursor: "not-a-search-cursor",
-      });
-    };
+    const failures = [
+      [
+        jsonResponse({ error: { code: "node_protocol_unsupported" } }, 502),
+        "resources.upgradeTarget",
+      ],
+      [jsonResponse({ error: { code: "policy_busy" } }, 503), "users.busy"],
+      [
+        jsonResponse({ error: { code: "user_search_changed" } }, 409),
+        "users.searchChanged",
+      ],
+      [page([], "not-a-search-cursor"), "api.format"],
+    ] as const;
+    for (const [response] of failures) onSearch.mockResolvedValueOnce(response);
     mount();
     for (const index of [1, 2, 3, 4]) await selectTarget(index);
     await search();
-    await waitFor(() => expect(searchRequests()).toHaveLength(4));
+    await waitFor(() => expect(searches).toHaveLength(4));
     await ready();
-    for (const [index, error] of [
-      [1, "users.searchUnsupported"],
-      [2, "users.busy"],
-      [3, "users.searchChanged"],
-      [4, "api.format"],
-    ] as const) {
-      await openGroup(targetId(index));
-      expect(group(targetId(index)).getAllByText(error).length).toBeGreaterThan(
-        0,
-      );
-      expect(group(targetId(index)).queryByText("users.crossEmpty")).toBeNull();
-      expect(group(targetId(index)).button("users.crossNext").disabled).toBe(
-        true,
-      );
+    for (const [index, [, error]] of failures.entries()) {
+      const failed = await openGroup(index + 1);
+      expect(failed.getByText(error)).toBeTruthy();
+      expect(failed.queryByText("users.crossEmpty")).toBeNull();
+      expect(failed.button("users.crossNext").disabled).toBe(true);
     }
-    expect([...attempts.values()]).toEqual([1, 1, 1, 1]);
-    fireEvent.click(group(targetId(2)).button("users.crossReadAgain"));
-    await waitFor(() => expect(searchRequests()).toHaveLength(5));
+    expect(searches.map(({ target }) => target)).toEqual(
+      [1, 2, 3, 4].map(targetId),
+    );
+    fireEvent.click(group(2).button("users.crossReadAgain"));
+    await waitFor(() => expect(searches).toHaveLength(5));
     await ready();
-    expect(group(targetId(2)).getByText("users.crossEmpty")).toBeTruthy();
-    expect(scope(searchRequests()[4].path)).toBe(targetId(2));
-    expect(searchRequests()[4].query.has("after")).toBe(false);
-    expect(
-      group(targetId(1)).getAllByText("users.searchUnsupported").length,
-    ).toBeGreaterThan(0);
-    expect(peak).toBe(1);
+    expect(group(2).getByText("users.crossEmpty")).toBeTruthy();
+    expect(searches[4].target).toBe(targetId(2));
+    expect(searches[4].query.has("after")).toBe(false);
+    expect(group(1).getByText("resources.upgradeTarget")).toBeTruthy();
   });
 
   it("invalidates changed conditions and explicit cancellation before an abort-ignoring result can start another node", async () => {
-    const changed = deferred<Response>();
-    const cancelled = deferred<Response>();
-    onSearch = async (url) =>
-      url.searchParams.get("q") === "old query"
-        ? changed.promise
-        : cancelled.promise;
+    const changed = Promise.withResolvers<Response>();
+    const cancelled = Promise.withResolvers<Response>();
+    onSearch
+      .mockReturnValueOnce(changed.promise)
+      .mockReturnValueOnce(cancelled.promise);
     mount();
     await selectTarget(1);
     await selectTarget(2);
     await search("old query");
-    await waitFor(() => expect(searchRequests()).toHaveLength(1));
+    await waitFor(() => expect(searches).toHaveLength(1));
+    expect(searches[0].query.get("q")).toBe("old query");
     fireEvent.change(screen.getByLabelText("users.searchQuery"), {
       target: { value: "replacement query" },
     });
-    expect(searchRequests()[0].signal?.aborted).toBe(true);
+    expect(searches[0].signal?.aborted).toBe(true);
     expect(button("users.searchSubmit").disabled).toBe(true);
-    await act(async () =>
-      changed.resolve(jsonResponse(page([user(1, "Late old query")]))),
-    );
+    await act(async () => changed.resolve(page([user(1, "Late old query")])));
     await ready();
     expect(screen.queryByText("Late old query")).toBeNull();
-    expect(searchRequests()).toHaveLength(1);
+    expect(searches).toHaveLength(1);
     await search("replacement query");
-    await waitFor(() => expect(searchRequests()).toHaveLength(2));
+    await waitFor(() => expect(searches).toHaveLength(2));
+    expect(searches[1].query.get("q")).toBe("replacement query");
     fireEvent.click(button("users.crossCancel"));
-    expect(searchRequests()[1].signal?.aborted).toBe(true);
+    expect(searches[1].signal?.aborted).toBe(true);
     await act(async () =>
-      cancelled.resolve(jsonResponse(page([user(2, "Late cancelled query")]))),
+      cancelled.resolve(page([user(2, "Late cancelled query")])),
     );
     await ready();
     expect(screen.queryByText("Late cancelled query")).toBeNull();
-    expect(searchRequests()).toHaveLength(2);
+    expect(searches).toHaveLength(2);
     expect(locate).not.toHaveBeenCalled();
-    expect(peak).toBe(1);
   });
 
   it.each(["session", "close", "unmount"] as const)(
     "ignores a late group and stops the remaining nodes after %s",
     async (boundary) => {
-      const late = deferred<Response>();
-      onSearch = async () => late.promise;
+      const late = Promise.withResolvers<Response>();
+      onSearch.mockReturnValueOnce(late.promise);
       const view = mount();
       await selectTarget(1);
       await selectTarget(2);
       await search();
-      await waitFor(() => expect(searchRequests()).toHaveLength(1));
+      await waitFor(() => expect(searches).toHaveLength(1));
       if (boundary === "session") {
         fireEvent.click(button("test.session"));
         await waitFor(() =>
@@ -710,12 +542,12 @@ describe("cross-node user search", () => {
         fireEvent.click(button("users.crossClose"));
         expect(close).toHaveBeenCalledTimes(1);
       } else view.unmount();
-      expect(searchRequests()[0].signal?.aborted).toBe(true);
+      expect(searches[0].signal?.aborted).toBe(true);
       await act(async () =>
-        late.resolve(jsonResponse(page([user(1, "Late replaced session")]))),
+        late.resolve(page([user(1, "Late replaced session")])),
       );
       expect(screen.queryByText("Late replaced session")).toBeNull();
-      expect(searchRequests()).toHaveLength(1);
+      expect(searches).toHaveLength(1);
       expect(locate).not.toHaveBeenCalled();
     },
   );

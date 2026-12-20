@@ -1,18 +1,14 @@
 export default {
+  "resources.remoteScope": "Resources on the selected node",
   "menu.resources": "IP resources",
   "resources.title": "IP resources",
   "resources.description":
     "Manage the selected node’s finite egress inventory and shared pools.",
   "resources.localOnly": "Local node only",
-  "resources.remoteScope": "Selected target’s resources",
-  "resources.remoteScopeHint":
-    "Enrollment is not control authorization. The child must explicitly grant this controller ownership. Unsupported or failed reads never fall back to this machine.",
   "resources.remoteWriteHint":
-    "Writes require IPAM v2, the child’s current owner grant, an active target and no unresolved command. Refresh the policy after reviewing its receipt.",
-  "resources.remoteIntentHint":
-    "A saved intent may still execute. Do not repeat a creation with a new command. Inspect the durable ticket and refresh current policy; resource IDs can be recovered from the ticket, but historical entities are not reconstructed.",
+    "Enable the target and check that it has granted management access to this node.",
   "resources.upgradeTarget":
-    "This target does not support IPAM v2. Upgrade it before using these controls; the page stays read-only and never falls back to local resources.",
+    "This node does not support the current management API.",
   "resources.inventoryHint":
     "Registration does not configure interfaces or routes, prove address ownership, or assert health. The concrete source address must already be usable on this node.",
   "resources.prefixes": "Prefixes",
@@ -27,8 +23,6 @@ export default {
     "Address read cancelled. No current record is shown.",
   "resources.lookupTargetFailed":
     "The selected node could not be verified. No address was read.",
-  "resources.lookupUnsupported":
-    "This node does not support address lookup by ID.",
   "resources.lookupNotFound":
     "No address record was returned for this ID on the selected node.",
   "resources.lookupFailed":
@@ -102,8 +96,6 @@ export default {
     "Legacy/default routing is disabled and no address or pool is granted. This denies all new routing for this user. Existing flows continue with their original source.",
   "resources.permissionUnknown":
     "Routing permission is unknown. Refresh successfully before editing; no compatibility grant is assumed.",
-  "resources.remoteUnsupported":
-    "IP resource permissions are local-only in C3 v1. Manage them on the target node itself.",
   "resources.observations": "Health observations",
   "resources.observationHint":
     "Success belongs only to the listed bind or numeric TCP target. Bind-only checks do not establish public Internet, UDP, QUIC or prefix health. Missing and expired observations remain unknown; these checks do not change routing policy.",
@@ -167,27 +159,4 @@ export default {
   "resources.failed": "Check failed",
   "resources.family_mismatch": "Address family mismatch",
   "resources.cancelled": "Check cancelled",
-  "resources.changePending": "Submitting resource change",
-  "resources.changePendingHint":
-    "Waiting for a reply. Leaving the page or checking the session cannot undo a saved change.",
-  "resources.changeWaitingHint":
-    "The task was accepted. Review the original task and current resources before starting another change.",
-  "resources.changeRejectedHint":
-    "The request was rejected before the write. Read the current state before starting a new change.",
-  "resources.changeObservationHint":
-    "This is the current state, not automatic confirmation or a replay of the old request. A matching name does not identify the result of a creation.",
-  "resources.changeNotReady":
-    "The current state does not yet allow a new change.",
-  "resources.changeTicketChanged":
-    "The current task differs from the retained task. It cannot confirm the earlier result.",
-  "resources.readChangeState": "Read current resource state",
-  "resources.changeNewResource": "New resource; ID not confirmed",
-  "resources.changeMemberId": "Member address ID",
-  "resources.changeMemoryHint":
-    "This browser keeps a non-secret review note. It cannot restore a lost reply, password or permission to replay the request.",
-  "resources.changeRestored": "Resource change needs review",
-  "resources.changeRestoredHint":
-    "A browser note was restored. Read the current state before starting a new change. Its task ID is only a hint and cannot enable retry or cancellation.",
-  "resources.changeCapacity":
-    "Too many nodes have changes awaiting review. Review the existing changes before starting another.",
 };

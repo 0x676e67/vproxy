@@ -2,7 +2,7 @@
 //!
 //! The database is durable node state, not a cache: an unreadable or partially
 //! initialized file must never cause this module to generate a replacement node
-//! identity. Schema migration is explicit; proxy policy writes belong to the
+//! identity. Only the current schema is accepted. Policy writes belong to the
 //! live management coordinator, while peer authorization is rechecked per request.
 
 pub(super) mod administrators;
@@ -18,43 +18,45 @@ pub(super) mod endpoints;
 pub(super) mod notifications;
 pub(super) mod operations;
 mod peers;
-pub(super) mod presets;
+mod policy;
+mod presets;
 pub(super) mod proxy_service;
 pub(super) mod recovery;
 pub(super) mod remote_traffic;
 pub(super) mod routing;
 pub(super) mod secrets;
-mod source;
 pub(super) mod targets;
 pub(super) mod traffic;
 mod users;
 pub(super) mod witness;
 
+use crate::access::Name;
+use crate::manage::{AdminId, NodeId, views::Page};
 pub(super) use administrators::reset_password;
 pub(super) use author::{Guard, UpdateGuard, lock, update_lock};
-pub(super) use backup::{BackupManifest, create_backup, create_identity_snapshot, verify_backup};
-pub(super) use control::endpoints as endpoint_control;
-pub(super) use control::{
-    Command, CommandOutcome, ControlError, ControlIntent, Ownership, PresetKind, PresetReceipt,
-    Receipt, ReceiptStatus, RemoteAuthorization, RoutingKind, RoutingReceipt,
-    apply_command_with_admission, mark_command_applied, ownership, receipt, remote_authorized,
-    remote_list_credentials, remote_list_users, remote_policy_status, remote_presets_data,
-    remote_routing_data, remote_search_users, set_owner, set_owner_offline,
+pub(super) use backup::{
+    BackupImage, BackupManifest, MANIFEST_NAME, create_backup, create_identity_snapshot,
+    verify_backup,
 };
-pub(super) use routing::routing_data;
+pub(super) use content::encode_sha256;
+pub(super) use control::{
+    ControlError, Ownership, RemoteAuthorization, ownership, remote_authorized, remote_endpoints,
+    set_owner, set_owner_offline,
+};
+pub(super) use policy::{
+    Catalog, Committed, PageRequest, PolicyEdit, Writer, apply_policy, load_runtime, record_applied,
+};
+pub(super) use routing::{RoutingMutation, routing_data};
 
 pub(super) use peers::{
-    PeerAuthorization, PeerSummary, authorize_peer, list_peers, migrate, register_peer,
-    revoke_certificate, set_peer_active,
+    PeerSummary, authorize_peer, list_peers, register_peer, revoke_certificate, set_peer_active,
 };
-pub(super) use users::{
-    ChangeResult, CredentialView, MaintenanceMutation, Page, PolicyChange, PolicyStatus,
-    PresetMutation, UserMutation, UserView, apply_policy, apply_policy_asserted, list_credentials,
-    list_users, load_policy, policy_status, record_applied, search_users,
-};
+pub(super) use users::{CredentialChange, CredentialUpdate, UserChange, policy_status};
+#[cfg(test)]
+pub(super) use users::{fixture_identity, load_policy};
 
 use std::{
-    fs::{self, DirBuilder, OpenOptions},
+    fs::{self, DirBuilder},
     io,
     path::Path,
     time::Duration,
@@ -64,38 +66,39 @@ use argon2::{
     Argon2, Params, PasswordVerifier,
     password_hash::{self, phc::PasswordHash},
 };
-use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, TransactionBehavior, params};
 use zeroize::Zeroizing;
 
 const DATABASE_NAME: &str = "management.sqlite3";
 // SQLite reserves application_id for distinguishing unrelated file formats.
 // The big-endian ASCII namespace "VPXY" is independent of the schema version.
 const APPLICATION_ID: i32 = i32::from_be_bytes(*b"VPXY");
-pub(super) const SCHEMA_VERSION: u32 = 29;
+pub(super) const SCHEMA_VERSION: u32 = 31;
 const BUSY_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Non-secret, locally observed facts for offline initialization and inspection.
 ///
 /// This deliberately omits administrator identities and password hashes, so a
 /// caller can display status without accidentally disclosing credential data.
-pub(super) struct Overview {
+pub struct Overview {
     /// Persistent, random node identifier; changing the display name does not change it.
-    pub(super) node_id: String,
+    pub(super) node_id: NodeId,
     /// User-selected local display name, not an authentication or routing identity.
-    pub(super) name: String,
+    pub(super) name: Name,
     /// Number of stored management administrators, checked before narrowing to `u32`.
     pub(super) administrator_count: u32,
     /// Validated storage schema version; unknown versions are not opened for writes.
     pub(super) schema_version: u32,
     /// SQLite library version used by this process, not the file's schema version.
-    pub(super) sqlite_version: String,
+    pub(super) sqlite_version: &'static str,
+    // Validated in this snapshot. A write must also require the Ready phase.
+    pub(super) recovery: Option<recovery::Record>,
 }
 
 /// Authenticated management identity; never a proxy user or a password container.
 pub(super) struct Administrator {
     /// Stable random identity used for session ownership rather than display text.
-    pub(super) id: String,
+    pub(super) id: AdminId,
     /// Login name for presentation after successful authentication.
     pub(super) username: String,
 }
@@ -113,34 +116,25 @@ pub(super) fn authenticate(
     password: &[u8],
     dummy_phc: &str,
 ) -> io::Result<Option<Administrator>> {
-    validate_directory(directory)?;
-    let path = directory.join(DATABASE_NAME);
-    validate_database(&path)?;
-    let mut connection = open(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    configure(&connection)?;
-    let transaction = connection
-        .transaction()
-        .map_err(|error| sqlite_error("cannot begin management credential inspection", error))?;
-    read_overview(&transaction)?;
-    let record = transaction
-        .query_row(
-            "SELECT id, username, password_hash FROM administrators WHERE username = ?1",
-            [username],
-            |row| {
-                Ok((
-                    Administrator {
-                        id: row.get(0)?,
-                        username: row.get(1)?,
-                    },
-                    Zeroizing::new(row.get::<_, String>(2)?),
-                ))
-            },
-        )
-        .optional()
-        .map_err(|error| sqlite_error("cannot read management credential", error))?;
-    transaction
-        .commit()
-        .map_err(|error| sqlite_error("cannot complete management credential inspection", error))?;
+    let record = read_snapshot(directory, |transaction| {
+        read_overview(transaction)?;
+        transaction
+            .query_row(
+                "SELECT id, username, password_hash FROM administrators WHERE username = ?1",
+                [username],
+                |row| {
+                    Ok((
+                        Administrator {
+                            id: row.get(0)?,
+                            username: row.get(1)?,
+                        },
+                        Zeroizing::new(row.get::<_, String>(2)?),
+                    ))
+                },
+            )
+            .optional()
+            .map_err(|error| sqlite_error("cannot read management credential", error))
+    })?;
     let phc = record.as_ref().map_or(dummy_phc, |(_, hash)| hash.as_str());
     if verify_password(phc, password)? {
         Ok(record.map(|(administrator, _)| administrator))
@@ -194,13 +188,11 @@ fn verify_password(phc: &str, password: &[u8]) -> io::Result<bool> {
 /// created files in place for diagnosis, including a failed first transaction.
 pub(super) fn initialize(
     directory: &Path,
-    name: &str,
+    name: &Name,
     administrator: &str,
     password_hash: &str,
 ) -> io::Result<Overview> {
-    initialize_with(directory, name, administrator, password_hash, |_, _, _| {
-        Ok(())
-    })
+    initialize_with(directory, name, administrator, password_hash, |_| Ok(()))
 }
 
 /// Share the exclusively claimed fresh database transaction with offline restore.
@@ -208,13 +200,13 @@ pub(super) fn initialize(
 /// native/recovery state or identity becomes visible to another connection.
 fn initialize_with(
     directory: &Path,
-    name: &str,
+    name: &Name,
     administrator: &str,
     password_hash: &str,
-    before_commit: impl FnOnce(&Connection, &str, &str) -> io::Result<()>,
+    before_commit: impl FnOnce(&rusqlite::Transaction<'_>) -> io::Result<()>,
 ) -> io::Result<Overview> {
     prepare_directory(directory)?;
-    reject_snapshot_directory(directory)?;
+    reject_archive_directory(directory)?;
     let _guard = lock(directory)?;
     let _update = update_lock(directory)?;
     let path = directory.join(DATABASE_NAME);
@@ -226,16 +218,7 @@ fn initialize_with(
             "management database already exists; initialization never replaces it",
         ));
     }
-    reject_orphan_sidecars(directory)?;
-
-    let mut options = OpenOptions::new();
-    options.read(true).write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-    }
-    let database_file = options.open(&path)?;
+    let database_file = create_database_file(&path)?;
     // No CREATE flag here: SQLite must use the file claimed exclusively above,
     // and NOFOLLOW rejects a substituted symlink rather than following it.
     let mut connection = open(&path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
@@ -250,8 +233,8 @@ fn initialize_with(
         .pragma_update(None, "synchronous", "FULL")
         .map_err(|error| sqlite_error("cannot configure management durability", error))?;
 
-    let node_id = random_id()?;
-    let administrator_id = random_id()?;
+    let node_id = NodeId::random()?;
+    let administrator_id = AdminId::random()?;
     let transaction = connection
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|error| sqlite_error("cannot begin management initialization", error))?;
@@ -260,7 +243,8 @@ fn initialize_with(
             "CREATE TABLE node_identity (
                 singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
                 node_id TEXT NOT NULL UNIQUE CHECK (length(node_id) = 22),
-                name TEXT NOT NULL CHECK (length(name) > 0)
+                name TEXT NOT NULL CHECK (length(name) > 0),
+                recovery TEXT NOT NULL DEFAULT 'null' CHECK (length(recovery)<=1024 AND json_valid(recovery))
              ) STRICT;
              CREATE TABLE administrators (
                 id TEXT PRIMARY KEY NOT NULL CHECK (length(id) = 22),
@@ -272,32 +256,21 @@ fn initialize_with(
     peers::create_schema(&transaction)?;
     users::create_schema(&transaction)?;
     control::create_schema(&transaction)?;
+    targets::create_schema(&transaction)?;
     routing::create_schema(&transaction)?;
-    control::upgrade_schema(&transaction)?;
     traffic::create_schema(&transaction)?;
     remote_traffic::create_schema(&transaction)?;
     presets::create_schema(&transaction)?;
-    control::upgrade_presets(&transaction)?;
-    targets::upgrade_metadata(&transaction)?;
     administrators::create_schema(&transaction)?;
-    administrators::upgrade_schema(&transaction)?;
-    control::upgrade_owner_audit(&transaction)?;
-    recovery::create_schema(&transaction)?;
     endpoints::create_schema(&transaction)?;
-    control::upgrade_endpoints(&transaction)?;
     automation::create_schema(&transaction)?;
     operations::create_schema(&transaction)?;
-    users::upgrade_operation_audit(&transaction)?;
-    admission::create_schema(&transaction)?;
-    targets::history::create_schema(&transaction)?;
+    policy::create_schema(&transaction)?;
     alerts::history::create_schema(&transaction)?;
     notifications::create_schema(&transaction)?;
     witness::create_schema(&transaction)?;
-    source::create_schema(&transaction)?;
     proxy_service::create_schema(&transaction)?;
     secrets::create_schema(&transaction)?;
-    traffic::upgrade_protocols(&transaction)?;
-    remote_traffic::upgrade_protocols(&transaction)?;
     transaction
         .execute(
             "INSERT INTO node_identity (singleton, node_id, name) VALUES (1, ?1, ?2)",
@@ -316,7 +289,7 @@ fn initialize_with(
     transaction
         .pragma_update(None, "user_version", SCHEMA_VERSION)
         .map_err(|error| sqlite_error("cannot version management schema", error))?;
-    before_commit(&transaction, &node_id, &administrator_id)?;
+    before_commit(&transaction)?;
     let overview = read_overview(&transaction)?;
     transaction
         .commit()
@@ -343,22 +316,7 @@ fn initialize_with(
 /// this is not an immutable-file or forensic inspection mode. Lock waits are
 /// bounded by [`BUSY_TIMEOUT`], and no migration or repair is attempted.
 pub(super) fn inspect(directory: &Path) -> io::Result<Overview> {
-    validate_directory(directory)?;
-    let path = directory.join(DATABASE_NAME);
-    validate_database(&path)?;
-    let mut connection = open(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    configure(&connection)?;
-    connection
-        .pragma_update(None, "query_only", true)
-        .map_err(|error| sqlite_error("cannot configure read-only management inspection", error))?;
-    let transaction = connection
-        .transaction()
-        .map_err(|error| sqlite_error("cannot begin management inspection", error))?;
-    let overview = read_overview(&transaction)?;
-    transaction
-        .commit()
-        .map_err(|error| sqlite_error("cannot complete management inspection", error))?;
-    Ok(overview)
+    read_snapshot(directory, read_overview)
 }
 
 /// Creates private directories only when absent; never chmods user-owned paths.
@@ -447,19 +405,22 @@ fn validate_directory(directory: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// The private marker is persisted before the first database page is copied.
-/// Any existing object at this reserved leaf fences partial outputs, even when
-/// its contents or the still-incomplete SQL file cannot be decoded. Complete
-/// snapshots retain an additional SQL fence if an operator removes the marker.
-fn reject_snapshot_directory(directory: &Path) -> io::Result<()> {
-    match fs::symlink_metadata(directory.join(backup::SNAPSHOT_FILE)) {
-        Ok(_) => Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "identity snapshot is not live state; witnessed takeover or an as-new restore is required",
-        )),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error),
+/// Lock acquisition creates persistent files. Reject both an archive and its
+/// outer package first so a mistaken --data-dir cannot invalidate either.
+fn reject_archive_directory(directory: &Path) -> io::Result<()> {
+    for file in [backup::ARCHIVE_FILE, MANIFEST_NAME] {
+        match fs::symlink_metadata(directory.join(file)) {
+            Ok(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "a backup package cannot be used as a management data directory",
+                ));
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
     }
+    Ok(())
 }
 
 /// Checks existing database leaves without following symlinks or changing modes.
@@ -485,13 +446,15 @@ fn validate_database(path: &Path) -> io::Result<()> {
 }
 
 /// Never reuse sidecars of a lost database as the seed of a different identity.
-fn reject_orphan_sidecars(directory: &Path) -> io::Result<()> {
+fn reject_orphan_sidecars(path: &Path) -> io::Result<()> {
     for suffix in ["-wal", "-shm", "-journal"] {
-        match fs::symlink_metadata(directory.join(format!("{DATABASE_NAME}{suffix}"))) {
+        let mut sidecar = path.as_os_str().to_os_string();
+        sidecar.push(suffix);
+        match fs::symlink_metadata(sidecar) {
             Ok(_) => {
                 return Err(io::Error::new(
                     io::ErrorKind::AlreadyExists,
-                    "management database sidecars already exist; recover them before initialization",
+                    "standalone management database required; sidecar files already exist",
                 ));
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -501,26 +464,28 @@ fn reject_orphan_sidecars(directory: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Opens only the previously checked leaf, without URI interpretation or CREATE.
-fn open(path: &Path, access: OpenFlags) -> io::Result<Connection> {
-    if access.contains(OpenFlags::SQLITE_OPEN_READ_WRITE) {
-        source::reject_marker(
-            path.parent()
-                .ok_or_else(|| invalid_data("database parent is missing"))?,
-        )?;
+/// Use the same exclusive creation rules for initialization and backups.
+fn create_database_file(path: &Path) -> io::Result<fs::File> {
+    reject_orphan_sidecars(path)?;
+    #[cfg(windows)]
+    {
+        crate::windows_files::create_database(path)
     }
-    let connection = connect(path, access)?;
-    if access.contains(OpenFlags::SQLITE_OPEN_READ_WRITE) {
-        source::require_unprotected(&connection)?;
+    #[cfg(not(windows))]
+    {
+        let mut options = fs::OpenOptions::new();
+        options.read(true).write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        }
+        options.open(path)
     }
-    Ok(connection)
 }
 
-/// Low-level flags only. The source journal supplies its own retained author,
-/// gate, directory/recovery/schema checks. Offline backup uses this only on its
-/// private unpublished CreateNew copy to install quarantine. Ordinary callers
-/// must use open; this function alone grants no startup or write permission.
-fn connect(path: &Path, access: OpenFlags) -> io::Result<Connection> {
+/// Opens only the previously checked leaf, without URI interpretation or CREATE.
+fn open(path: &Path, access: OpenFlags) -> io::Result<Connection> {
     Connection::open_with_flags(
         path,
         access | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_NOFOLLOW,
@@ -541,95 +506,350 @@ fn configure(connection: &Connection) -> io::Result<()> {
         .map_err(|error| sqlite_error("cannot restrict management schema trust", error))
 }
 
-/// Validates the namespace, schema and required records within the caller's snapshot.
+/// Opens only validated existing storage; durability is connection-local in SQLite.
+fn open_existing(directory: &Path, writable: bool) -> io::Result<Connection> {
+    if writable {
+        reject_archive_directory(directory)?;
+    }
+    validate_directory(directory)?;
+    let path = directory.join(DATABASE_NAME);
+    validate_database(&path)?;
+    let connection = open(
+        &path,
+        if writable {
+            OpenFlags::SQLITE_OPEN_READ_WRITE
+        } else {
+            OpenFlags::SQLITE_OPEN_READ_ONLY
+        },
+    )?;
+    configure(&connection)?;
+    if writable {
+        recovery::require_writable(&connection)?;
+        connection
+            .pragma_update(None, "synchronous", "FULL")
+            .map_err(|error| {
+                sqlite_error("cannot configure management database durability", error)
+            })?;
+    } else {
+        connection
+            .pragma_update(None, "query_only", true)
+            .map_err(|error| {
+                sqlite_error(
+                    "cannot configure read-only management database access",
+                    error,
+                )
+            })?;
+    }
+    Ok(connection)
+}
+
+/// Run bounded read work in one existing-store transaction. Authorization and
+/// queried rows belong to the same snapshot; an error rolls it back on drop.
+fn read_snapshot<T>(
+    directory: &Path,
+    work: impl FnOnce(&Connection) -> io::Result<T>,
+) -> io::Result<T> {
+    let mut connection = open_existing(directory, false)?;
+    let transaction = connection
+        .transaction()
+        .map_err(|error| sqlite_error("cannot begin management snapshot", error))?;
+    let result = work(&transaction)?;
+    transaction
+        .commit()
+        .map_err(|error| sqlite_error("cannot complete management snapshot", error))?;
+    Ok(result)
+}
+
+impl UpdateGuard {
+    /// Run one immediate transaction against the locked directory. An error from
+    /// the edit rolls back its audit too. The caller keeps the guard after commit
+    /// for publication, outside the SQLite transaction.
+    fn transaction<T>(
+        &self,
+        edit: impl FnOnce(&rusqlite::Transaction<'_>) -> io::Result<T>,
+    ) -> io::Result<T> {
+        let mut connection = open_existing(self.directory(), true)?;
+        let transaction = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| sqlite_error("cannot begin management update", error))?;
+        let value = edit(&transaction)?;
+        transaction
+            .commit()
+            .map_err(|error| sqlite_error("cannot commit management update", error))?;
+        Ok(value)
+    }
+}
+
+// A current user_version alone cannot prove that required tables exist. This
+// checks the table catalog, not exact DDL or every application's row semantics.
+pub(super) const TABLES: &[&str] = &[
+    "node_identity",
+    "administrators",
+    "administrator_audit",
+    "peers",
+    "peer_certificates",
+    "peer_audit",
+    "proxy_policy_state",
+    "proxy_users",
+    "proxy_credentials",
+    "proxy_policy_audit",
+    "control_ownership",
+    "managed_targets",
+    "controller_audit",
+    "routing_prefixes",
+    "routing_addresses",
+    "routing_pools",
+    "routing_pool_members",
+    "routing_permissions",
+    "routing_exit_grants",
+    "routing_pool_grants",
+    "traffic_state",
+    "traffic_series",
+    "traffic_windows",
+    "remote_traffic_sources",
+    "user_presets",
+    "pool_presets",
+    "endpoint_state",
+    "endpoint_overrides",
+    "endpoint_audit",
+    "user_operations",
+    "automation_principals",
+    "automation_audit",
+    "alert_history_state",
+    "alert_episodes",
+    "alert_events",
+    "webhook_state",
+    "recovery_witness",
+    "proxy_service_operations",
+    "proxy_credential_secrets",
+];
+
+fn require_tables(connection: &Connection) -> io::Result<()> {
+    let mut missing: std::collections::HashSet<&str> = TABLES.iter().copied().collect();
+    let mut catalog = connection
+        .prepare("SELECT name FROM sqlite_schema WHERE type='table'")
+        .map_err(|error| sqlite_error("cannot inspect management database table catalog", error))?;
+    let mut rows = catalog
+        .query([])
+        .map_err(|error| sqlite_error("cannot read management database table catalog", error))?;
+    while let Some(row) = rows
+        .next()
+        .map_err(|error| sqlite_error("cannot read management database table", error))?
+    {
+        let table = row
+            .get_ref(0)
+            .map_err(|error| sqlite_error("cannot read management database table name", error))?
+            .as_str()
+            .map_err(|_| invalid_data("management database table name is malformed"))?;
+        missing.remove(table);
+    }
+    if !missing.is_empty() {
+        return Err(invalid_data(
+            "management database is missing a required schema table",
+        ));
+    }
+    Ok(())
+}
+
+/// Verify all installed modules at startup, on inspection and at durable
+/// management boundaries. Ordinary catalog reads only consume node metadata
+/// and the selected records in their own transaction.
 fn read_overview(connection: &Connection) -> io::Result<Overview> {
+    read_overview_as(connection, APPLICATION_ID)
+}
+
+fn read_overview_as(connection: &Connection, namespace: i32) -> io::Result<Overview> {
+    let node = read_node_as(connection, namespace)?;
+    require_tables(connection)?;
+    endpoints::read_in(connection, &node.node_id)?;
+    automation::validate_schema(connection)?;
+    policy::read_state(connection)?;
+    alerts::history::validate_schema(connection)?;
+    notifications::validate_schema(connection)?;
+    witness::validate_schema(connection)?;
+    proxy_service::validate_schema(connection)?;
+    Ok(node)
+}
+
+/// The live node identity, namespace and recovery binding are never cached.
+/// Reading a user must not load service settings or webhook configuration.
+fn read_node(connection: &Connection) -> io::Result<Overview> {
+    read_node_as(connection, APPLICATION_ID)
+}
+
+fn read_node_as(connection: &Connection, namespace: i32) -> io::Result<Overview> {
     let application_id: i32 = connection
         .pragma_query_value(None, "application_id", |row| row.get(0))
         .map_err(|error| sqlite_error("cannot read management database namespace", error))?;
-    if application_id != APPLICATION_ID {
+    if application_id != namespace {
         return Err(invalid_data("file is not a vproxy management database"));
     }
-    let schema_version: i64 = connection
+    let schema_version: u32 = connection
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .map_err(|error| sqlite_error("cannot read management schema version", error))?;
-    let schema_version = u32::try_from(schema_version)
-        .map_err(|_| invalid_data("management schema version is out of range"))?;
-    if !(1..=SCHEMA_VERSION).contains(&schema_version) {
-        return Err(invalid_data("unsupported management schema version"));
-    }
-    recovery::validate_schema(connection, schema_version)?;
-    endpoints::validate_schema(connection, schema_version)?;
-    operations::validate_schema(connection, schema_version)?;
-    automation::validate_schema(connection, schema_version)?;
-    admission::validate_schema(connection, schema_version)?;
-    targets::history::validate_schema(connection, schema_version)?;
-    alerts::history::validate_schema(connection, schema_version)?;
-    notifications::validate_schema(connection, schema_version)?;
-    witness::validate_schema(connection, schema_version)?;
-    source::validate_schema(connection, schema_version)?;
-    proxy_service::validate_schema(connection, schema_version)?;
-    secrets::validate_schema(connection, schema_version)?;
-    let identity_count: i64 = connection
-        .query_row("SELECT count(*) FROM node_identity", [], |row| row.get(0))
-        .map_err(|error| sqlite_error("cannot validate management identity", error))?;
-    if identity_count != 1 {
+    if schema_version != SCHEMA_VERSION {
         return Err(invalid_data(
-            "management database must contain exactly one node identity",
+            "unsupported management schema version; initialize a new data directory",
         ));
     }
-    let (node_id, name): (String, String) = connection
+    let (node_id, name, administrator_count, recovery): (
+        NodeId,
+        Name,
+        u32,
+        Option<recovery::Record>,
+    ) = connection
         .query_row(
-            "SELECT node_id, name FROM node_identity WHERE singleton = 1",
+            "SELECT node_id, name, (SELECT count(*) FROM administrators), recovery
+             FROM node_identity
+             WHERE singleton=1 AND (SELECT count(*) FROM node_identity)=1",
             [],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| {
+                let recovery = serde_json::from_str(read_text(row, 3, 1024)?)
+                    .map_err(|_| rusqlite::Error::InvalidQuery)?;
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, recovery))
+            },
         )
         .map_err(|error| sqlite_error("cannot read management identity", error))?;
-    if !valid_id(&node_id)
-        || name.is_empty()
-        || name.len() > 128
-        || name.trim() != name
-        || name.chars().any(char::is_control)
-    {
-        return Err(invalid_data("management node identity is malformed"));
-    }
-    let count: i64 = connection
-        .query_row("SELECT count(*) FROM administrators", [], |row| row.get(0))
-        .map_err(|error| sqlite_error("cannot count management administrators", error))?;
-    let administrator_count = u32::try_from(count)
-        .map_err(|_| invalid_data("management administrator count is out of range"))?;
     if administrator_count == 0 {
         return Err(invalid_data("management database has no administrator"));
+    }
+    if let Some(record) = &recovery {
+        record.validate(&node_id)?;
     }
     Ok(Overview {
         node_id,
         name,
         administrator_count,
         schema_version,
-        sqlite_version: rusqlite::version().to_owned(),
+        sqlite_version: rusqlite::version(),
+        recovery,
     })
 }
 
-/// Generates independent 128-bit identifiers from the operating system RNG.
-fn random_id() -> io::Result<String> {
-    let mut bytes = [0; 16];
-    getrandom::fill(&mut bytes)
-        .map_err(|_| io::Error::other("cannot obtain randomness for management identity"))?;
-    Ok(URL_SAFE_NO_PAD.encode(bytes))
+// Tests that exercise real login supply their own password verifier.
+#[cfg(test)]
+pub(super) fn fixture_node(directory: &Path) -> io::Result<NodeId> {
+    Ok(initialize(directory, &"test node".parse()?, "admin", "fixture PHC")?.node_id)
 }
 
-/// Requires the canonical no-padding encoding of exactly 128 bits.
-pub(super) fn valid_id(value: &str) -> bool {
-    if value.len() != 22 {
-        return false;
+#[cfg(test)]
+pub(super) struct TestNode {
+    pub(super) directory: std::path::PathBuf,
+    pub(super) id: NodeId,
+    pub(super) administrator: AdminId,
+}
+
+#[cfg(test)]
+impl TestNode {
+    pub(super) fn new() -> io::Result<Self> {
+        let directory =
+            std::env::temp_dir().join(format!("vproxy-test-node-{}", NodeId::random()?));
+        let id = fixture_node(&directory)?;
+        let administrator = fixture_administrator(&directory)?;
+        Ok(Self {
+            directory,
+            id,
+            administrator,
+        })
     }
-    let mut bytes = [0; 16];
-    URL_SAFE_NO_PAD
-        .decode_slice(value, &mut bytes)
-        .is_ok_and(|length| length == bytes.len())
+
+    pub(super) fn coordinator(&self) -> io::Result<std::sync::Arc<super::policy::Coordinator>> {
+        super::policy::Coordinator::new(
+            self.directory.clone(),
+            std::sync::Arc::new(lock(&self.directory)?),
+        )
+    }
+
+    fn assertion(&self) -> admission::Assertion {
+        admission::Assertion {
+            node_id: self.id.clone(),
+            epoch: crate::access::Revision::INITIAL,
+        }
+    }
+
+    pub(super) fn writer(&self) -> Writer {
+        Writer {
+            peer: None,
+            administrator: self.administrator.clone(),
+            target: self.assertion(),
+        }
+    }
+
+    fn enroll(&self, name: &str) -> io::Result<RemoteAuthorization> {
+        let cert =
+            rcgen::generate_simple_self_signed(vec![name.into()]).map_err(io::Error::other)?;
+        let leaf = cert.cert.der().as_ref();
+        register_peer(
+            &self.directory,
+            &NodeId::random()?,
+            &name.parse()?,
+            leaf,
+            name,
+            None,
+        )?;
+        authorize_peer(&self.directory, leaf)?
+            .ok_or_else(|| invalid_data("test peer not registered"))?
+            .verify(leaf.into())
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestNode {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.directory);
+    }
+}
+
+#[cfg(test)]
+pub(super) fn fixture_administrator(directory: &Path) -> io::Result<AdminId> {
+    open_existing(directory, false)?
+        .query_row("SELECT id FROM administrators", [], |row| row.get(0))
+        .map_err(|error| sqlite_error("cannot read fixture administrator", error))
 }
 
 fn invalid_data(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+const MAX_AUDIT_RECORDS: u32 = 16_384;
+
+/// All management audit tables use an INTEGER PRIMARY KEY for their sequence
+/// (policy_revision for admission), so rowid is the persisted order even across
+/// retained gaps. Callers supply a fixed schema name inside the edit transaction.
+fn prune_audit(connection: &Connection, table: &'static str) -> io::Result<()> {
+    connection
+        .execute(
+            &format!(
+                "DELETE FROM {table} WHERE rowid IN (
+                    SELECT rowid FROM {table} ORDER BY rowid DESC LIMIT -1 OFFSET ?1
+                )"
+            ),
+            [MAX_AUDIT_RECORDS],
+        )
+        .map_err(|e| sqlite_error("cannot retain bounded management audit", e))?;
+    Ok(())
+}
+
+/// SQLite bool conversion accepts any nonzero integer. Durable flags are 0 or 1.
+fn read_bool(row: &Row<'_>, column: usize) -> rusqlite::Result<bool> {
+    match row.get::<_, i64>(column)? {
+        0 => Ok(false),
+        1 => Ok(true),
+        value => Err(rusqlite::Error::IntegralValueOutOfRange(column, value)),
+    }
+}
+
+/// Borrow bounded SQL text until the caller needs to own a result.
+fn read_text<'row>(
+    row: &'row Row<'_>,
+    column: impl rusqlite::RowIndex,
+    maximum: usize,
+) -> rusqlite::Result<&'row str> {
+    let text = row.get_ref(column)?.as_str()?;
+    if text.len() > maximum {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    Ok(text)
 }
 
 /// Uses only fixed context and numeric SQLite codes, never SQL or bound secrets.

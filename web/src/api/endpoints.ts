@@ -1,21 +1,28 @@
-import { connectionHost } from "./connection";
+import {
+  connectionHost,
+  isConnectionOperation,
+  validConnectionPort,
+  validConnectionUsername,
+  type ConnectionOperation,
+} from "./connection";
+import { enums, schemas, type Schema } from "./contract";
 import { ApiError } from "./error";
-import { canonicalId, count, shape } from "./proxy";
+import { shape, validCredentialSecret } from "./proxy";
 import { validIp } from "./routing";
 import { validServerIp } from "./targets";
 
-export type EndpointProtocol = "http" | "https" | "socks5" | "masque";
-export type ListenerProtocol = EndpointProtocol | "auto";
-export interface EndpointListener {
-  protocol: ListenerProtocol;
-  bind: string;
-  public_address: string | null;
-}
-export interface EndpointCatalog {
-  node_id: string;
-  proxy_running: boolean;
+export type ListenerProtocol = Schema<"ListenerProtocol">;
+export type EndpointProtocol = Exclude<ListenerProtocol, "auto">;
+export const endpointProtocols = enums.ListenerProtocol.filter(
+  (value) => value !== "auto",
+);
+export type EndpointListener = Schema<"ProxyServiceListener">;
+export type EndpointCatalog = Pick<
+  Schema<"EndpointSettingsCatalog">,
+  "node_id" | "proxy_running"
+> & {
   listeners: EndpointListener[];
-}
+};
 export interface EndpointChoice {
   key: string;
   protocol: EndpointProtocol;
@@ -23,8 +30,6 @@ export interface EndpointChoice {
   port: number;
 }
 
-const endpointProtocols = ["http", "https", "socks5", "masque"] as const;
-const listenerProtocols = [...endpointProtocols, "auto"] as const;
 const invalid = (): never => {
   throw new ApiError("format");
 };
@@ -56,12 +61,12 @@ function address(
 ): { host: string; port: number } {
   if (
     typeof value !== "string" ||
-    value.length > 259 ||
+    value.length > schemas.PublicAddress.maxLength ||
     /[^\x21-\x7e]/.test(value)
   )
     return invalid();
-  const match = /^(?:\[([^\[\]]+)\]|([^:]+)):([1-9][0-9]{0,4})$/.exec(value);
-  if (!match || Number(match[3]) > 65535) return invalid();
+  const match = /^(?:\[([^\[\]]+)\]|([^:]+)):(.+)$/.exec(value);
+  if (!match || !validConnectionPort(match[3])) return invalid();
   const host = match[1] ?? match[2];
   // Brackets are only valid for IPv6; unbracketed IPv6 cannot match above.
   if (match[1] !== undefined ? !host.includes(":") : /[\[\]]/.test(host))
@@ -82,6 +87,11 @@ function address(
   return { host: bind ? host : publicHost(host), port: Number(match[3]) };
 }
 
+/** Binding syntax permits unspecified addresses and interface scopes. */
+export function listenerBinding(value: unknown) {
+  return address(value, true);
+}
+
 /** Decode a declared client authority for editing, never infer it from a bind
  * address. The same admission rules protect the existing URL-only catalog. */
 export function publicEndpointAddress(value: unknown): {
@@ -94,13 +104,12 @@ export function publicEndpointAddress(value: unknown): {
 /** Build only non-secret host:port metadata. A protocol/scheme, credentials,
  * path, wildcard bind, implicit port or IPv6 zone is not a public authority. */
 export function publicEndpointInput(host: unknown, port: unknown): string {
-  if (
-    typeof host !== "string" ||
-    typeof port !== "string" ||
-    !/^[1-9][0-9]{0,4}$/.test(port)
-  )
-    return invalid();
-  let checked = publicHost(host);
+  if (typeof host !== "string" || !validConnectionPort(port)) return invalid();
+  const checked = canonicalHost(publicHost(host));
+  return `${checked.includes(":") ? `[${checked}]` : checked}:${port}`;
+}
+
+function canonicalHost(checked: string) {
   if (checked.includes(":")) {
     checked = new URL(`http://[${checked}]/`).hostname.slice(1, -1);
     // Rust uses dotted decimal for IPv4-mapped IPv6; WHATWG emits two hex
@@ -112,83 +121,72 @@ export function publicEndpointInput(host: unknown, port: unknown): string {
       checked = `::ffff:${high >> 8}.${high & 255}.${low >> 8}.${low & 255}`;
     }
   }
-  const authority = `${checked.includes(":") ? `[${checked}]` : checked}:${port}`;
-  publicEndpointAddress(authority);
-  return authority;
-}
-
-/** Validate one bounded node response without inferring public access from bind.
- * An expected identity binds remote responses to their selected node. */
-export function endpointCatalog(
-  value: unknown,
-  expectedNodeId?: string,
-): EndpointCatalog {
-  shape(value, ["node_id", "proxy_running", "listeners"]);
-  if (
-    !canonicalId(value.node_id) ||
-    value.node_id.length !== 22 ||
-    (expectedNodeId !== undefined &&
-      (!canonicalId(expectedNodeId) ||
-        expectedNodeId.length !== 22 ||
-        value.node_id !== expectedNodeId)) ||
-    typeof value.proxy_running !== "boolean" ||
-    !Array.isArray(value.listeners) ||
-    value.listeners.length > 16 ||
-    (value.proxy_running && value.listeners.length === 0)
-  )
-    return invalid();
-  const listeners = value.listeners.map((item) => {
-    shape(item, ["protocol", "bind", "public_address"]);
-    if (!listenerProtocols.includes(item.protocol as ListenerProtocol))
-      return invalid();
-    address(item.bind, true);
-    if (item.public_address !== null) address(item.public_address, false);
-    return {
-      protocol: item.protocol as ListenerProtocol,
-      bind: item.bind as string,
-      public_address: item.public_address as string | null,
-    };
-  });
-  return {
-    node_id: value.node_id,
-    proxy_running: value.proxy_running,
-    listeners,
-  };
+  return checked;
 }
 
 /** Offer only explicitly advertised addresses. Choices describe configuration,
  * not reachability; callers must present the catalog's runtime state separately. */
 export function endpointChoices(catalog: EndpointCatalog): EndpointChoice[] {
-  const checked = endpointCatalog(catalog);
-  return checked.listeners.flatMap((listener, index) => {
-    if (listener.public_address === null) return [];
-    const parsed = address(listener.public_address, false);
-    const protocols: EndpointProtocol[] =
-      listener.protocol === "auto"
-        ? ["http", "https", "socks5"]
-        : [listener.protocol];
-    return protocols.map((protocol) => ({
-      key: `${index}:${protocol}`,
-      protocol,
-      ...parsed,
-    }));
-  });
+  return catalog.listeners.flatMap(listenerChoices);
 }
 
-/** Match the finite syntax emitted by connectionUsername, including its u64 TTL
- * bound. Arbitrary logins or extension fragments cannot enter a credential URI. */
-export function validConnectionUsername(value: unknown): value is string {
+export function listenerChoices(
+  listener: EndpointListener,
+  index: number,
+): EndpointChoice[] {
+  if (listener.public_address === null) return [];
+  const parsed = address(listener.public_address, false);
+  const protocols: EndpointProtocol[] =
+    listener.protocol === "auto"
+      ? ["http", "https", "socks5"]
+      : [listener.protocol];
+  return protocols.map((protocol) => ({
+    key: `${index}:${protocol}`,
+    protocol,
+    ...parsed,
+  }));
+}
+
+type ConnectionEndpoint = Pick<EndpointChoice, "protocol" | "host" | "port">;
+
+function connectionAddress(endpoint: ConnectionEndpoint) {
   if (
-    typeof value !== "string" ||
-    value.length > 255 ||
-    /[^A-Za-z0-9_-]/.test(value) ||
-    !/^vp2_[0-9a-f]{32}(?:-device-(?:windows|linux|android|macos|ios))?(?:-(?:(?:exit|pool)-[0-9a-f]{32}|(?:session|range)-[A-Za-z0-9_]{1,128}|ttl-[1-9][0-9]{0,19}))?$/.test(
-      value,
-    )
+    !endpoint ||
+    !endpointProtocols.includes(endpoint.protocol) ||
+    typeof endpoint.host !== "string" ||
+    /[^\x21-\x7e]/.test(endpoint.host) ||
+    typeof endpoint.port !== "number" ||
+    !validConnectionPort(String(endpoint.port))
   )
-    return false;
-  const ttl = /-ttl-([0-9]+)$/.exec(value);
-  return ttl === null || BigInt(ttl[1]) <= 18446744073709551615n;
+    return invalid();
+  const host = publicHost(endpoint.host);
+  const authority = `${host.includes(":") ? `[${host}]` : host}:${endpoint.port}`;
+  return { host, authority };
+}
+
+/** Only these non-secret fields may enter a client example or diagnostic. */
+export type ConnectionExport = ConnectionEndpoint & {
+  username: string;
+  operation: ConnectionOperation;
+};
+
+/** Reject malformed metadata, but distinguish a valid, unsupported operation. */
+export function connectEndpoint(input: ConnectionExport) {
+  shape(input, ["protocol", "host", "port", "username", "operation"]);
+  if (
+    !validConnectionUsername(input.username) ||
+    !isConnectionOperation(input.operation)
+  )
+    return invalid();
+  const { host, authority } = connectionAddress(input);
+  const { protocol, operation } = input;
+  if (
+    ((protocol === "http" || protocol === "https") &&
+      operation === "http_connect") ||
+    (protocol === "socks5" && operation === "socks5_connect")
+  )
+    return { protocol, authority, host: canonicalHost(host) };
+  return null;
 }
 
 /** Return copyable text, never a navigation target. Secrets are optional and
@@ -197,20 +195,11 @@ export function validConnectionUsername(value: unknown): value is string {
  * HTTP proxy URL. Its client must configure Basic authentication separately:
  * https://www.rfc-editor.org/rfc/rfc9298.html#section-2 */
 export function connectionUrl(
-  endpoint: Pick<EndpointChoice, "protocol" | "host" | "port">,
+  endpoint: ConnectionEndpoint,
   username?: string,
   password?: string,
 ): string {
-  if (
-    !endpoint ||
-    !endpointProtocols.includes(endpoint.protocol) ||
-    typeof endpoint.host !== "string" ||
-    /[^\x21-\x7e]/.test(endpoint.host) ||
-    !count(endpoint.port, 65535, 1)
-  )
-    return invalid();
-  const host = publicHost(endpoint.host);
-  const authority = `${host.includes(":") ? `[${host}]` : host}:${endpoint.port}`;
+  const { authority } = connectionAddress(endpoint);
   const supplied = username !== undefined || password !== undefined;
   if (endpoint.protocol === "masque") {
     if (supplied) return invalid();
@@ -218,12 +207,7 @@ export function connectionUrl(
   }
   let userinfo = "";
   if (supplied) {
-    if (
-      !validConnectionUsername(username) ||
-      typeof password !== "string" ||
-      password.length !== 43 ||
-      !/^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$/.test(password)
-    )
+    if (!validConnectionUsername(username) || !validCredentialSecret(password))
       return invalid();
     userinfo = `${encodeURIComponent(username)}:${encodeURIComponent(password)}@`;
   }

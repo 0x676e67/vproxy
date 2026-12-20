@@ -4,9 +4,10 @@
 //! resolution, certificate coverage or an observed proxy egress address. No
 //! management origin, server IP or wildcard bind is substituted for it.
 
+use crate::access::Revision;
+use crate::manage::{ListenerId, NodeId, contract};
 use std::net::{IpAddr, SocketAddr};
 
-use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
@@ -14,49 +15,21 @@ use super::{MAX_LISTENERS, Protocol, invalid};
 
 /// One configured listener. `Auto` retains its native protocol name; clients
 /// may offer HTTP, HTTPS and SOCKS5 separately, never an `auto://` URL.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
+#[schema(as = ProxyServiceListener)]
 pub(in crate::manage) struct ListenerView {
     pub(in crate::manage) protocol: Protocol,
+    #[schema(schema_with = contract::listener_bind)]
     pub(in crate::manage) bind: SocketAddr,
     /// Canonical host:port without credentials. None means not advertised, even
     /// when bind is a concrete address that looks publicly routable.
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    #[schema(schema_with = contract::nullable_address, required)]
     pub(in crate::manage) public_address: Option<String>,
 }
 
-/// Process-local configuration and current managed runtime availability. A
-/// stopped proxy can retain configured endpoints; neither state claims that a
-/// remote client can reach them through NAT, routing or firewall rules.
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub(in crate::manage) struct EndpointCatalog {
-    pub(in crate::manage) node_id: String,
-    pub(in crate::manage) proxy_running: bool,
-    pub(in crate::manage) listeners: Vec<ListenerView>,
-}
-
-impl EndpointCatalog {
-    /// Check a remote response against the TLS-selected node, finite startup
-    /// limit and canonical address contract before exposing it to a browser.
-    pub(in crate::manage) fn validate(&self, node_id: &str) -> std::io::Result<()> {
-        if self.node_id != node_id
-            || self.listeners.len() > MAX_LISTENERS
-            || self.proxy_running && self.listeners.is_empty()
-        {
-            return Err(invalid("invalid managed proxy endpoint catalog"));
-        }
-        for listener in &self.listeners {
-            if listener.bind.port() == 0
-                || listener.public_address.as_deref().is_some_and(|address| {
-                    !public_address(address).is_ok_and(|canonical| canonical == address)
-                })
-            {
-                return Err(invalid("invalid managed proxy endpoint metadata"));
-            }
-        }
-        Ok(())
-    }
-}
+pub(in crate::manage) const MAX_PUBLIC_ADDRESS_BYTES: usize = 259;
 
 /// Validate a bounded, credential-free host:port without resolving its host.
 /// Explicit non-zero decimal ports and brackets around IPv6 remove ambiguity.
@@ -69,7 +42,7 @@ pub(in crate::manage) fn public_address(value: &str) -> std::io::Result<String> 
         )
     };
     if value.is_empty()
-        || value.len() > 259
+        || value.len() > MAX_PUBLIC_ADDRESS_BYTES
         || !value.is_ascii()
         || value.bytes().any(|byte| byte.is_ascii_whitespace())
         || value
@@ -139,16 +112,17 @@ use crate::manage::store::endpoints::{AddressSelection, Inventory, ListenerKey, 
 /// Persistent identity for a node's exact startup protocol/bind tuple, never its
 /// array position or advertised destination. A changed bind is a new listener.
 pub(in crate::manage) fn endpoint_id(
-    node_id: &str,
+    node_id: &NodeId,
     protocol: Protocol,
     bind: SocketAddr,
-) -> String {
+) -> ListenerId {
     let mut hash = Sha256::new();
     hash.update(b"vproxy.endpoint-identity.v1\0");
     hash_text(&mut hash, node_id);
     hash.update([protocol_tag(protocol)]);
     hash_text(&mut hash, &bind.to_string());
-    URL_SAFE_NO_PAD.encode(&hash.finalize()[..16])
+    let digest = hash.finalize();
+    ListenerId::from_bytes(std::array::from_fn(|index| digest[index]))
 }
 
 fn protocol_tag(protocol: Protocol) -> u8 {
@@ -183,21 +157,14 @@ fn inventory_digest(listeners: &[ListenerKey]) -> String {
             }
         }
     }
-    let bytes = hash.finalize();
-    let mut output = String::with_capacity(64);
-    for byte in bytes {
-        const HEX: &[u8; 16] = b"0123456789abcdef";
-        output.push(char::from(HEX[usize::from(byte >> 4)]));
-        output.push(char::from(HEX[usize::from(byte & 15)]));
-    }
-    output
+    crate::manage::store::encode_sha256(&hash.finalize())
 }
 
 impl Inventory {
     /// Construct and validate the bounded immutable catalog. Config reordering
     /// is irrelevant; defaults change the digest but not listener identities.
     pub(in crate::manage) fn new(
-        node_id: &str,
+        node_id: &NodeId,
         listeners: Vec<ListenerKey>,
     ) -> std::io::Result<Self> {
         let value = Self {
@@ -209,7 +176,7 @@ impl Inventory {
     }
 
     pub(in crate::manage) fn from_views(
-        node_id: &str,
+        node_id: &NodeId,
         listeners: &[ListenerView],
     ) -> std::io::Result<Self> {
         Self::new(
@@ -228,23 +195,15 @@ impl Inventory {
 
     /// Reject malformed identity or observed hash collisions instead of applying
     /// one listener's durable address declaration to a different socket tuple.
-    pub(in crate::manage) fn validate(&self, node_id: &str) -> std::io::Result<()> {
-        let mut decoded = [0_u8; 16];
-        if node_id.len() != 22
-            || !URL_SAFE_NO_PAD
-                .decode_slice(node_id, &mut decoded)
-                .is_ok_and(|len| len == 16)
-            || self.listeners.len() > MAX_LISTENERS
-        {
-            return Err(invalid("invalid endpoint inventory identity or capacity"));
+    pub(in crate::manage) fn validate(&self, node_id: &NodeId) -> std::io::Result<()> {
+        if self.listeners.len() > MAX_LISTENERS {
+            return Err(invalid("endpoint inventory exceeds capacity"));
         }
         let mut ids = std::collections::HashSet::new();
-        let mut tuples = std::collections::HashSet::new();
         for listener in &self.listeners {
             if listener.bind.port() == 0
                 || listener.id != endpoint_id(node_id, listener.protocol, listener.bind)
-                || !ids.insert(listener.id.as_str())
-                || !tuples.insert((protocol_tag(listener.protocol), listener.bind))
+                || !ids.insert(&listener.id)
                 || listener
                     .configured_public_address
                     .as_deref()
@@ -264,47 +223,53 @@ impl Inventory {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
+#[schema(as = EndpointSettingListener)]
 pub(in crate::manage) struct SettingListener {
-    pub(in crate::manage) id: String,
+    pub(in crate::manage) id: ListenerId,
     pub(in crate::manage) protocol: Protocol,
+    #[schema(schema_with = contract::listener_bind)]
     pub(in crate::manage) bind: SocketAddr,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    #[schema(schema_with = contract::nullable_address, required)]
     pub(in crate::manage) configured_public_address: Option<String>,
     pub(in crate::manage) selection: AddressSelection,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    #[schema(schema_with = contract::nullable_address, required)]
     pub(in crate::manage) public_address: Option<String>,
 }
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
+#[schema(as = EndpointDetachedSetting)]
 pub(in crate::manage) struct DetachedSetting {
-    pub(in crate::manage) id: String,
+    pub(in crate::manage) id: ListenerId,
     pub(in crate::manage) protocol: Protocol,
+    #[schema(schema_with = contract::listener_bind)]
     pub(in crate::manage) bind: SocketAddr,
     pub(in crate::manage) selection: AddressSelection,
 }
 /// Versioned management-only projection. Bind remains descriptive and immutable;
 /// neither this DTO nor its public address can create a listener or route.
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
+#[schema(as = EndpointSettingsCatalog)]
 pub(in crate::manage) struct SettingsCatalog {
-    pub(in crate::manage) node_id: String,
+    pub(in crate::manage) node_id: NodeId,
     pub(in crate::manage) proxy_running: bool,
-    pub(in crate::manage) revision: String,
+    pub(in crate::manage) revision: Revision,
+    #[schema(schema_with = contract::endpoint_generation)]
     pub(in crate::manage) generation: String,
+    #[schema(schema_with = contract::items::<SettingListener, MAX_LISTENERS>)]
     pub(in crate::manage) listeners: Vec<SettingListener>,
+    #[schema(max_items = 256)]
     pub(in crate::manage) detached: Vec<DetachedSetting>,
 }
 impl SettingsCatalog {
     /// Validate an untrusted management reply against the TLS-selected node and
     /// exact effective-address rules before the browser may copy its URLs.
-    pub(in crate::manage) fn validate(&self, node_id: &str) -> std::io::Result<()> {
-        if self.node_id != node_id
-            || self
-                .revision
-                .parse::<i64>()
-                .ok()
-                .filter(|n| *n > 0)
-                .is_none_or(|n| n.to_string() != self.revision)
+    pub(in crate::manage) fn validate(&self, node_id: &NodeId) -> std::io::Result<()> {
+        if &self.node_id != node_id
             || self.listeners.len() > MAX_LISTENERS
             || self.detached.len() > crate::manage::store::endpoints::MAX_OVERRIDES
             || self.proxy_running && self.listeners.is_empty()
@@ -331,10 +296,10 @@ impl SettingsCatalog {
         let mut ids = std::collections::HashSet::new();
         let mut overrides = 0usize;
         for item in &self.listeners {
-            ids.insert(item.id.as_str());
+            ids.insert(&item.id);
             let effective = match &item.selection {
-                AddressSelection::Inherit => item.configured_public_address.as_deref(),
-                AddressSelection::Hidden => {
+                AddressSelection::Inherit {} => item.configured_public_address.as_deref(),
+                AddressSelection::Hidden {} => {
                     overrides += 1;
                     None
                 }
@@ -357,12 +322,12 @@ impl SettingsCatalog {
         for item in &self.detached {
             if item.bind.port() == 0
                 || item.id != endpoint_id(node_id, item.protocol, item.bind)
-                || !ids.insert(item.id.as_str())
+                || !ids.insert(&item.id)
             {
                 return Err(invalid("invalid detached endpoint identity"));
             }
             match &item.selection {
-                AddressSelection::Inherit => {
+                AddressSelection::Inherit {} => {
                     return Err(invalid("detached endpoint has no override"));
                 }
                 AddressSelection::Custom {
@@ -372,7 +337,7 @@ impl SettingsCatalog {
                         return Err(invalid("invalid detached endpoint address"));
                     }
                 }
-                AddressSelection::Hidden => {}
+                AddressSelection::Hidden {} => {}
             }
             overrides += 1;
         }
@@ -383,7 +348,7 @@ impl SettingsCatalog {
     }
 
     pub(in crate::manage) fn new(
-        node_id: &str,
+        node_id: &NodeId,
         running: bool,
         inventory: &Inventory,
         state: State,
@@ -418,11 +383,11 @@ impl SettingsCatalog {
                     .iter()
                     .find(|item| item.listener_id == listener.id)
                     .map(|item| item.selection.clone())
-                    .unwrap_or(AddressSelection::Inherit);
+                    .unwrap_or(AddressSelection::Inherit {});
                 let public_address = match &selection {
-                    AddressSelection::Inherit => listener.configured_public_address.clone(),
+                    AddressSelection::Inherit {} => listener.configured_public_address.clone(),
                     AddressSelection::Custom { public_address } => Some(public_address.clone()),
-                    AddressSelection::Hidden => None,
+                    AddressSelection::Hidden {} => None,
                 };
                 SettingListener {
                     id: listener.id.clone(),
@@ -435,28 +400,12 @@ impl SettingsCatalog {
             })
             .collect();
         Ok(Self {
-            node_id: node_id.to_owned(),
+            node_id: node_id.clone(),
             proxy_running: running,
-            revision: state.revision.to_string(),
+            revision: state.revision,
             generation: inventory.digest.clone(),
             listeners,
             detached,
         })
-    }
-
-    pub(in crate::manage) fn legacy(&self) -> EndpointCatalog {
-        EndpointCatalog {
-            node_id: self.node_id.clone(),
-            proxy_running: self.proxy_running,
-            listeners: self
-                .listeners
-                .iter()
-                .map(|listener| ListenerView {
-                    protocol: listener.protocol,
-                    bind: listener.bind,
-                    public_address: listener.public_address.clone(),
-                })
-                .collect(),
-        }
     }
 }

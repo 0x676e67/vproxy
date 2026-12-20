@@ -5,13 +5,16 @@ browser administration; an API-only node can be managed by a Web controller.
 
 ## Start a listener
 
-Open the local node card and its proxy-service controls. Configure the protocols,
-listener addresses and limits you need, then start the service. Wait for a
-successful applied result and a ready listener before testing a connection.
+Open **Proxy service** on a node that owns its policy locally. Choose the
+protocols, listener addresses and limits, then select **Enable proxy**.
+Use TCP ports distinct from the management, node mTLS and ACME challenge ports.
+Wait for **Listening** before testing a connection. If you lose the response,
+look up the original service operation before submitting another.
 
 A listener address says where the server accepts connections. When exporting a
 connection for another machine, use a reachable hostname or address instead of
-`127.0.0.1`, `::1` or a wildcard bind address.
+`127.0.0.1`, `::1` or a wildcard bind address. Web-managed TLS listeners use
+the [management certificate](certificates.md). Choose a client hostname it covers.
 
 An installation started with a fixed `--proxy-config` uses that file as its startup
 configuration. Its service settings are read-only in the Web interface. Prepare
@@ -21,14 +24,15 @@ a new configuration and launch plan to change that kind of installation.
 
 1. Select the node that should own the user. Check the local/remote scope shown
    by the interface before making a change.
-2. Create the user and enable the required protocols. Set a connection limit
-   appropriate for that user.
+2. Create the user, set a concurrency limit and enable the required protocols.
+   The HTTP permission includes HTTPS. [Traffic](observability.md#traffic)
+   counts them separately.
 3. Open **Connections** and create a proxy credential for the user.
 4. Select **Open connection**. The panel reads its saved password and previews
    the default endpoint. Choose another endpoint if needed, then generate the
    updated preview.
 5. Copy the username, password, proxy URL or a curl/Python example. These examples
-   include the password; no separate password entry is needed.
+   include the password. Keep them private.
 
 Creating a user alone does not create a usable password. A credential must be
 active, its user must allow the chosen protocol, and the selected listener must
@@ -42,59 +46,93 @@ Generating or copying code does not test the connection. Password-bearing code
 and files must stay private; a curl command can expose the password in shell
 history and to local processes.
 
-If you prefer not to put the password in a command, curl can prompt for it:
+To keep the password out of the command, let curl prompt for it.
 
 ```sh
 curl --proxy http://127.0.0.1:8080 --proxy-user EXPORTED_USERNAME https://example.com
 ```
 
-For an HTTPS proxy, add the proxy CA when it uses a private certificate:
+For an HTTPS proxy with a private certificate, supply its CA and use the
+proxy port. The following example assumes a listener on port 18443.
 
 ```sh
-curl --proxy https://proxy.example.com:8443 --proxy-cacert proxy-ca.pem   --proxy-user EXPORTED_USERNAME https://example.com
+curl --proxy https://proxy.example.com:18443 --proxy-cacert proxy-ca.pem \
+  --proxy-user EXPORTED_USERNAME https://example.com
 ```
 
 For SOCKS5, use `socks5h://HOST:PORT` with a compatible client. MASQUE requires an
 HTTP/3 CONNECT-UDP client. Exporting a format does not establish that a client
 implements every protocol feature.
 
-Management builds also provide `vproxy manage test-connection --help` for testing
-one exported connection locally. This command sends real traffic and affects
-metering.
+For a local diagnostic, download the connection profile from the preview.
+For an HTTPS proxy with a private CA, run the following and enter the proxy
+password when prompted.
+
+```sh
+vproxy manage test-connection --profile connection.json --proxy-ca proxy-ca.pem
+```
+
+The diagnostic sends real, metered traffic to `https://example.com/`. It supports
+HTTP, HTTPS and SOCKS5 CONNECT. For HTTP or SOCKS5, omit `--proxy-ca` and use
+`--allow-plaintext` only if you accept sending the proxy password without TLS.
 
 ## Find the connection again
 
-After refresh, reopening the browser or a normal node restart, sign in and open
-the same user's connection panel. It displays the current password while the
-credential remains active and its encrypted secret is available. The browser
-remembers addresses and protocols, not passwords or client code. Retain the
-node's private state files so it can decrypt saved secrets.
+After a refresh or restart, sign in and open the same user's connection panel.
+The browser can remember endpoint settings. It does not store the password.
+The node needs both the encrypted password in its database and the key in
+`secrets/proxy-secrets.key` under its state directory. A database backup alone
+cannot recover passwords. If the key is unavailable or the integrity check
+fails, check the node's private files. Reading a password never rotates it.
 
-An older credential may have no saved password copy. The panel reports that
-condition without rotating it automatically. Rotate it explicitly if a new
-password is needed.
-
-Rotation changes the password and invalidates the previous generation. Revocation
-permanently disables a credential. Retrieve the current generation instead of
-creating another user merely to recover a connection description.
+Disabling a credential prevents new logins and preserves its saved password.
+Rotation keeps the login name and replaces the password for new authentication.
+Revocation permanently disables a credential and prevents password retrieval.
+These changes leave existing operations running.
 
 ## Understand change results
 
-- **Saved**: the node stored the policy.
-- **Applied**: the live proxy engine accepted that policy.
-- **Result unknown**: the response was lost or the original operation cannot yet
-  be confirmed. Read the original result before submitting another change.
+The Web interface submits user and credential edits directly to the selected
+node. **Saved** means the node stored the policy. **Applied** means its live
+proxy accepted that policy. Test the connection separately.
 
-Keep the original node, operation or request ID when navigating away from a
-pending change. A later status read describes the current node; it may not prove
-what an earlier request did.
+If the result is **unknown**, refresh the user or credential list on that same
+node. Check the current credential and its saved password before creating or
+rotating another one. These direct edits have no operation ID to look up.
+**Local history** shows your own [user API operations](automation.md#automate-user-changes)
+on the local node, including reservations and recorded results. Each automation
+identity can read only its own records.
 
 ## Routing and device presets
 
-Address pools and permissions restrict a user's available egress choices. Built-in
-TCP presets choose an allowed device profile; they do not grant an address or
-turn an unavailable endpoint into a working connection. The server's registered
-IP is display metadata, separate from the address used for proxy egress.
+**Allow legacy/default routing** (`legacy_allowed`) lets a user use the node's
+default route and configured CIDR extensions. To restrict a user to specific
+addresses or pools, disable this option and grant those resources explicitly.
+Disabling it with no grants denies all new routes for that user.
+
+Built-in TCP presets select a device profile. They grant no additional address
+permissions. The registered server IP is a display label and can differ from
+the actual egress address.
+
+### Read individual settings
+
+Use GET under `/api/v1/proxy` for the local node or
+`/api/v1/targets/{id}/proxy` for a registered node. Each of these reads
+returns the policy `revision` as a decimal string and the selected `item`.
+
+| Path | Contents of `item` |
+| --- | --- |
+| `/addresses/{resource}` | Address details |
+| `/users/{resource}/routing` | User routing permission |
+| `/users/{resource}/presets` | User preset settings |
+| `/pools/{resource}/presets` | Pool preset settings |
+
+For the preset catalog, read `GET /api/v1/proxy/presets` or the corresponding
+registered target path. Only `backend.state` equal to `ready` includes
+`backend.abi_version`, `backend.available_presets` and `backend.operations`.
+Other states describe why the engine is unavailable. Policy grants can still
+be saved. Include `default_preset` in user and pool settings, using `null` to
+clear the default. An empty `allowed_presets` grants no presets.
 
 See [Node management](nodes.md) for remote scope and [Monitoring](observability.md)
 for health and traffic observations.

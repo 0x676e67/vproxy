@@ -3,31 +3,62 @@
 //! Cursors bind an observation, not authority: current authentication and node
 //! ownership must still be checked before reading the corresponding snapshot.
 
+use crate::manage::NodeId;
 use std::io;
+
+use super::{
+    api::pagination::{self, DEFAULT_LIMIT, MAX_LIMIT},
+    views::{Page, User},
+};
+use crate::access::{Name, Revision, UserId};
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use sha2::{Digest as _, Sha256};
 
-const MAX_QUERY_BYTES: usize = 1_024;
-const MAX_TERM_BYTES: usize = 128;
 const CURSOR_BYTES: usize = 73;
 const CURSOR_LENGTH: usize = 102;
 const CURSOR_PREFIX: &str = "us1_";
 
 /// Explicit interpretation prevents an ID-shaped display name changing modes.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum Mode {
+#[derive(serde::Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "snake_case")]
+enum Mode {
     Name,
     Id,
 }
 
-impl Mode {
-    pub(super) const fn as_str(self) -> &'static str {
-        match self {
-            Self::Name => "name",
-            Self::Id => "id",
+/// Keep the original substring for forwarding. Lowercasing Unicode may expand
+/// the text beyond the input bound, while an exact ID is always case sensitive.
+#[derive(Clone)]
+pub(super) enum Term {
+    Name { original: Name, needle: String },
+    Id(UserId),
+}
+
+impl Term {
+    pub(super) fn name(original: Name) -> Self {
+        Self::Name {
+            needle: original.to_lowercase(),
+            original,
         }
     }
+}
+
+#[derive(serde::Deserialize, utoipa::IntoParams)]
+#[serde(deny_unknown_fields)]
+#[into_params(parameter_in = Query)]
+pub(super) struct Parameters {
+    #[param(inline)]
+    mode: Mode,
+    #[param(value_type = Name)]
+    q: String,
+    #[param(value_type = Option<UserSearchCursor>)]
+    after: Option<String>,
+    #[param(schema_with = pagination::limit_schema::<DEFAULT_LIMIT, MAX_LIMIT>)]
+    limit: Option<String>,
+    #[serde(default)]
+    #[param(default = false)]
+    include_deleted: bool,
 }
 
 /// Stable transport errors do not include submitted names or cursor contents.
@@ -59,19 +90,42 @@ impl Error {
     }
 }
 
-/// A decoded, fixed-size continuation. The original canonical wire value is
-/// retained for forwarding; callers cannot independently change its components.
-#[derive(Clone)]
-struct Cursor {
+/// A continuation binds the node, search options, policy revision and last ID.
+/// Keep the canonical wire value for forwarding and verify the binding before use.
+#[derive(Clone, serde::Deserialize)]
+#[serde(try_from = "String")]
+pub(super) struct UserSearchCursor {
     wire: String,
-    node_id: String,
+    node_id: NodeId,
     fingerprint: [u8; 32],
-    revision: u64,
-    after: String,
+    revision: Revision,
+    after: UserId,
 }
 
-impl Cursor {
-    fn parse(wire: String) -> io::Result<Self> {
+impl utoipa::ToSchema for UserSearchCursor {}
+
+impl utoipa::PartialSchema for UserSearchCursor {
+    fn schema() -> utoipa::openapi::RefOr<utoipa::openapi::Schema> {
+        use utoipa::openapi::schema::{ObjectBuilder, Type};
+        ObjectBuilder::new()
+            .schema_type(Type::String)
+            .min_length(Some(CURSOR_LENGTH))
+            .max_length(Some(CURSOR_LENGTH))
+            .pattern(Some("^us1_[A-Za-z0-9_-]{97}[AQgw]$"))
+            .into()
+    }
+}
+
+impl serde::Serialize for UserSearchCursor {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.wire)
+    }
+}
+
+impl TryFrom<String> for UserSearchCursor {
+    type Error = io::Error;
+
+    fn try_from(wire: String) -> io::Result<Self> {
         let encoded = wire
             .strip_prefix(CURSOR_PREFIX)
             .filter(|_| wire.len() == CURSOR_LENGTH)
@@ -81,40 +135,28 @@ impl Cursor {
             URL_SAFE_NO_PAD.decode_slice(encoded, &mut bytes),
             Ok(CURSOR_BYTES)
         ) || bytes[0] != 1
-            || URL_SAFE_NO_PAD.encode(bytes) != encoded
         {
             return Err(Error::InvalidCursor.error());
         }
-        let revision = u64::from_be_bytes(
-            bytes[49..57]
-                .try_into()
-                .map_err(|_| Error::InvalidCursor.error())?,
-        );
-        if revision == 0 || revision > i64::MAX as u64 {
-            return Err(Error::InvalidCursor.error());
-        }
+        let invalid = |_| Error::InvalidCursor.error();
+        let revision = u64::from_be_bytes(bytes[49..57].try_into().map_err(invalid)?);
         Ok(Self {
-            node_id: URL_SAFE_NO_PAD.encode(&bytes[1..17]),
-            fingerprint: bytes[17..49]
-                .try_into()
-                .map_err(|_| Error::InvalidCursor.error())?,
-            revision,
-            after: URL_SAFE_NO_PAD.encode(&bytes[57..73]),
+            node_id: NodeId::from_bytes(bytes[1..17].try_into().map_err(invalid)?),
+            fingerprint: bytes[17..49].try_into().map_err(invalid)?,
+            revision: Revision::new(revision).map_err(|_| Error::InvalidCursor.error())?,
+            after: UserId::from_bytes(bytes[57..73].try_into().map_err(invalid)?),
             wire,
         })
     }
 }
 
-/// One validated read request. `q` stays unchanged for remote forwarding;
-/// lowercasing it could expand a valid 128-byte term beyond the input limit.
+/// A search with its filter and continuation bound to one observation.
 #[derive(Clone)]
 pub(super) struct Query {
-    mode: Mode,
-    q: String,
-    needle: String,
+    term: Term,
     include_deleted: bool,
     limit: u32,
-    cursor: Option<Cursor>,
+    cursor: Option<UserSearchCursor>,
     fingerprint: [u8; 32],
 }
 
@@ -122,103 +164,40 @@ impl Query {
     /// Parses an allowlisted form query with strict percent and UTF-8 decoding.
     /// Both `mode` and nonempty `q` are required; duplicate decoded names fail.
     pub(super) fn parse(raw: Option<&str>) -> io::Result<Self> {
-        let raw = raw
-            .filter(|value| !value.is_empty() && value.len() <= MAX_QUERY_BYTES)
-            .ok_or_else(|| Error::InvalidQuery.error())?;
-        let mut mode = None;
-        let mut q = None;
-        let mut after = None;
-        let mut limit = 25;
-        let mut include_deleted = false;
-        let mut seen = [false; 5];
-        for pair in raw.split('&') {
-            let (key, value) = pair
-                .split_once('=')
-                .ok_or_else(|| Error::InvalidQuery.error())?;
-            let key = decode_component(key)?;
-            let value = decode_component(value)?;
-            let index = match key.as_str() {
-                "mode" => 0,
-                "q" => 1,
-                "after" => 2,
-                "limit" => 3,
-                "include_deleted" => 4,
-                _ => return Err(Error::InvalidQuery.error()),
-            };
-            if seen[index] {
-                return Err(Error::InvalidQuery.error());
-            }
-            seen[index] = true;
-            match index {
-                0 => {
-                    mode = Some(match value.as_str() {
-                        "name" => Mode::Name,
-                        "id" => Mode::Id,
-                        _ => return Err(Error::InvalidQuery.error()),
-                    });
-                }
-                1 => q = Some(value),
-                2 => after = Some(value),
-                3 => {
-                    if value.is_empty()
-                        || value.starts_with('0')
-                        || !value.bytes().all(|byte| byte.is_ascii_digit())
-                    {
-                        return Err(Error::InvalidQuery.error());
-                    }
-                    limit = value.parse().map_err(|_| Error::InvalidQuery.error())?;
-                }
-                4 => {
-                    include_deleted = match value.as_str() {
-                        "true" => true,
-                        "false" => false,
-                        _ => return Err(Error::InvalidQuery.error()),
-                    };
-                }
-                _ => return Err(Error::InvalidQuery.error()),
-            }
+        let invalid = || Error::InvalidQuery.error();
+        let raw = raw.ok_or_else(invalid)?;
+        let params: Parameters = pagination::search_parameters(raw).ok_or_else(invalid)?;
+        if raw.split('&').any(|part| !part.contains('=')) {
+            return Err(invalid());
         }
-        Self::new(
-            mode.ok_or_else(|| Error::InvalidQuery.error())?,
-            q.ok_or_else(|| Error::InvalidQuery.error())?,
-            include_deleted,
-            limit,
-            after,
-        )
+        let term = match params.mode {
+            Mode::Name => Term::name(params.q.try_into().map_err(|_| invalid())?),
+            Mode::Id => Term::Id(params.q.parse().map_err(|_| invalid())?),
+        };
+        let limit = pagination::limit(params.limit.as_deref(), DEFAULT_LIMIT, MAX_LIMIT)
+            .ok_or_else(invalid)?;
+        Self::new(term, params.include_deleted, limit, params.after)
     }
 
     /// Constructs a bounded request before any blocking work is admitted.
     /// Name matching uses Unicode lowercase, not normalization or full casefold.
     pub(super) fn new(
-        mode: Mode,
-        q: String,
+        term: Term,
         include_deleted: bool,
         limit: u32,
         after: Option<String>,
     ) -> io::Result<Self> {
-        if q.is_empty()
-            || q.len() > MAX_TERM_BYTES
-            || q.trim() != q
-            || q.chars().any(char::is_control)
-            || !(1..=50).contains(&limit)
-            || (mode == Mode::Id && identity(&q).is_none())
-        {
-            return Err(Error::InvalidQuery.error());
-        }
-        if mode == Mode::Id && after.is_some() {
+        if matches!(term, Term::Id(_)) && after.is_some() {
             return Err(Error::InvalidCursor.error());
         }
-        let needle = match mode {
-            Mode::Name => q.to_lowercase(),
-            Mode::Id => q.clone(),
+        let (kind, needle) = match &term {
+            Term::Name { needle, .. } => (0, needle.as_str()),
+            Term::Id(id) => (1, id.as_str()),
         };
         let mut hash = Sha256::new();
         hash.update(b"vproxy-user-search-v1\0");
         hash.update([
-            match mode {
-                Mode::Name => 0,
-                Mode::Id => 1,
-            },
+            kind,
             u8::from(include_deleted),
             u8::try_from(limit).map_err(|_| Error::InvalidQuery.error())?,
         ]);
@@ -229,17 +208,15 @@ impl Query {
         );
         hash.update(needle.as_bytes());
         let fingerprint: [u8; 32] = hash.finalize().into();
-        let cursor = after.map(Cursor::parse).transpose()?;
+        let cursor = after.map(UserSearchCursor::try_from).transpose()?;
         if cursor
             .as_ref()
-            .is_some_and(|value| value.fingerprint != fingerprint)
+            .is_some_and(|cursor| cursor.fingerprint != fingerprint)
         {
             return Err(Error::InvalidCursor.error());
         }
         Ok(Self {
-            mode,
-            q,
-            needle,
+            term,
             include_deleted,
             limit,
             cursor,
@@ -247,76 +224,106 @@ impl Query {
         })
     }
 
-    pub(super) const fn mode(&self) -> Mode {
-        self.mode
+    pub(super) fn id(&self) -> Option<&UserId> {
+        match &self.term {
+            Term::Id(id) => Some(id),
+            Term::Name { .. } => None,
+        }
     }
-    pub(super) fn q(&self) -> &str {
-        &self.q
-    }
+
     pub(super) const fn include_deleted(&self) -> bool {
         self.include_deleted
     }
     pub(super) const fn limit(&self) -> u32 {
         self.limit
     }
-    pub(super) fn after(&self) -> Option<&str> {
-        self.cursor.as_ref().map(|value| value.wire.as_str())
+    pub(super) fn encode(&self) -> String {
+        let mut encoded = url::form_urlencoded::Serializer::new(String::new());
+        let (mode, q): (_, &str) = match &self.term {
+            Term::Name { original, .. } => ("name", original),
+            Term::Id(id) => ("id", id),
+        };
+        encoded.append_pair("mode", mode);
+        encoded.append_pair("q", q);
+        encoded.append_pair("limit", &self.limit.to_string());
+        encoded.append_pair(
+            "include_deleted",
+            if self.include_deleted {
+                "true"
+            } else {
+                "false"
+            },
+        );
+        if let Some(cursor) = &self.cursor {
+            encoded.append_pair("after", &cursor.wire);
+        }
+        encoded.finish()
     }
 
-    /// Check an origin-authenticated API page without inventing a node-ID claim.
-    ///
-    /// IDs must already be validated and strictly ordered by the caller. A prior
-    /// cursor binds the revision/lower bound and any next cursor's node; on the
-    /// first page the encoded node is only an observation. The server still
-    /// authenticates the next request and checks its own node/ownership context.
+    /// The mTLS caller knows the target ID. The CLI learns it from the first
+    /// cursor, then requires the same node and policy revision on later pages.
     pub(super) fn check_page(
         &self,
-        revision: u64,
-        first_id: Option<&str>,
-        last_id: Option<&str>,
-        next_cursor: Option<&str>,
+        page: &Page<User, UserSearchCursor>,
+        expected: Option<&NodeId>,
     ) -> io::Result<()> {
-        if let Some(previous) = &self.cursor {
-            if previous.revision != revision {
-                return Err(Error::Changed.error());
-            }
-            if first_id.is_some_and(|id| id <= previous.after.as_str()) {
-                return Err(Error::InvalidCursor.error());
-            }
+        let invalid =
+            || io::Error::new(io::ErrorKind::InvalidData, "inconsistent user search page");
+        if page.items.len() > self.limit as usize {
+            return Err(invalid());
         }
-        if let Some(wire) = next_cursor {
-            let next = Cursor::parse(wire.to_owned())?;
-            if self.mode == Mode::Id
-                || next.fingerprint != self.fingerprint
-                || next.revision != revision
-                || Some(next.after.as_str()) != last_id
-                || self
-                    .cursor
-                    .as_ref()
-                    .is_some_and(|previous| previous.node_id != next.node_id)
+        let mut previous = None;
+        let mut node = expected;
+        if let Some(cursor) = &self.cursor {
+            if cursor.revision != page.revision || expected.is_some_and(|id| id != &cursor.node_id)
             {
-                return Err(Error::InvalidCursor.error());
+                return Err(invalid());
             }
+            previous = Some(&cursor.after);
+            node = Some(&cursor.node_id);
+        }
+        for user in &page.items {
+            user.validate(page.revision)?;
+            if (!self.include_deleted && user.deleted)
+                || !self.matches(&user.id, &user.name)
+                || previous.is_some_and(|id| &user.id <= id)
+            {
+                return Err(invalid());
+            }
+            previous = Some(&user.id);
+        }
+        if let Some(next) = &page.next_cursor
+            && (next.fingerprint != self.fingerprint
+                || self.id().is_some()
+                || page.items.len() != self.limit as usize
+                || next.revision != page.revision
+                || Some(&next.after) != previous
+                || node.is_some_and(|id| id != &next.node_id))
+        {
+            return Err(invalid());
         }
         Ok(())
     }
 
     /// Literal matching deliberately gives `%` and `_` no SQL wildcard meaning.
-    pub(super) fn matches(&self, id: &str, name: &str) -> bool {
-        match self.mode {
-            Mode::Name => name.to_lowercase().contains(&self.needle),
-            Mode::Id => id == self.q,
+    pub(super) fn matches(&self, id: &UserId, name: &Name) -> bool {
+        match &self.term {
+            Term::Name { needle, .. } => name.to_lowercase().contains(needle),
+            Term::Id(expected) => id == expected,
         }
     }
 
     /// Checks the already-authorized snapshot. A changed revision requires a new
     /// search; this does not silently continue through a different policy state.
-    pub(super) fn check_cursor(&self, node_id: &str, revision: u64) -> io::Result<Option<&str>> {
-        context(node_id, revision)?;
+    pub(super) fn check_cursor(
+        &self,
+        node_id: &NodeId,
+        revision: Revision,
+    ) -> io::Result<Option<&UserId>> {
         let Some(cursor) = &self.cursor else {
             return Ok(None);
         };
-        if cursor.node_id != node_id || cursor.fingerprint != self.fingerprint {
+        if &cursor.node_id != node_id {
             return Err(Error::InvalidCursor.error());
         }
         if cursor.revision != revision {
@@ -329,80 +336,22 @@ impl Query {
     /// never replace authentication, ownership checks, or the actual filter.
     pub(super) fn next_cursor(
         &self,
-        node_id: &str,
-        revision: u64,
-        last_id: &str,
-    ) -> io::Result<String> {
-        let node = context(node_id, revision)?;
-        let after = identity(last_id).ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                "user search row identity is malformed",
-            )
-        })?;
+        node_id: &NodeId,
+        revision: Revision,
+        last_id: &UserId,
+    ) -> io::Result<UserSearchCursor> {
         let mut bytes = [0; CURSOR_BYTES];
         bytes[0] = 1;
-        bytes[1..17].copy_from_slice(&node);
+        bytes[1..17].copy_from_slice(&node_id.to_bytes()?);
         bytes[17..49].copy_from_slice(&self.fingerprint);
-        bytes[49..57].copy_from_slice(&revision.to_be_bytes());
-        bytes[57..73].copy_from_slice(&after);
-        Ok(format!("{CURSOR_PREFIX}{}", URL_SAFE_NO_PAD.encode(bytes)))
-    }
-}
-
-fn identity(value: &str) -> Option<[u8; 16]> {
-    let mut bytes = [0; 16];
-    (value.len() == 22
-        && matches!(URL_SAFE_NO_PAD.decode_slice(value, &mut bytes), Ok(16))
-        && URL_SAFE_NO_PAD.encode(bytes) == value)
-        .then_some(bytes)
-}
-
-fn context(node_id: &str, revision: u64) -> io::Result<[u8; 16]> {
-    if revision == 0 || revision > i64::MAX as u64 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "user search policy revision is malformed",
-        ));
-    }
-    identity(node_id).ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            "user search node identity is malformed",
-        )
-    })
-}
-
-/// Strict form decoding shared with the local target-list adapter. Callers
-/// bound the complete query first and map failures into their own API errors.
-pub(super) fn decode_component(value: &str) -> io::Result<String> {
-    let mut decoded = Vec::with_capacity(value.len());
-    let mut bytes = value.bytes();
-    while let Some(byte) = bytes.next() {
-        decoded.push(match byte {
-            b'+' => b' ',
-            b'%' => {
-                let high = bytes
-                    .next()
-                    .and_then(hex)
-                    .ok_or_else(|| Error::InvalidQuery.error())?;
-                let low = bytes
-                    .next()
-                    .and_then(hex)
-                    .ok_or_else(|| Error::InvalidQuery.error())?;
-                (high << 4) | low
-            }
-            value => value,
-        });
-    }
-    String::from_utf8(decoded).map_err(|_| Error::InvalidQuery.error())
-}
-
-fn hex(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
+        bytes[49..57].copy_from_slice(&revision.get().to_be_bytes());
+        bytes[57..73].copy_from_slice(&last_id.to_bytes()?);
+        Ok(UserSearchCursor {
+            wire: format!("{CURSOR_PREFIX}{}", URL_SAFE_NO_PAD.encode(bytes)),
+            node_id: node_id.clone(),
+            fingerprint: self.fingerprint,
+            revision,
+            after: last_id.clone(),
+        })
     }
 }

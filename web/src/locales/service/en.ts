@@ -20,8 +20,6 @@ export default {
   "service.users": "Create a user or get a connection",
   "service.startup":
     "A startup configuration file manages this node's listeners. This page is read only.",
-  "service.upgrade":
-    "Upgrade and migrate the management database before controlling listeners here.",
   "service.delegated":
     "Another node controls this node. Local listener changes are unavailable.",
   "service.otherChange":
@@ -58,6 +56,8 @@ export default {
   "service.workers": "Worker threads",
   "service.concurrent": "Concurrent limit per listener",
   "service.timeout": "Connect timeout (s)",
+  "service.revisionExhausted":
+    "The submitted revision is at its limit. Check the saved configuration.",
   "service.invalid":
     "Check listen IPs, ports, and client hosts. Each TCP or UDP bind must be unique.",
   "service.apply": "Apply configuration",

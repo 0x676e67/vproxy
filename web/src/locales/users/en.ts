@@ -50,14 +50,9 @@ export default {
   "users.crossPrevious": "Previous result page",
   "users.crossNext": "Next result page",
   "users.crossLocate": "Locate this user",
-  "users.localOperations": "My local operations",
-  "users.checkOperation": "Check this operation",
+  "users.localOperations": "Local history",
+  "users.checkOperation": "Find operation",
   "users.operationId": "Operation ID",
-  "users.operationSaved": "Saved",
-  "users.readSavedUser": "Read the saved user",
-  "users.operationPreparationFailed": "Preparation incomplete",
-  "users.operationPreparationHint":
-    "No execution request was sent. Check the current state before explicitly starting a new operation.",
   "users.operationUnavailable":
     "No queryable record was found. This does not prove failure. Check the current state before submitting again.",
   "users.operationCapacity":
@@ -77,7 +72,7 @@ export default {
   "users.historyEmpty": "No queryable records",
   "users.historyUnread": "Records have not been read",
   "users.historyHint":
-    "Only your user operations on this node are listed, without original forms or secrets. Up to 256 records per account and 4,096 per node are retained; older records may be pruned. Reads never execute or resend an operation.",
+    "These records belong to your local user operations API calls. New changes made here are saved directly and do not create operation records.",
   "users.historySavedHint":
     "The operation was durably saved. This receipt does not prove the current policy is unchanged, applied, or that the proxy is reachable.",
   "users.historyReservedHint":
@@ -116,9 +111,6 @@ export default {
   "users.searchChanged": "User data changed. Search again.",
   "users.searchChangedHint":
     "Search again to read from the first page. Earlier results cannot be combined with the new version.",
-  "users.searchUnsupported": "This node does not support user search.",
-  "users.searchUnsupportedHint":
-    "Clear the search to browse this node's user pages.",
   "users.name": "Display name",
   "users.nameRule":
     "Use 1–128 UTF-8 bytes without control characters or surrounding whitespace",
@@ -160,33 +152,11 @@ export default {
   "users.refresh": "Refresh",
   "users.readAgain": "Read again",
   "users.readLatest": "Read latest status",
-  "users.readRecentTask": "View latest task",
-  "users.viewExactTask": "View task",
   "users.reviewNewOperation": "Start a new operation",
   "users.checkSession": "Check sign-in",
   "users.operationUnknown": "Result unknown",
   "users.operationRejected": "Request not accepted",
   "users.operationDetails": "Operation details",
-  "users.operationPending": "Task accepted",
-  "users.operationFinished": "Task finished",
-  "users.operationOnLocal": "This node · submitted against revision {revision}",
-  "users.operationOnNode": "Node {id} · submitted against revision {revision}",
-  "users.operationUser": "User {id}",
-  "users.operationCredential": "Credential {id}",
-  "users.operationUnknownHint":
-    "User and credential changes are locked. Check the status without repeating the operation. Reading, leaving or signing in again does not undo a submitted change.",
-  "users.operationPendingHint":
-    "Check the task below. Do not submit this operation again.",
-  "users.operationReadHint":
-    "Read the latest status before starting a new operation.",
-  "users.operationReviewedHint":
-    "Latest status read. Review it, then start a new operation if needed.",
-  "users.recentTaskNotProof":
-    "No task ID was received for this operation. The latest task may belong to someone else and cannot confirm this result.",
-  "users.operationTaskChanged":
-    "The latest task is different. It cannot confirm this operation. Keep the recorded task ID for manual review.",
-  "users.supersededNotRollback":
-    "The command slot was superseded. This does not prove the original change was rolled back.",
   "users.operationScopeChanged":
     "The node registration or controller changed. Review node control settings; this view cannot confirm the operation in the new scope.",
   "users.operationSecretMissing":
@@ -230,11 +200,6 @@ export default {
     "Policy storage or coordination is busy. Read the status later.",
   "users.unavailable":
     "Policy availability could not be confirmed. Check the management service before making another change.",
-  "users.upgradeRequired":
-    "Explicit offline database migration is required for proxy management.",
   "users.mutationUncertain":
     "A failed or lost response does not prove rollback. Mutations are never retried automatically; refresh and check the latest state first.",
-  "users.demoTitle": "User management is disabled in demo mode",
-  "users.demoDescription":
-    "Demo mode does not call management APIs or issue credentials. Open the production build on the management HTTPS origin to manage users.",
 };

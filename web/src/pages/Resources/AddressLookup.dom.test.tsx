@@ -1,8 +1,15 @@
 // @vitest-environment jsdom
 // @vitest-environment-options {"url":"https://manager.example/"}
+import { resourcesHref } from "../../routing/scope";
+import {
+  nodeFixture,
+  targetFixture,
+  policyFixture,
+  jsonResponse,
+  sessionFixture,
+} from "../../api/client.fixtures";
 import {
   act,
-  cleanup,
   fireEvent,
   render,
   screen,
@@ -11,38 +18,15 @@ import {
 } from "@testing-library/react";
 import { ConfigProvider } from "antd";
 import { Link, MemoryRouter, useLocation, useNavigate } from "react-router-dom";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { jsonResponse, sessionFixture } from "../../api/client.fixtures";
-import { resourcesHref } from "../../api/targets";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { ManagementProvider, useManagement } from "../../auth/context";
+import ManagementGate from "../../components/ManagementGate";
 import messages from "../../locales/en-US";
 import ResourcesPage from "./index";
 
 // Keep the session, Router, page, native form, Ant Design and parsers real.
-vi.mock("@umijs/max", async () => {
-  const router = await import("react-router-dom");
-  return {
-    Link: router.Link,
-    useLocation: router.useLocation,
-    useNavigate: router.useNavigate,
-  };
-});
-vi.mock("../../hooks/useMessages", async () => {
-  const captions = (await import("../../locales/en-US")).default;
-  return {
-    useMessages: () => ({
-      intl: { locale: "en-US" },
-      t: (
-        key: keyof typeof captions,
-        values?: Record<string, string | number>,
-      ) =>
-        Object.entries(values ?? {}).reduce<string>(
-          (text, [name, value]) => text.replaceAll(`{${name}}`, String(value)),
-          captions[key],
-        ),
-    }),
-  };
-});
+vi.mock("@umijs/max", () => import("../../test/umi"));
+
 const LOCAL = "A".repeat(22);
 const PEER = "AQEBAQEBAQEBAQEBAQEBAQ";
 const OTHER_PEER = "AgICAgICAgICAgICAgICAg";
@@ -52,22 +36,16 @@ const exactPath = (peer: string | null, id = ADDRESS) =>
   peer === null
     ? `/api/v1/proxy/addresses/${id}`
     : `/api/v1/targets/${peer}/proxy/addresses/${id}`;
-const target = (node_id: string) => ({
-  node_id,
-  name: node_id === PEER ? "First child" : "Other child",
-  origin: "https://child.example:9443",
-  server_ip: null,
-  active: true,
-  retired: false,
-  revision: "1",
-  observed_epoch: null,
-  observed_command: null,
-  observed_policy_revision: null,
-  rollback_detected: false,
-});
+const target = (node_id: string) =>
+  targetFixture({
+    node_id,
+    name: node_id === PEER ? "First child" : "Other child",
+    origin: "https://child.example:9443",
+    revision: "1",
+  });
 const record = (ip = "192.0.2.10", id = ADDRESS) => ({
   revision: "9",
-  address: {
+  item: {
     id,
     name: "Exact directory entry",
     ip,
@@ -79,18 +57,10 @@ const record = (ip = "192.0.2.10", id = ADDRESS) => ({
 let authenticated: boolean;
 let requests: {
   path: string;
-  query: string;
   method: string;
   signal: AbortSignal | null;
 }[];
 let onRead: (path: string) => Promise<Response> | undefined;
-function deferred<T>() {
-  let resolve!: (value: T) => void;
-  const promise = new Promise<T>((accept) => {
-    resolve = accept;
-  });
-  return { promise, resolve };
-}
 function Harness() {
   const navigate = useNavigate();
   const location = useLocation();
@@ -107,7 +77,9 @@ function Harness() {
       <Link to={resourcesHref(null, ADDRESS)}>test.local</Link>
       <Link to={resourcesHref(PEER, ADDRESS)}>test.peer</Link>
       <Link to={resourcesHref(OTHER_PEER, ADDRESS)}>test.other</Link>
-      <ResourcesPage />
+      <ManagementGate>
+        <ResourcesPage />
+      </ManagementGate>
     </>
   );
 }
@@ -128,46 +100,19 @@ async function readAgain() {
   const button = screen.getByRole("button", {
     name: messages["users.refresh"],
   });
-  await waitFor(() =>
-    expect((button as HTMLButtonElement).disabled).toBe(false),
-  );
+  await waitFor(() => expect(button).toHaveProperty("disabled", false));
   fireEvent.click(button);
 }
 beforeEach(() => {
   authenticated = true;
   requests = [];
   onRead = () => undefined;
-  vi.stubGlobal("__VPROXY_DEMO__", false);
-  vi.stubGlobal(
-    "ResizeObserver",
-    class {
-      observe() {}
-      unobserve() {}
-      disconnect() {}
-    },
-  );
-  vi.stubGlobal("matchMedia", (query: string) => ({
-    matches: false,
-    media: query,
-    onchange: null,
-    addListener() {},
-    removeListener() {},
-    addEventListener() {},
-    removeEventListener() {},
-    dispatchEvent: () => false,
-  }));
-  const computed = window.getComputedStyle.bind(window);
-  vi.spyOn(window, "getComputedStyle").mockImplementation((element) =>
-    computed(element),
-  );
   vi.stubGlobal(
     "fetch",
-    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = new URL(String(input), "https://manager.example");
-      const path = url.pathname;
+    async (input: RequestInfo | URL, init?: RequestInit) => {
+      const path = new URL(String(input), "https://manager.example").pathname;
       requests.push({
         path,
-        query: url.search,
         method: init?.method ?? "GET",
         signal: init?.signal ?? null,
       });
@@ -175,10 +120,7 @@ beforeEach(() => {
       if (intercepted) return intercepted;
       if (path === "/api/v1/auth/session")
         return authenticated
-          ? jsonResponse({
-              ...sessionFixture(),
-              expires_at: Math.floor(Date.now() / 1000) + 3600,
-            })
+          ? jsonResponse(sessionFixture())
           : jsonResponse({ error: { code: "authentication_required" } }, 403);
       if (path === "/api/v1/targets")
         return jsonResponse({
@@ -202,46 +144,20 @@ beforeEach(() => {
           ),
         );
       }
-      if (path === "/api/v1/node")
-        return jsonResponse({
-          node_id: LOCAL,
-          name: "Local fixture",
-          version: "test",
-          os: "linux",
-          arch: "x86_64",
-          capabilities: ["local_administration"],
-        });
+      if (path === "/api/v1/node") return jsonResponse(nodeFixture(LOCAL));
       if (path === "/api/v1/proxy/policy")
-        return jsonResponse({
-          saved_revision: "9",
-          applied_revision: null,
-          durable_applied_revision: null,
-          proxy_running: false,
-          user_count: 0,
-          credential_count: 0,
-        });
-      if (path === "/api/v1/proxy/owner")
-        return jsonResponse({
-          controller_node_id: null,
-          epoch: "1",
-          last_terminal_command: "0",
-        });
+        return jsonResponse(policyFixture(LOCAL, { saved_revision: "9" }));
       if (path === "/api/v1/proxy/prefixes")
         return jsonResponse({ revision: "9", items: [], next_cursor: null });
       if (path === "/api/v1/proxy/addresses")
         return jsonResponse({
           revision: "9",
-          items: [record().address],
+          items: [record().item],
           next_cursor: null,
         });
       throw new Error(`Unexpected fixture path ${path}`);
-    }),
+    },
   );
-});
-afterEach(() => {
-  cleanup();
-  vi.restoreAllMocks();
-  vi.unstubAllGlobals();
 });
 
 describe("exact read-only resource address navigation", () => {
@@ -334,14 +250,11 @@ describe("exact read-only resource address navigation", () => {
     onRead = (path) =>
       path === exactPath(PEER)
         ? Promise.resolve(
-            jsonResponse(
-              { error: { code: "address_lookup_unsupported" } },
-              502,
-            ),
+            jsonResponse({ error: { code: "node_protocol_unsupported" } }, 502),
           )
         : undefined;
     await readAgain();
-    await screen.findByText(messages["resources.lookupUnsupported"]);
+    await screen.findByText(messages["resources.upgradeTarget"]);
     onRead = (path) =>
       path === exactPath(PEER)
         ? Promise.reject(new TypeError("Synthetic transport failure"))
@@ -349,44 +262,38 @@ describe("exact read-only resource address navigation", () => {
     await readAgain();
     await screen.findByText(messages["resources.lookupFailed"]);
     expect(screen.getByTestId("phase").textContent).toBe("authenticated");
-    expect(exactReads()).toHaveLength(3);
+    expect(exactReads().map(({ path }) => path)).toEqual([
+      exactPath(PEER),
+      exactPath(PEER),
+      exactPath(PEER),
+    ]);
     expect(
       requests.some(({ path }) => path.startsWith("/api/v1/proxy/addresses")),
     ).toBe(false);
   });
 
   it("cancels target metadata and exact reads across scope changes and Back/Forward", async () => {
-    const oldTarget = deferred<Response>();
+    const oldTarget = Promise.withResolvers<Response>();
     onRead = (path) =>
       path === `/api/v1/targets/${PEER}` ? oldTarget.promise : undefined;
     mount(resourcesHref(PEER, ADDRESS));
-    await waitFor(() =>
-      expect(
-        requests.some(({ path }) => path === `/api/v1/targets/${PEER}`),
-      ).toBe(true),
-    );
-    const targetSignal = requests.find(
-      ({ path }) => path === `/api/v1/targets/${PEER}`,
-    )?.signal;
+    const targetRequest = () =>
+      requests.find(({ path }) => path === `/api/v1/targets/${PEER}`);
+    await waitFor(() => expect(targetRequest()).toBeDefined());
+    const targetSignal = targetRequest()!.signal;
     fireEvent.click(screen.getByRole("link", { name: "test.other" }));
     await screen.findByText("2001:db8::30");
     expect(targetSignal?.aborted).toBe(true);
     await act(async () => oldTarget.resolve(jsonResponse(target(PEER))));
-    expect(exactReads().some(({ path }) => path === exactPath(PEER))).toBe(
-      false,
-    );
-    const oldAddress = deferred<Response>();
+    const peerRead = () =>
+      exactReads().find(({ path }) => path === exactPath(PEER));
+    expect(peerRead()).toBeUndefined();
+    const oldAddress = Promise.withResolvers<Response>();
     onRead = (path) =>
       path === exactPath(PEER) ? oldAddress.promise : undefined;
     fireEvent.click(screen.getByRole("button", { name: "test.back" }));
-    await waitFor(() =>
-      expect(exactReads().some(({ path }) => path === exactPath(PEER))).toBe(
-        true,
-      ),
-    );
-    const addressSignal = exactReads().find(
-      ({ path }) => path === exactPath(PEER),
-    )?.signal;
+    await waitFor(() => expect(peerRead()).toBeDefined());
+    const addressSignal = peerRead()!.signal;
     fireEvent.click(screen.getByRole("button", { name: "test.forward" }));
     await screen.findByText("2001:db8::30");
     expect(addressSignal?.aborted).toBe(true);
@@ -403,7 +310,7 @@ describe("exact read-only resource address navigation", () => {
   });
 
   it("keeps cancelled and session-invalidated reads from restoring a current detail", async () => {
-    const cancelled = deferred<Response>();
+    const cancelled = Promise.withResolvers<Response>();
     onRead = (path) =>
       path === exactPath(PEER) ? cancelled.promise : undefined;
     mount(resourcesHref(PEER, ADDRESS));
@@ -418,7 +325,7 @@ describe("exact read-only resource address navigation", () => {
       cancelled.resolve(jsonResponse(record("192.0.2.98"))),
     );
     expect(screen.queryByText("192.0.2.98")).toBeNull();
-    const late = deferred<Response>();
+    const late = Promise.withResolvers<Response>();
     onRead = (path) => (path === exactPath(PEER) ? late.promise : undefined);
     await readAgain();
     await waitFor(() => expect(exactReads()).toHaveLength(2));

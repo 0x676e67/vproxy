@@ -17,7 +17,6 @@ import {
   Typography,
 } from "antd";
 import {
-  useCallback,
   useEffect,
   useEffectEvent,
   useId,
@@ -28,33 +27,34 @@ import {
 import { Link } from "@umijs/max";
 import { ApiError, apiError, type ManagementClient } from "../../api/client";
 import {
+  connectionGrant,
+  connectionOperations,
   connectionPreview,
+  supportsPreset,
   type ConnectionInput,
   type ConnectionOperation,
   type ConnectionRoute,
 } from "../../api/connection";
-import { errorMessage } from "../../api/messages";
+import { errorMessage, policyState } from "../../api/messages";
 import { clientExamples } from "../../api/clientExamples";
 import { diagnosticProfile } from "../../api/diagnosticProfile";
 import {
   connectionUrl,
   endpointChoices,
-  type EndpointCatalog,
+  endpointProtocols,
+  type ConnectionExport,
+  type EndpointChoice,
+  type EndpointProtocol,
 } from "../../api/endpoints";
-import type {
-  Preset,
-  PresetCapability,
-  UserPresetView,
-} from "../../api/presets";
-import { readPresetView, presetReads } from "../../api/remotePresets";
-import type {
-  ProxyCredential,
-  ProxyProtocol,
-  ProxyUser,
-  PolicyStatus,
+import { readPresetView, type Preset } from "../../api/presets";
+import { readPolicyContext, type PolicyContext } from "../../api/scope";
+import {
+  validCredentialSecret,
+  type ProxyCredential,
+  type ProxyUser,
 } from "../../api/proxy";
-import type { PermissionView } from "../../api/routing";
 import { useManagement } from "../../auth/context";
+import type { SessionWork } from "../../auth/session";
 import { useMessages } from "../../hooks/useMessages";
 import { CapabilityView } from "../Presets/Capability";
 import ClientExamples from "./ClientExamples";
@@ -64,41 +64,62 @@ import {
   readConnectionLabels,
   type ConnectionLabels,
 } from "./connectionLabels";
+import { connectionRoutes, reconcileConnectionRoute } from "./connectionState";
 import {
-  connectionPolicyState,
-  connectionRoutes,
-  reconcileConnectionRoute,
-} from "./connectionState";
-import { readConnectionDraft, writeConnectionDraft } from "./connectionDraft";
+  readConnectionDraft,
+  writeConnectionDraft,
+  type ConnectionDraft,
+} from "./connectionDraft";
 
-interface Snapshot {
-  presets: UserPresetView;
-  permission: PermissionView;
-  capability: PresetCapability;
-  endpoints: EndpointCatalog | null;
-  policy: PolicyStatus;
-}
+type Snapshot = Awaited<ReturnType<typeof snapshot>>;
 export const DIAGNOSTIC_PREVIEW_MS = 60_000;
-type Fields = {
-  endpoint: string;
-  host: string;
-  port: string;
-  protocol: ProxyProtocol | "https";
+type Fields = ConnectionDraft & {
   operation: ConnectionOperation;
   route_kind: ConnectionRoute["kind"];
   route_value: string;
   device: Preset | "none";
 };
-const tcp = (operation: string) =>
-  ["http_forward", "http_connect", "socks5_connect"].includes(operation);
-function connectionOperations(
-  protocol: Fields["protocol"],
-): ConnectionOperation[] {
-  return protocol === "http" || protocol === "https"
-    ? ["http_forward", "http_connect"]
-    : protocol === "socks5"
-      ? ["socks5_connect", "socks5_bind", "socks5_udp"]
-      : ["masque_udp"];
+const endpointFields: (keyof ConnectionDraft)[] = [
+  "endpoint",
+  "host",
+  "port",
+  "protocol",
+];
+
+function operationFor(
+  protocol: EndpointProtocol,
+  current?: ConnectionOperation,
+) {
+  const options = connectionOperations(protocol);
+  if (current && options.includes(current)) return current;
+  return connectionGrant(protocol) === "http" ? "http_connect" : options[0];
+}
+
+function selectEndpoint(
+  entry: EndpointChoice,
+  operation?: ConnectionOperation,
+) {
+  return {
+    endpoint: entry.key,
+    host: entry.host,
+    port: String(entry.port),
+    protocol: entry.protocol,
+    operation: operationFor(entry.protocol, operation),
+  };
+}
+
+/** Restarting a listener may reuse its index. Compare the complete destination. */
+function matchesEndpoint(choices: EndpointChoice[], draft: ConnectionDraft) {
+  return (
+    draft.endpoint === "manual" ||
+    choices.some(
+      (entry) =>
+        entry.key === draft.endpoint &&
+        entry.host === draft.host &&
+        String(entry.port) === draft.port &&
+        entry.protocol === draft.protocol,
+    )
+  );
 }
 
 /** One focus boundary, whether opened directly or inside the credential drawer. */
@@ -165,47 +186,23 @@ async function snapshot(
   peer: string | null,
   user: string,
   signal: AbortSignal,
-): Promise<Snapshot> {
-  const result = await readPresetView(
-    client,
-    peer,
-    async (api, signal) => {
-      const presets = await api.userPresets(user, signal);
-      const permission =
-        peer === null
-          ? await client.routePermission(user, signal)
-          : await client.targetRoutePermission(peer, user, signal);
-      if (permission.revision !== presets.revision)
-        throw new ApiError("server", "policy_conflict", 409);
-      return { presets, permission };
-    },
-    (value) => value.presets.revision,
-    signal,
+) {
+  const result = await readPresetView(client, peer, signal, () =>
+    client.userPresets(peer, user, signal),
   );
-  let endpoints: EndpointCatalog | null;
-  try {
-    endpoints = await (peer === null
-      ? client.proxyEndpoints(signal)
-      : client.targetEndpoints(peer, signal));
-  } catch (failure) {
-    const error = apiError(failure);
-    // Only absence of this new read contract permits manual entry. Permission,
-    // transport and malformed replies must not become permissive local data.
-    if (
-      error.kind !== "server" ||
-      !(
-        error.code === "remote_endpoints_unsupported" ||
-        (peer === null && error.status === 404 && error.code === "not_found")
-      )
-    )
-      throw failure;
-    endpoints = null;
-  }
+  const permission = await client.routePermission(peer, user, signal);
+  if (permission.revision !== result.data.revision)
+    throw new ApiError("server", "policy_conflict", 409);
+  const endpoints = await client.endpointSettings(peer, signal);
+  if (endpoints.node_id !== result.context.policy.node_id)
+    throw new ApiError("format");
   return {
-    ...result.data,
+    presets: result.data.item,
+    permission,
     capability: result.capability,
-    endpoints,
-    policy: result.context.policy,
+    choices: endpointChoices(endpoints),
+    proxyRunning: endpoints.proxy_running,
+    ...result.context,
   };
 }
 
@@ -235,279 +232,232 @@ export default function ConnectionModal({
   const epoch = controller.generation();
   const [form] = Form.useForm<Fields>();
   const formId = useId();
-  // Bind one-time input to the first authenticated render too. A session
-  // generation change must hide it until a new authorized read succeeds.
+  const identity = `${peer}:${user.id}:${credential.id}:${credential.verifier_revision}`;
+  const readable =
+    !credential.revoked && !user.deleted && credential.user_id === user.id;
+  const activeCredential = readable && user.active && credential.active;
+  // A one-time password may arrive before the first session check completes.
   const passwordGeneration = useRef<number | null>(
     state.session ? epoch : null,
   );
   if (passwordGeneration.current === null && state.session)
     passwordGeneration.current = epoch;
-  const [passwordInput, setPasswordInput] = useState({
-    value: initialSecret ?? "",
-    id: credential.id,
-    user: credential.user_id,
-    revision: credential.verifier_revision,
-    peer,
-  });
-  const password =
-    passwordInput.id === credential.id &&
-    passwordInput.user === credential.user_id &&
-    credential.user_id === user.id &&
-    passwordInput.revision === credential.verifier_revision &&
-    passwordInput.peer === peer &&
+  const [passwordInput, setPasswordInput] = useState<{
+    identity: string;
+    value: string | ApiError;
+  } | null>(initialSecret ? { identity, value: initialSecret } : null);
+  const passwordResult =
+    readable &&
     passwordGeneration.current === epoch &&
-    !credential.revoked &&
-    !user.deleted
+    passwordInput?.identity === identity
       ? passwordInput.value
-      : "";
-  const [view, setView] = useState<Snapshot | null>(null),
-    [error, setError] = useState<ApiError | null>(null);
-  const [loading, setLoading] = useState(true),
-    [busy, setBusy] = useState(false),
-    [refresh, setRefresh] = useState(0);
-  const [preview, setPreview] = useState<
-    | (ReturnType<typeof connectionPreview> & {
-        examples: ReturnType<typeof clientExamples>;
-        operation: ConnectionOperation;
-        generation: number;
-        diagnostic: ReturnType<typeof diagnosticProfile>;
-        owner: object;
-        expires: number;
-        serial: number;
-        peer: string | null;
-        userId: string;
-        credentialId: string;
-        session: typeof state.session;
-      })
-    | null
-  >(null);
-  const [copyStatus, setCopyStatus] = useState<"copied" | "failed" | null>(
-    null,
+      : null;
+  const password = typeof passwordResult === "string" ? passwordResult : "";
+  const [view, setView] = useState<Snapshot | null>(null);
+  const [error, setError] = useState<ApiError | null>(null);
+  const [reading, setReading] = useState<"snapshot" | "action" | null>(
+    "snapshot",
   );
-  const [downloadStatus, setDownloadStatus] = useState<
-    "requested" | "failed" | null
-  >(null);
-  const [diagnosticStatus, setDiagnosticStatus] = useState<
-    "requested" | "failed" | null
-  >(null);
-  const [expiredDiagnostic, setExpiredDiagnostic] = useState<object | null>(
-    null,
-  );
-  const diagnosticOwner = useRef<object | null>(null);
+  const pending = useRef<AbortController | null>(null);
+  const blocked = reading !== null || !state.session || state.busy;
+  const canClose =
+    reading === null || (reading === "snapshot" && peer === null);
+  const [generated, setGenerated] = useState<{
+    identity: string;
+    epoch: number;
+    connection: ConnectionExport;
+    effective: Preset | null;
+    diagnostic: ReturnType<typeof diagnosticProfile>;
+    expires: number;
+  } | null>(null);
+  const preview =
+    generated?.identity === identity && generated.epoch === epoch
+      ? generated
+      : null;
+  const [feedback, setFeedback] = useState<{
+    copy?: "copied" | "failed";
+    download?: "requested" | "failed";
+    diagnostic?: "requested" | "failed";
+  }>({});
+  const { copy: copyStatus, download: downloadStatus } = feedback;
   const downloadUrls = useRef(new Map<string, number>());
-  const [labels, setLabels] = useState<ConnectionLabels | null>(null);
-  const [labelError, setLabelError] = useState<ApiError | null>(null);
+  const [labels, setLabels] = useState<ConnectionLabels | ApiError | null>(
+    null,
+  );
   const [manualOpen, setManualOpen] = useState(true);
   const [deviceOpen, setDeviceOpen] = useState(false);
-  const [endpointChanged, setEndpointChanged] = useState(false);
   const [draftUnavailable, setDraftUnavailable] = useState(false);
   const initialEndpoint = useRef(false);
-  const pending = useRef<AbortController | null>(null),
-    serial = useRef(0);
-  const passwordRequest = useRef<AbortController | null>(null);
-  const automaticPassword = useRef<string | null>(null);
-  const automaticPreview = useRef(false);
-  const [passwordError, setPasswordError] = useState<ApiError | null>(null);
   const secret = useRef(password);
   secret.current = password;
-  const currentScope = useRef({ user, credential, peer });
-  currentScope.current = { user, credential, peer };
   const protocol =
     Form.useWatch("protocol", form) ?? user.protocols[0] ?? "http";
   const operation = Form.useWatch("operation", form);
   const endpoint = Form.useWatch("endpoint", form);
+  const endpointChanged = view !== null && endpoint === undefined;
   const device = Form.useWatch("device", form) ?? "none";
-  const load = useCallback(() => {
-    const session = state.session;
-    if (!session || state.busy || readBlocked) return;
-    if (passwordRequest.current) {
-      passwordRequest.current.abort();
-      passwordRequest.current = null;
-    }
-    pending.current?.abort();
-    // A replacement observation owns loading now. The aborted preview's
-    // finally cannot clear busy after pending is reassigned to this read.
-    setBusy(false);
-    const request = new AbortController(),
-      id = ++serial.current;
+  function clearPreview() {
+    setGenerated(null);
+    setFeedback({});
+  }
+
+  // Only one observation may use this form at a time. A synchronous owner
+  // also covers clicks before React commits the disabled state.
+  async function read<T>(
+    work: SessionWork<T>,
+    kind: "snapshot" | "action" = "action",
+  ) {
+    if (!state.session || state.busy || readBlocked || pending.current) return;
+    const request = new AbortController();
     pending.current = request;
-    setLoading(true);
+    setReading(kind);
+    let result: T | ApiError;
+    try {
+      result = await controller.resource(state.session, work, request.signal);
+    } catch (failure) {
+      result = apiError(failure);
+    } finally {
+      if (pending.current === request) {
+        pending.current = null;
+        setReading(null);
+      }
+    }
+    return !request.signal.aborted && epoch === controller.generation()
+      ? result
+      : undefined;
+  }
+
+  function restoreForm(value: Snapshot, administrator: string) {
+    form.setFieldsValue(
+      reconcileConnectionRoute(
+        value.permission.item,
+        form.getFieldValue("route_kind"),
+        form.getFieldValue("route_value"),
+      ),
+    );
+    const { choices } = value;
+    if (initialEndpoint.current) {
+      const draft = form.getFieldsValue(endpointFields);
+      if (draft.endpoint !== undefined && !matchesEndpoint(choices, draft)) {
+        // Keep the previous address visible, but require a new selection.
+        form.setFieldValue("endpoint", undefined);
+        setManualOpen(true);
+      }
+      return;
+    }
+    initialEndpoint.current = true;
+    const saved = readConnectionDraft({
+      administrator,
+      node: value.policy.node_id,
+      user: user.id,
+      credential: credential.id,
+    });
+    setDraftUnavailable(saved.unavailable);
+    if (endpointFields.some((name) => form.isFieldTouched(name))) return;
+    if (saved.value) {
+      const draft = saved.value;
+      const allowed = allowedProtocols.includes(draft.protocol);
+      form.setFieldsValue({
+        ...draft,
+        endpoint:
+          allowed && matchesEndpoint(choices, draft)
+            ? draft.endpoint
+            : undefined,
+        protocol: allowed ? draft.protocol : undefined,
+        operation: allowed ? operationFor(draft.protocol) : undefined,
+      });
+      setManualOpen(true);
+    } else {
+      const endpoint = choices.find((entry) =>
+        allowedProtocols.includes(entry.protocol),
+      );
+      if (endpoint) form.setFieldsValue(selectEndpoint(endpoint));
+    }
+  }
+
+  function replacePassword(value: string | ApiError) {
+    passwordGeneration.current = epoch;
+    secret.current = typeof value === "string" ? value : "";
+    setPasswordInput({ identity, value });
+    clearPreview();
+  }
+  async function readPassword(initial?: PolicyContext) {
+    if (!readable || readBlocked || pending.current) return false;
+    replacePassword("");
+    const value = await read(async (client, csrf, signal) => {
+      const context =
+        initial ?? (await readPolicyContext(client, peer, signal));
+      const result = await client.credentialSecret(
+        context,
+        credential,
+        csrf,
+        signal,
+      );
+      return result.secret;
+    });
+    if (value === undefined) return false;
+    replacePassword(value);
+    return true;
+  }
+
+  async function load() {
+    if (
+      !state.session ||
+      state.busy ||
+      readBlocked ||
+      !readable ||
+      pending.current
+    )
+      return;
     setView(null);
     setError(null);
-    setPreview(null);
-    automaticPreview.current = false;
-    diagnosticOwner.current = null;
-    setDiagnosticStatus(null);
-    setCopyStatus(null);
-    setDownloadStatus(null);
+    clearPreview();
     setLabels(null);
-    setLabelError(null);
-    void controller
-      .resource(
-        session,
-        (client, _csrf, signal) => snapshot(client, peer, user.id, signal),
-        request.signal,
-      )
-      .then((value) => {
-        if (
-          !request.signal.aborted &&
-          id === serial.current &&
-          epoch === controller.generation()
-        ) {
-          if (pending.current === request) pending.current = null;
-          setView(value);
-          setLoading(false);
-          form.setFieldsValue(
-            reconcileConnectionRoute(
-              value.permission.permission,
-              form.getFieldValue("route_kind"),
-              form.getFieldValue("route_value"),
-            ),
-          );
-          if (!initialEndpoint.current) {
-            initialEndpoint.current = true;
-            const choices = value.endpoints
-              ? endpointChoices(value.endpoints)
-              : [];
-            const saved = value.endpoints
-              ? readConnectionDraft({
-                  administrator: session.administrator.id,
-                  node: value.endpoints.node_id,
-                  user: user.id,
-                  credential: credential.id,
-                })
-              : null;
-            setDraftUnavailable(saved?.unavailable ?? false);
-            const untouched = !(
-              ["endpoint", "host", "port", "protocol"] as const
-            ).some((name) => form.isFieldTouched(name));
-            if (saved?.value && untouched) {
-              const savedEndpoint = saved.value;
-              const allowed = user.protocols.includes(
-                savedEndpoint.protocol === "https"
-                  ? "http"
-                  : savedEndpoint.protocol,
-              );
-              const matches =
-                savedEndpoint.endpoint === "manual" ||
-                choices.some(
-                  (entry) =>
-                    entry.key === savedEndpoint.endpoint &&
-                    entry.host === savedEndpoint.host &&
-                    String(entry.port) === savedEndpoint.port &&
-                    entry.protocol === savedEndpoint.protocol,
-                );
-              form.setFieldsValue({
-                ...savedEndpoint,
-                endpoint:
-                  allowed && matches ? savedEndpoint.endpoint : undefined,
-                protocol: allowed ? savedEndpoint.protocol : undefined,
-                operation: allowed
-                  ? savedEndpoint.protocol === "socks5"
-                    ? "socks5_connect"
-                    : savedEndpoint.protocol === "masque"
-                      ? "masque_udp"
-                      : "http_connect"
-                  : undefined,
-              });
-              setEndpointChanged(!allowed || !matches);
-              setManualOpen(true);
-            } else {
-              const endpoint = choices.find((entry) =>
-                user.protocols.includes(
-                  entry.protocol === "https" ? "http" : entry.protocol,
-                ),
-              );
-              if (endpoint && untouched)
-                form.setFieldsValue({
-                  endpoint: endpoint.key,
-                  host: endpoint.host,
-                  port: String(endpoint.port),
-                  protocol: endpoint.protocol,
-                  operation:
-                    endpoint.protocol === "socks5"
-                      ? "socks5_connect"
-                      : endpoint.protocol === "masque"
-                        ? "masque_udp"
-                        : "http_connect",
-                });
-            }
-          } else {
-            const selected = form.getFieldValue("endpoint");
-            if (selected !== "manual" && selected !== undefined) {
-              const endpoint =
-                value.endpoints &&
-                endpointChoices(value.endpoints).find(
-                  (entry) => entry.key === selected,
-                );
-              if (
-                !endpoint ||
-                endpoint.host !== form.getFieldValue("host") ||
-                String(endpoint.port) !== form.getFieldValue("port") ||
-                endpoint.protocol !== form.getFieldValue("protocol")
-              ) {
-                // Listener indexes may be reused after a node restart. Do not
-                // relabel old values as a new endpoint or auto-switch it. Keep
-                // the address visible while requiring an explicit selection.
-                form.setFieldValue("endpoint", undefined);
-                setEndpointChanged(true);
-                setManualOpen(true);
-              }
-            }
-          }
-        }
-      })
-      .catch((failure) => {
-        if (
-          !request.signal.aborted &&
-          id === serial.current &&
-          epoch === controller.generation()
-        ) {
-          if (pending.current === request) pending.current = null;
-          setError(apiError(failure));
-          setLoading(false);
-        }
-      });
+    const current = await read(
+      (client, _csrf, signal) => snapshot(client, peer, user.id, signal),
+      "snapshot",
+    );
+    if (!current) return;
+    if (current instanceof ApiError) {
+      setError(current);
+      return;
+    }
+    setView(current);
+    restoreForm(current, state.session.administrator.id);
+    // A missing saved password does not prevent a non-secret preview. Keep
+    // the failure visible until the operator explicitly requests another read.
+    if (passwordResult === null && !(await readPassword(current))) return;
+    const fields = form.getFieldsValue(true);
+    if (
+      fields.endpoint &&
+      fields.host &&
+      fields.port &&
+      fields.operation &&
+      fields.route_kind
+    )
+      await generate(fields, current);
+  }
+  const loadSnapshot = useEffectEvent(load);
+  useEffect(() => {
+    setReading(null);
+    void loadSnapshot();
+    return () => {
+      pending.current?.abort();
+      pending.current = null;
+    };
   }, [
     controller,
     state.session,
     state.busy,
-    peer,
-    user.id,
-    credential.id,
+    identity,
     epoch,
     readBlocked,
-    form,
+    readable,
     user.protocols,
   ]);
   useEffect(() => {
-    load();
-    return () => {
-      serial.current++;
-      pending.current?.abort();
-      passwordRequest.current?.abort();
-    };
-  }, [load, refresh]);
-  useEffect(() => {
-    onBusy(busy || (peer !== null && loading));
-  }, [busy, loading, peer, onBusy]);
-  useEffect(
-    () => () => {
-      const request = passwordRequest.current;
-      if (request) {
-        passwordRequest.current = null;
-        request.abort();
-        setBusy(false);
-      }
-    },
-    [
-      credential.id,
-      credential.verifier_revision,
-      credential.revoked,
-      user.deleted,
-      peer,
-    ],
-  );
+    onBusy(!canClose);
+  }, [canClose, onBusy]);
   useEffect(
     () => () => {
       secret.current = "";
@@ -525,483 +475,183 @@ export default function ConnectionModal({
     },
     [epoch],
   );
+  function expireDiagnostic() {
+    setGenerated((previous) =>
+      previous === preview && previous?.diagnostic
+        ? { ...previous, expires: 0 }
+        : previous,
+    );
+  }
   useEffect(() => {
-    if (!preview?.diagnostic) return;
-    const owner = preview.owner;
+    if (!preview?.diagnostic || !preview.expires) return;
     const timer = window.setTimeout(
-      () => {
-        if (diagnosticOwner.current === owner) setExpiredDiagnostic(owner);
-      },
+      expireDiagnostic,
       Math.max(1, Math.ceil(preview.expires - performance.now()) + 1),
     );
     return () => window.clearTimeout(timer);
   }, [preview]);
-  const blocked = busy || loading || state.busy;
-  const canClose = !busy && !(peer !== null && loading);
-  function replacePassword(value: string) {
-    passwordGeneration.current = epoch;
-    setPasswordInput({
-      value,
-      id: credential.id,
-      user: credential.user_id,
-      revision: credential.verifier_revision,
-      peer,
-    });
-    setPreview(null);
-    diagnosticOwner.current = null;
-    setDiagnosticStatus(null);
-    setCopyStatus(null);
-    setDownloadStatus(null);
-  }
-  async function readPassword() {
-    const session = state.session;
-    if (
-      !session ||
-      blocked ||
-      readBlocked ||
-      pending.current ||
-      passwordRequest.current ||
-      credential.revoked ||
-      user.deleted ||
-      credential.user_id !== user.id
-    )
-      return;
-    const request = new AbortController();
-    const currentSerial = serial.current;
-    passwordRequest.current = request;
-    setBusy(true);
-    setPasswordError(null);
-    replacePassword("");
-    try {
-      const result = await controller.resource(
-        session,
-        async (client, csrf, signal) => {
-          const node = await client.node(signal);
-          if (peer !== null) {
-            const target = await client.target(peer, signal);
-            const policy = await client.targetPolicy(peer, signal);
-            if (
-              policy.controller_node_id !== node.node_id ||
-              !target.active ||
-              target.retired ||
-              target.rollback_detected
-            )
-              throw new ApiError("server", "node_control_denied", 403);
-            return client.targetCredentialSecret(
-              peer,
-              credential,
-              {
-                expected_node_id: peer,
-                expected_target_revision: target.revision,
-                user_id: credential.user_id,
-                controller_epoch: policy.controller_epoch,
-                verifier_revision: credential.verifier_revision,
-              },
-              csrf,
-              signal,
-            );
-          }
-          const owner = await client.owner(signal);
-          if (owner.controller_node_id !== null)
-            throw new ApiError("server", "node_control_denied", 403);
-          return client.credentialSecret(
-            credential,
-            {
-              expected_node_id: node.node_id,
-              controller_epoch: owner.epoch,
-              verifier_revision: credential.verifier_revision,
-            },
-            csrf,
-            signal,
-          );
-        },
-        request.signal,
-      );
-      try {
-        if (
-          !request.signal.aborted &&
-          currentSerial === serial.current &&
-          epoch === controller.generation() &&
-          controller.snapshot().session === session &&
-          currentScope.current.peer === peer &&
-          currentScope.current.user.id === user.id &&
-          !currentScope.current.user.deleted &&
-          currentScope.current.credential.id === credential.id &&
-          currentScope.current.credential.user_id === user.id &&
-          currentScope.current.credential.verifier_revision ===
-            credential.verifier_revision &&
-          !currentScope.current.credential.revoked
-        ) {
-          replacePassword(result.secret);
-        }
-      } finally {
-        result.secret = "";
-      }
-    } catch (cause) {
-      if (
-        !request.signal.aborted &&
-        currentSerial === serial.current &&
-        epoch === controller.generation()
-      ) {
-        setPasswordError(apiError(cause));
-      }
-    } finally {
-      if (passwordRequest.current === request) passwordRequest.current = null;
-      if (
-        !request.signal.aborted &&
-        currentSerial === serial.current &&
-        epoch === controller.generation()
-      )
-        setBusy(false);
-    }
-  }
-  const readStoredPassword = useEffectEvent(readPassword);
-  useEffect(() => {
-    const identity = `${epoch}:${peer}:${user.id}:${credential.id}:${credential.verifier_revision}`;
-    if (
-      pending.current ||
-      passwordRequest.current ||
-      !view ||
-      blocked ||
-      readBlocked ||
-      password ||
-      credential.revoked ||
-      user.deleted ||
-      credential.user_id !== user.id ||
-      automaticPassword.current === identity
-    )
-      return;
-    // Opening this workspace is the request to view its saved password. A
-    // failure stays visible and never starts a retry/rotation loop.
-    automaticPassword.current = identity;
-    void readStoredPassword();
-  }, [
-    view,
-    blocked,
-    readBlocked,
-    password,
-    epoch,
-    peer,
-    user.id,
-    user.deleted,
-    credential.id,
-    credential.user_id,
-    credential.verifier_revision,
-    credential.revoked,
-  ]);
-  const routes = view ? connectionRoutes(view.permission.permission) : [];
-  const allowedProtocols = user.protocols.flatMap((value) =>
-    value === "http" ? ["http", "https"] : [value],
+  const routes = view ? connectionRoutes(view.permission.item) : [];
+  const allowedProtocols = endpointProtocols.filter((protocol) =>
+    user.protocols.includes(connectionGrant(protocol)),
   );
-  const endpoints = view?.endpoints
-    ? endpointChoices(view.endpoints).filter((entry) =>
-        allowedProtocols.includes(entry.protocol),
-      )
+  const endpoints = view
+    ? view.choices.filter((entry) => allowedProtocols.includes(entry.protocol))
     : [];
+  const runtime = view && policyState(view.policy);
   const runtimeMismatch =
-    view?.endpoints &&
-    view.endpoints.proxy_running !== view.policy.proxy_running;
+    view && view.proxyRunning !== view.policy.proxy_running;
   const operations = connectionOperations(protocol);
   const rememberEndpoint = () => {
-    if (!state.session || !view?.endpoints || epoch !== controller.generation())
-      return;
+    if (!state.session || !view || epoch !== controller.generation()) return;
     const result = writeConnectionDraft(
       {
         administrator: state.session.administrator.id,
-        node: view.endpoints.node_id,
+        node: view.policy.node_id,
         user: user.id,
         credential: credential.id,
       },
-      form.getFieldsValue(["endpoint", "host", "port", "protocol"]),
+      form.getFieldsValue(endpointFields),
     );
     if (result !== "incomplete") setDraftUnavailable(result === "unavailable");
   };
-  const generate = async (fields: Fields) => {
+  function closeWorkspace() {
+    if (!canClose) return;
+    rememberEndpoint();
+    replacePassword("");
+    close();
+  }
+
+  async function generate(fields: Fields, initial?: Snapshot) {
     if (
-      !state.session ||
-      blocked ||
-      pending.current ||
-      passwordRequest.current ||
-      !view ||
-      user.deleted ||
-      !user.active ||
-      credential.revoked ||
-      !credential.active ||
-      credential.user_id !== user.id
+      !activeCredential ||
+      (!initial && !view) ||
+      readBlocked ||
+      pending.current
     )
       return false;
-    // React's disabled state can lag a same-batch click or effect. Acquire
-    // request ownership synchronously before starting another async action.
-    automaticPreview.current = true;
-    const request = new AbortController(),
-      id = ++serial.current;
-    pending.current = request;
-    setBusy(true);
     setError(null);
-    setPreview(null);
-    diagnosticOwner.current = null;
-    setDiagnosticStatus(null);
-    setCopyStatus(null);
-    setDownloadStatus(null);
-    try {
-      const result = await controller.resource(
-        state.session,
-        async (client, _csrf, signal) => {
-          const current = await snapshot(client, peer, user.id, signal);
-          if (fields.endpoint !== "manual") {
-            const endpoint =
-              current.endpoints &&
-              endpointChoices(current.endpoints).find(
-                (entry) => entry.key === fields.endpoint,
-              );
-            if (
-              !endpoint ||
-              endpoint.protocol !== fields.protocol ||
-              endpoint.host !== fields.host ||
-              String(endpoint.port) !== fields.port
-            )
-              throw new ApiError("server", "policy_conflict", 409);
-          }
-          const route: ConnectionRoute =
-            fields.route_kind === "default"
-              ? { kind: "default" }
-              : fields.route_kind === "pool" || fields.route_kind === "exit"
-                ? { kind: fields.route_kind, id: fields.route_value }
-                : { kind: fields.route_kind, value: fields.route_value };
-          const pool =
-            route.kind === "pool"
-              ? await presetReads(client, peer).poolPreset(route.id, signal)
-              : null;
-          if (pool && pool.revision !== current.presets.revision)
-            throw new ApiError("server", "policy_conflict", 409);
-          const input: ConnectionInput = {
-            login: credential.login,
-            protocol: fields.protocol,
-            operation: fields.operation,
-            host: fields.host,
-            port: fields.port,
-            route,
-            device: fields.device === "none" ? null : fields.device,
-          };
-          const preview = connectionPreview(input, {
-            protocols: user.protocols,
-            permission: current.permission.permission,
-            user: current.presets.presets,
-            pool: pool?.preset ?? null,
-            capability: current.capability,
-          });
-          // Validate export syntax inside this recoverable action, not while
-          // rendering user-entered fields (for example a multicast host).
-          connectionUrl(preview);
-          const examples = clientExamples({
-            protocol: preview.protocol,
-            host: preview.host,
-            port: preview.port,
-            username: preview.username,
-            operation: fields.operation,
-          });
-          const diagnostic = diagnosticProfile({
-            protocol: preview.protocol,
-            host: preview.host,
-            port: preview.port,
-            username: preview.username,
-            operation: fields.operation,
-          });
-          return {
-            current,
-            preview: {
-              ...preview,
-              operation: fields.operation,
-              examples,
-              diagnostic,
-            },
-          };
-        },
-        request.signal,
-      );
+    clearPreview();
+    const result = await read(async (client, _csrf, signal) => {
+      // Opening and refreshing already observed this exact policy and catalog.
+      // Explicit generation always rechecks both, including the listener tuple.
+      const current =
+        initial ?? (await snapshot(client, peer, user.id, signal));
+      if (!matchesEndpoint(current.choices, fields))
+        throw new ApiError("server", "policy_conflict", 409);
+      const route: ConnectionRoute =
+        fields.route_kind === "default"
+          ? { kind: "default" }
+          : fields.route_kind === "pool" || fields.route_kind === "exit"
+            ? { kind: fields.route_kind, id: fields.route_value }
+            : { kind: fields.route_kind, value: fields.route_value };
+      const pool =
+        route.kind === "pool"
+          ? await client.poolPreset(peer, route.id, signal)
+          : null;
+      if (pool && pool.revision !== current.permission.revision)
+        throw new ApiError("server", "policy_conflict", 409);
+      const input: ConnectionInput = {
+        login: credential.login,
+        protocol: fields.protocol,
+        operation: fields.operation,
+        host: fields.host,
+        port: fields.port,
+        route,
+        device: fields.device === "none" ? null : fields.device,
+      };
+      const preview = connectionPreview(input, {
+        protocols: user.protocols,
+        permission: current.permission.item,
+        user: current.presets,
+        pool: pool?.item ?? null,
+        capability: current.capability,
+      });
+      const { effective_preset, ...destination } = preview;
+      const connection = { ...destination, operation: fields.operation };
+      // Check export syntax here so malformed manual input follows the form's
+      // recoverable error path before authenticated examples are rendered.
+      return {
+        current,
+        connection,
+        effective: effective_preset,
+        diagnostic: diagnosticProfile(connection),
+      };
+    });
+    if (result instanceof ApiError) setError(result);
+    else if (result) {
+      const { current, ...preview } = result;
+      setView(current);
       if (
-        !request.signal.aborted &&
-        id === serial.current &&
-        epoch === controller.generation()
-      ) {
-        setView(result.current);
-        if (labels?.revision !== result.current.permission.revision)
-          setLabels(null);
-        const owner = Object.freeze({});
-        diagnosticOwner.current = owner;
-        setExpiredDiagnostic(null);
-        setPreview({
-          ...result.preview,
-          generation: epoch,
-          owner,
-          expires: performance.now() + DIAGNOSTIC_PREVIEW_MS,
-          serial: id,
-          peer,
-          userId: user.id,
-          credentialId: credential.id,
-          session: state.session,
-        });
-      }
-    } catch (failure) {
-      if (
-        !request.signal.aborted &&
-        id === serial.current &&
-        epoch === controller.generation()
+        labels &&
+        !(labels instanceof ApiError) &&
+        labels.revision !== current.permission.revision
       )
-        setError(apiError(failure));
-    } finally {
-      if (pending.current === request) {
-        pending.current = null;
-        setBusy(false);
-      }
+        setLabels(null);
+      setGenerated({
+        ...preview,
+        identity,
+        epoch,
+        expires: performance.now() + DIAGNOSTIC_PREVIEW_MS,
+      });
     }
     return false;
-  };
-  const readLabels = async () => {
-    if (
-      !state.session ||
-      blocked ||
-      pending.current ||
-      passwordRequest.current ||
-      !view
-    )
-      return;
-    const request = new AbortController(),
-      id = ++serial.current;
-    pending.current = request;
-    setBusy(true);
+  }
+  async function readLabels() {
+    if (!view || readBlocked || pending.current) return;
+    expireDiagnostic();
     setLabels(null);
-    setLabelError(null);
-    try {
-      const result = await controller.resource(
-        state.session,
-        (client, _csrf, signal) =>
-          readConnectionLabels(client, peer, view.permission, signal),
-        request.signal,
-      );
-      if (
-        !request.signal.aborted &&
-        id === serial.current &&
-        epoch === controller.generation()
-      )
-        setLabels(result);
-    } catch (failure) {
-      if (
-        !request.signal.aborted &&
-        id === serial.current &&
-        epoch === controller.generation()
-      )
-        setLabelError(apiError(failure));
-    } finally {
-      if (pending.current === request) {
-        pending.current = null;
-        setBusy(false);
-      }
-    }
-  };
-  const generateInitialPreview = useEffectEvent(() => {
-    const fields = form.getFieldsValue(true);
-    if (
-      !fields.endpoint ||
-      !fields.host ||
-      !fields.port ||
-      !fields.operation ||
-      !fields.route_kind
-    )
-      return;
-    automaticPreview.current = true;
-    void generate(fields);
-  });
-  useEffect(() => {
-    if (
-      view &&
-      !blocked &&
-      !readBlocked &&
-      !pending.current &&
-      !passwordRequest.current &&
-      !automaticPreview.current
-    )
-      generateInitialPreview();
-  }, [view, blocked, readBlocked, password]);
-  // Read generation and the current secret at the action boundary, too: a
-  // session change can precede React's next render of these enabled buttons.
-  const canUsePassword = () =>
-    epoch === controller.generation() &&
-    state.phase === "authenticated" &&
-    !!state.session &&
-    state.session === controller.snapshot().session &&
-    !controller.snapshot().busy &&
-    !blocked &&
-    !readBlocked &&
-    user.active &&
-    !user.deleted &&
-    credential.active &&
-    !credential.revoked &&
-    credential.user_id === user.id &&
-    /^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$/.test(secret.current);
-  const canExport = () =>
-    !!preview &&
-    preview.generation === epoch &&
-    canUsePassword() &&
-    user.protocols.includes(
-      preview.protocol === "https" ? "http" : preview.protocol,
-    ) &&
-    preview.protocol !== "masque";
-  const copyPassword = async () => {
-    if (!canUsePassword()) return;
-    const generation = controller.generation();
-    try {
-      await navigator.clipboard.writeText(secret.current);
-      if (generation === controller.generation()) setCopyStatus("copied");
-    } catch {
-      if (generation === controller.generation()) setCopyStatus("failed");
-    }
-  };
-  // No password is required or accessed. Bind the public profile to the exact
-  // checked preview, including invalidation before React's next render.
-  const canExportDiagnostic = () =>
-    !!preview?.diagnostic &&
-    diagnosticOwner.current === preview.owner &&
-    preview.serial === serial.current &&
-    preview.peer === peer &&
-    preview.userId === user.id &&
-    preview.credentialId === credential.id &&
-    preview.session === state.session &&
-    preview.session === controller.snapshot().session &&
-    preview.generation === epoch &&
-    epoch === controller.generation() &&
-    performance.now() <= preview.expires &&
-    state.phase === "authenticated" &&
-    !controller.snapshot().busy &&
-    !blocked &&
-    !readBlocked &&
-    user.active &&
-    !user.deleted &&
-    credential.active &&
-    !credential.revoked &&
-    credential.user_id === user.id &&
-    user.protocols.includes(
-      preview.protocol === "https" ? "http" : preview.protocol,
+    const result = await read((client, _csrf, signal) =>
+      readConnectionLabels(client, peer, view.permission, signal),
     );
-  const copyAuthenticatedUrl = async () => {
-    if (!canExport() || !preview) return;
-    const generation = controller.generation();
-    setCopyStatus(null);
+    if (result) setLabels(result);
+  }
+
+  // A session change can precede React's next render of an enabled button.
+  const currentCredential = () =>
+    activeCredential &&
+    !blocked &&
+    !readBlocked &&
+    !pending.current &&
+    epoch === controller.generation();
+  const connection = preview?.connection;
+  const currentPreview = () =>
+    !!connection &&
+    currentCredential() &&
+    allowedProtocols.includes(connection.protocol);
+  const canUsePassword = () =>
+    currentCredential() && validCredentialSecret(secret.current);
+  const canExport = () =>
+    currentPreview() &&
+    connection?.protocol !== "masque" &&
+    validCredentialSecret(secret.current);
+  const diagnosticExpired = () =>
+    !preview?.expires || performance.now() > preview.expires;
+  const canExportDiagnostic = () =>
+    !!preview?.diagnostic && currentPreview() && !diagnosticExpired();
+  async function copy(text: string) {
+    setFeedback((previous) => ({ ...previous, copy: undefined }));
+    let copy: "copied" | "failed";
     try {
-      // Copy only on request; never navigate to an authenticated proxy URL.
-      await navigator.clipboard.writeText(
-        connectionUrl(preview, preview.username, secret.current),
-      );
-      if (generation === controller.generation()) setCopyStatus("copied");
+      await navigator.clipboard.writeText(text);
+      copy = "copied";
     } catch {
-      if (generation === controller.generation()) setCopyStatus("failed");
+      copy = "failed";
     }
-  };
+    if (epoch === controller.generation())
+      setFeedback((previous) => ({ ...previous, copy }));
+  }
+  const authenticatedUrl =
+    canExport() && connection
+      ? connectionUrl(connection, connection.username, password)
+      : null;
+  const readyExamples =
+    connection &&
+    clientExamples(connection, authenticatedUrl ? password : undefined);
   const requestDownload = (
-    contents: () => string,
+    contents: string,
     filename: string,
     contentType: string,
-  ) => {
+  ): "requested" | "failed" => {
     let url: string | null = null;
     let link: HTMLAnchorElement | null = null;
     try {
@@ -1009,10 +659,10 @@ export default function ConnectionModal({
         typeof URL.createObjectURL !== "function" ||
         typeof URL.revokeObjectURL !== "function"
       ) {
-        return false;
+        return "failed";
       }
       url = URL.createObjectURL(
-        new Blob([contents() + "\n"], { type: contentType }),
+        new Blob([contents + "\n"], { type: contentType }),
       );
       link = document.createElement("a");
       link.href = url;
@@ -1028,55 +678,32 @@ export default function ConnectionModal({
         URL.revokeObjectURL(requestedUrl);
       }, 1_000);
       downloadUrls.current.set(url, timer);
-      return true;
+      return "requested";
     } catch {
       if (url !== null) URL.revokeObjectURL(url);
-      return false;
+      return "failed";
     } finally {
       link?.remove();
     }
   };
-  const downloadAuthenticatedUrl = () => {
-    if (!canExport() || !preview) return;
-    setDownloadStatus(
-      requestDownload(
-        () => connectionUrl(preview, preview.username, secret.current),
-        "vproxy-proxy-url.txt",
-        "text/plain;charset=utf-8",
-      )
-        ? "requested"
-        : "failed",
+  function downloadAuthenticatedUrl() {
+    if (!canExport() || !authenticatedUrl) return;
+    const download = requestDownload(
+      authenticatedUrl,
+      "vproxy-proxy-url.txt",
+      "text/plain;charset=utf-8",
     );
-  };
-  const downloadDiagnostic = () => {
+    setFeedback((previous) => ({ ...previous, download }));
+  }
+  function downloadDiagnostic() {
     if (!canExportDiagnostic() || !preview?.diagnostic) return;
-    setDiagnosticStatus(
-      requestDownload(
-        () => JSON.stringify(preview.diagnostic, null, 2),
-        DIAGNOSTIC_FILENAME,
-        "application/json;charset=utf-8",
-      )
-        ? "requested"
-        : "failed",
+    const diagnostic = requestDownload(
+      JSON.stringify(preview.diagnostic, null, 2),
+      DIAGNOSTIC_FILENAME,
+      "application/json;charset=utf-8",
     );
-  };
-  const authenticatedUrl =
-    canExport() && preview
-      ? connectionUrl(preview, preview.username, password)
-      : null;
-  const readyExamples =
-    canExport() && preview
-      ? clientExamples(
-          {
-            protocol: preview.protocol,
-            host: preview.host,
-            port: preview.port,
-            username: preview.username,
-            operation: preview.operation,
-          },
-          password,
-        )
-      : preview?.examples;
+    setFeedback((previous) => ({ ...previous, diagnostic }));
+  }
   return (
     <ConnectionSurface
       inline={inline}
@@ -1085,14 +712,7 @@ export default function ConnectionModal({
       })}
       actions={
         <Space wrap className="connection-form-actions">
-          <Button
-            disabled={!canClose}
-            onClick={() => {
-              rememberEndpoint();
-              replacePassword("");
-              close();
-            }}
-          >
+          <Button disabled={!canClose} onClick={closeWorkspace}>
             {t(
               inline
                 ? "connections.backToCredentials"
@@ -1106,28 +726,14 @@ export default function ConnectionModal({
             htmlType="submit"
             form={formId}
             loading={blocked}
-            disabled={
-              blocked ||
-              !view ||
-              !routes.length ||
-              !user.active ||
-              user.deleted ||
-              credential.revoked ||
-              !credential.active
-            }
+            disabled={blocked || !view || !routes.length || !activeCredential}
           >
             {t("presets.generate")}
           </Button>
         </Space>
       }
       canClose={canClose}
-      close={() => {
-        if (canClose) {
-          rememberEndpoint();
-          replacePassword("");
-          close();
-        }
-      }}
+      close={closeWorkspace}
     >
       <Space orientation="vertical" size={16} className="full-width">
         {initialSecret && (
@@ -1160,18 +766,12 @@ export default function ConnectionModal({
             )}
           />
         )}
-        <Button
-          size="small"
-          disabled={blocked}
-          onClick={() => setRefresh((value) => value + 1)}
-        >
+        <Button size="small" disabled={blocked} onClick={() => void load()}>
           {t("users.refresh")}
         </Button>
         {view && (
           <>
-            {view.policy.proxy_running &&
-            view.endpoints?.proxy_running &&
-            connectionPolicyState(view.policy) === "users.running" ? (
+            {view.proxyRunning && runtime === "users.running" ? (
               <Space wrap>
                 <Tag color="success">{t("users.running")}</Tag>
                 <Typography.Text type="secondary">
@@ -1180,20 +780,14 @@ export default function ConnectionModal({
               </Space>
             ) : (
               <Alert
-                type={
-                  !view.policy.proxy_running ||
-                  !view.endpoints?.proxy_running ||
-                  connectionPolicyState(view.policy) !== "users.running"
-                    ? "warning"
-                    : "info"
-                }
+                type="warning"
                 showIcon
                 title={t(
                   runtimeMismatch
                     ? "connections.stateChanged"
-                    : view.policy.proxy_running
-                      ? connectionPolicyState(view.policy)
-                      : "users.proxyNotStarted",
+                    : !runtime || runtime === "users.apiOnly"
+                      ? "users.proxyNotStarted"
+                      : runtime,
                 )}
                 description={
                   peer === null &&
@@ -1207,14 +801,7 @@ export default function ConnectionModal({
                       size={4}
                     >
                       <span>{t("connections.notTested")}</span>
-                      <Link
-                        to="/service"
-                        onClick={() => {
-                          rememberEndpoint();
-                          replacePassword("");
-                          close();
-                        }}
-                      >
+                      <Link to="/service" onClick={closeWorkspace}>
                         {t("connections.openService")}
                       </Link>
                     </Space>
@@ -1243,19 +830,14 @@ export default function ConnectionModal({
                 host: "",
                 port: "",
                 protocol: user.protocols[0] ?? "http",
-                operation:
-                  user.protocols[0] === "socks5"
-                    ? "socks5_connect"
-                    : user.protocols[0] === "masque"
-                      ? "masque_udp"
-                      : "http_connect",
+                operation: operationFor(user.protocols[0] ?? "http"),
                 route_kind: "default",
                 route_value: "",
                 device: "none",
               }}
               submitter={false}
               scrollToFirstError={{ focus: true }}
-              onFinish={generate}
+              onFinish={(fields) => generate(fields)}
               onFinishFailed={({ errorFields }) => {
                 if (
                   errorFields.some(({ name }) =>
@@ -1267,32 +849,16 @@ export default function ConnectionModal({
                   setManualOpen(true);
               }}
               onValuesChange={(changed) => {
-                setPreview(null);
-                diagnosticOwner.current = null;
-                setDiagnosticStatus(null);
-                setCopyStatus(null);
-                setDownloadStatus(null);
-                if (changed.endpoint !== undefined) setEndpointChanged(false);
+                clearPreview();
                 if (changed.endpoint === "manual") setManualOpen(true);
                 if (changed.endpoint && changed.endpoint !== "manual") {
                   const endpoint = endpoints.find(
                     (entry) => entry.key === changed.endpoint,
                   );
                   if (endpoint)
-                    form.setFieldsValue({
-                      host: endpoint.host,
-                      port: String(endpoint.port),
-                      protocol: endpoint.protocol,
-                      operation: connectionOperations(
-                        endpoint.protocol,
-                      ).includes(form.getFieldValue("operation"))
-                        ? form.getFieldValue("operation")
-                        : endpoint.protocol === "socks5"
-                          ? "socks5_connect"
-                          : endpoint.protocol === "masque"
-                            ? "masque_udp"
-                            : "http_connect",
-                    });
+                    form.setFieldsValue(
+                      selectEndpoint(endpoint, form.getFieldValue("operation")),
+                    );
                 }
                 if (
                   changed.host !== undefined ||
@@ -1300,29 +866,18 @@ export default function ConnectionModal({
                   changed.protocol
                 ) {
                   form.setFieldValue("endpoint", "manual");
-                  setEndpointChanged(false);
                 }
-                if (
-                  changed.protocol &&
-                  !connectionOperations(changed.protocol).includes(
-                    form.getFieldValue("operation"),
-                  )
-                )
+                if (changed.protocol)
                   form.setFieldValue(
                     "operation",
-                    changed.protocol === "socks5"
-                      ? "socks5_connect"
-                      : changed.protocol === "masque"
-                        ? "masque_udp"
-                        : "http_connect",
+                    operationFor(
+                      changed.protocol,
+                      form.getFieldValue("operation"),
+                    ),
                   );
                 if (Object.hasOwn(changed, "route_kind"))
                   form.setFieldValue("route_value", "");
-                if (
-                  ["endpoint", "host", "port", "protocol"].some((name) =>
-                    Object.hasOwn(changed, name),
-                  )
-                )
+                if (endpointFields.some((name) => Object.hasOwn(changed, name)))
                   rememberEndpoint();
               }}
             >
@@ -1361,21 +916,15 @@ export default function ConnectionModal({
                   title={t("connections.endpointChanged")}
                 />
               )}
-              {view &&
-                (view.endpoints === null ||
-                  (view.policy.proxy_running && !endpoints.length)) && (
-                  <Alert
-                    className="management-form-notice"
-                    type="warning"
-                    showIcon
-                    title={t(
-                      view.endpoints === null
-                        ? "connections.unsupported"
-                        : "connections.unconfiguredHint",
-                    )}
-                  />
-                )}
-              {view?.endpoints && draftUnavailable && (
+              {view && view.policy.proxy_running && !endpoints.length && (
+                <Alert
+                  className="management-form-notice"
+                  type="warning"
+                  showIcon
+                  title={t("connections.unconfiguredHint")}
+                />
+              )}
+              {view && draftUnavailable && (
                 <Alert
                   type="warning"
                   showIcon
@@ -1450,7 +999,7 @@ export default function ConnectionModal({
                 }))}
                 rules={[{ required: true }]}
               />
-              {device !== "none" && !tcp(operation ?? "") && (
+              {device !== "none" && !supportsPreset(operation) && (
                 <Alert
                   className="management-form-notice"
                   type="warning"
@@ -1468,11 +1017,11 @@ export default function ConnectionModal({
                 />
               )}
               <ConnectionRouting
-                permission={view?.permission.permission}
+                permission={view?.permission.item}
                 peer={peer}
                 blocked={blocked}
-                labels={labels}
-                labelError={labelError}
+                labels={labels instanceof ApiError ? null : labels}
+                labelError={labels instanceof ApiError ? labels : null}
                 readLabels={() => void readLabels()}
               />
               <Collapse
@@ -1496,15 +1045,12 @@ export default function ConnectionModal({
                           fieldProps={{ allowClear: false }}
                           options={[
                             { value: "none", label: t("presets.automatic") },
-                            ...(tcp(operation ?? "")
-                              ? (view?.presets.presets.allowed_presets
-                                  .filter((name) =>
-                                    view.capability.available_presets.includes(
-                                      name,
-                                    ),
-                                  )
-                                  .map((value) => ({ value, label: value })) ??
-                                [])
+                            ...(view?.capability.backend.state === "ready" &&
+                            supportsPreset(operation)
+                              ? view.presets.allowed_presets.map((value) => ({
+                                  value,
+                                  label: value,
+                                }))
                               : []),
                           ]}
                         />
@@ -1527,7 +1073,6 @@ export default function ConnectionModal({
                 aria-label={t("users.secret")}
                 autoComplete="off"
                 name="proxy-password-preview"
-                maxLength={43}
                 value={password}
                 spellCheck={false}
                 readOnly
@@ -1538,28 +1083,24 @@ export default function ConnectionModal({
                     icon={<CopyOutlined aria-hidden />}
                     aria-label={t("connections.copyPassword")}
                     disabled={!canUsePassword()}
-                    onClick={() => void copyPassword()}
+                    onClick={() => {
+                      if (canUsePassword()) void copy(secret.current);
+                    }}
                   />
                 }
               />
               <Button
                 type="link"
-                disabled={
-                  blocked ||
-                  readBlocked ||
-                  credential.revoked ||
-                  user.deleted ||
-                  credential.user_id !== user.id
-                }
+                disabled={blocked || readBlocked || !readable}
                 onClick={() => void readPassword()}
               >
                 {t("users.readPassword")}
               </Button>
-              {passwordError && (
+              {passwordResult instanceof ApiError && (
                 <Alert
                   type="warning"
                   showIcon
-                  title={t(errorMessage(passwordError))}
+                  title={t(errorMessage(passwordResult))}
                 />
               )}
             </Form.Item>
@@ -1568,7 +1109,7 @@ export default function ConnectionModal({
                 {t("connections.previewHint")}
               </Typography.Paragraph>
             )}
-            {preview && (
+            {preview && connection && (
               <Descriptions
                 column={1}
                 items={[
@@ -1577,7 +1118,7 @@ export default function ConnectionModal({
                     label: t("presets.endpoint"),
                     children: (
                       <Typography.Text code copyable>
-                        {connectionUrl(preview)}
+                        {connectionUrl(connection)}
                       </Typography.Text>
                     ),
                   },
@@ -1603,40 +1144,44 @@ export default function ConnectionModal({
                         copyable
                         className="managed-identifier"
                       >
-                        {preview.username}
+                        {connection.username}
                       </Typography.Text>
                     ),
                   },
                   {
                     key: "preset",
                     label: t("presets.effective"),
-                    children: preview.effective_preset ?? t("presets.native"),
+                    children: preview.effective ?? t("presets.native"),
                   },
                 ]}
               />
             )}
-            {preview && (
+            {connection && (
               <Space orientation="vertical" className="full-width">
                 <Alert
                   type="warning"
                   showIcon
                   title={t(
-                    preview.protocol === "masque"
+                    connection.protocol === "masque"
                       ? "connections.masqueAuth"
                       : "connections.clipboardWarning",
                   )}
                   description={
-                    preview.protocol === "http" || preview.protocol === "socks5"
+                    connection.protocol === "http" ||
+                    connection.protocol === "socks5"
                       ? t("connections.unencryptedProxy")
                       : undefined
                   }
                 />
-                {preview.protocol !== "masque" && (
+                {connection.protocol !== "masque" && (
                   <>
                     <Space wrap className="connection-form-actions">
                       <Button
                         disabled={!canExport()}
-                        onClick={() => void copyAuthenticatedUrl()}
+                        onClick={() => {
+                          if (canExport() && authenticatedUrl)
+                            void copy(authenticatedUrl);
+                        }}
                       >
                         {t("connections.copyAuthenticatedUrl")}
                       </Button>
@@ -1683,12 +1228,8 @@ export default function ConnectionModal({
               <DiagnosticProfile
                 value={preview.diagnostic}
                 disabled={!canExportDiagnostic()}
-                expired={
-                  expiredDiagnostic === preview.owner ||
-                  performance.now() > preview.expires ||
-                  preview.serial !== serial.current
-                }
-                status={diagnosticStatus}
+                expired={diagnosticExpired()}
+                status={feedback.diagnostic ?? null}
                 download={downloadDiagnostic}
               />
             )}

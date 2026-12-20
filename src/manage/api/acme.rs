@@ -6,21 +6,26 @@
 use super::*;
 use crate::manage::acme::View;
 
-pub(super) fn routes(state: Arc<AppState>) -> Router<Arc<AppState>> {
-    Router::new()
-        .route("/api/v1/tls/acme", get(status))
-        .route_layer(middleware::from_fn_with_state(state, users::authenticated))
-}
-
-async fn status(State(state): State<Arc<AppState>>, uri: Uri) -> Result<Response, ApiError> {
-    if uri.query().is_some() {
-        return Err(ApiError::new(StatusCode::BAD_REQUEST, "invalid_query"));
-    }
+#[utoipa::path(
+    get, path = "/api/v1/tls/acme", tag = "TLS",
+    summary = "Read this process's browser HTTPS certificate state",
+    description = "Reads memory without opening the cache, contacting a CA or triggering issuance. ACME reports the most recently activated normal certificate. Waiting includes its next scheduled attempt. Working and stopped omit that field. A staging certificate does not establish public trust. If issuance has yet to provide a usable browser identity, check local startup diagnostics.",
+    extensions(("x-vproxy-max-query-bytes" = json!(0)), ("x-vproxy-max-response-bytes" = json!(2048))),
+    responses(
+        (status = 200, description = "Manual mode or the current ACME snapshot.", body = View),
+        (status = 400, description = "invalid_query means this resource accepts no query string.", body = ErrorBody),
+        (status = 503, description = "acme_status_unavailable means the snapshot cannot be read. No CA operation was triggered.", body = ErrorBody),
+    )
+)]
+pub(super) async fn acme_status(
+    State(state): State<Arc<AppState>>,
+    _: NoQuery,
+) -> Result<Json<View>, ApiError> {
     let view = match &state.acme {
         Some(handle) => handle.view().map_err(|_| unavailable())?,
-        None => View::manual(),
+        None => View::Manual,
     };
-    Ok(Json(view).into_response())
+    Ok(Json(view))
 }
 
 fn unavailable() -> ApiError {

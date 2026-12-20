@@ -2,6 +2,7 @@
 //! fallback. The terminal stays raw for both password prompts, not one key at a
 //! time; a single bounded reader owns input throughout the operation.
 
+use crate::access::Name;
 use std::{
     io::{self, IsTerminal, Read, Write},
     path::Path,
@@ -9,7 +10,7 @@ use std::{
 
 use zeroize::{Zeroize, Zeroizing};
 
-use super::{MAX_PASSWORD_BYTES, validate_names, validate_password};
+use super::{MAX_PASSWORD_BYTES, validate_administrator, validate_password};
 
 #[cfg(windows)]
 #[path = "input_windows.rs"]
@@ -21,9 +22,9 @@ use windows::TerminalMode;
 /// Empty visible inputs select non-secret defaults; confirmation defaults to no.
 pub(super) fn initialize(
     directory: &Path,
-    name: Option<String>,
+    name: Option<Name>,
     administrator: Option<String>,
-) -> io::Result<(String, String, Zeroizing<Vec<u8>>)> {
+) -> io::Result<(Name, String, Zeroizing<Vec<u8>>)> {
     require_terminal()?;
     let mut reader = terminal_reader()?;
     let mut output = io::stderr().lock();
@@ -40,7 +41,8 @@ pub(super) fn initialize(
             "Node name [vproxy node]: ",
             128,
             "vproxy node",
-        )?,
+        )?
+        .try_into()?,
     };
     let administrator = match administrator {
         Some(administrator) => administrator,
@@ -52,7 +54,7 @@ pub(super) fn initialize(
             "admin",
         )?,
     };
-    validate_names(&name, &administrator)?;
+    validate_administrator(&administrator)?;
     writeln!(output, "Node: {name}; administrator: {administrator}")?;
     let answer = visible_line(
         &mut reader,

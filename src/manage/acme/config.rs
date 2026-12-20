@@ -3,35 +3,69 @@ use std::{io, net::SocketAddr};
 use clap::{Args, ValueEnum};
 use serde::{Deserialize, Serialize};
 
-/// ACME is an explicit alternative for the browser HTTPS identity. Enabling it
-/// requires a separate terms acknowledgement; node mTLS and proxy TLS are unchanged.
+/// ACME is opt-in for browser HTTPS. A saved plan records that choice by
+/// including its settings, so the enable flag belongs only to the CLI.
 #[derive(Args, Default)]
 pub struct Options {
     /// Automatically obtain and renew the browser HTTPS certificate
     #[arg(long)]
     acme: bool,
+    #[command(flatten)]
+    plan: PlanOptions,
+}
+
+impl Options {
+    pub(in crate::manage) fn into_plan(self) -> Option<PlanOptions> {
+        self.acme.then_some(self.plan)
+    }
+}
+
+/// The CLI and the offline plan use the same explicit choices. Contact emails
+/// stay unprefixed until a runtime configuration is built.
+#[derive(Args, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(in crate::manage) struct PlanOptions {
     /// Accept the selected CA's terms before account creation
-    #[arg(long, requires = "acme")]
-    acme_accept_terms: bool,
+    #[arg(long = "acme-accept-terms", requires = "acme")]
+    accept_terms: bool,
     /// Use Let's Encrypt production instead of its untrusted staging CA
-    #[arg(long, requires = "acme")]
-    acme_production: bool,
+    #[arg(long = "acme-production", requires = "acme")]
+    production: bool,
     /// Contact email (repeat at most four times)
     // The literal argv written into a plan separates flag/value. A valid email
     // local part can begin with '-', so serve must consume it as the value.
-    #[arg(long, requires = "acme", allow_hyphen_values = true)]
-    acme_contact: Vec<String>,
-    /// Domain validation method; public TCP443 or TCP80 must reach this node
-    #[arg(long, value_enum, default_value_t = Challenge::TlsAlpn01, requires = "acme")]
-    acme_challenge: Challenge,
+    #[arg(
+        long = "acme-contact",
+        value_name = "ACME_CONTACT",
+        requires = "acme",
+        allow_hyphen_values = true
+    )]
+    contacts: Vec<String>,
+    /// Domain validation method. Public TCP 443 or TCP 80 must reach this node
+    #[arg(
+        long = "acme-challenge",
+        value_name = "ACME_CHALLENGE",
+        value_enum,
+        default_value_t = Challenge::TlsAlpn01,
+        requires = "acme"
+    )]
+    challenge: Challenge,
     /// Dedicated challenge-only HTTP bind, required with http-01
-    #[arg(long, requires = "acme")]
-    acme_http_bind: Option<SocketAddr>,
+    #[arg(
+        long = "acme-http-bind",
+        value_name = "ACME_HTTP_BIND",
+        requires = "acme"
+    )]
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub(in crate::manage) http_bind: Option<SocketAddr>,
 }
 
 /// Validation endpoints are separate from the authenticated management router.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum, Serialize, Deserialize)]
-pub(super) enum Challenge {
+#[derive(
+    Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum, Serialize, Deserialize, utoipa::ToSchema,
+)]
+#[schema(as = AcmeChallenge)]
+pub(in crate::manage) enum Challenge {
     #[default]
     #[value(name = "tls-alpn-01")]
     #[serde(rename = "tls-alpn-01")]
@@ -81,78 +115,41 @@ impl Config {
     }
 }
 
-/// Immutable launch choices, not account/order state or a portable TLS identity.
-/// Every field is explicit on disk; changing a choice requires a new plan.
-/// Contacts remain raw emails, because the CLI adds mailto: itself.
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(in crate::manage) struct PlanOptions {
-    enabled: bool,
-    accept_terms: bool,
-    production: bool,
-    contacts: Vec<String>,
-    challenge: Challenge,
-    // A plain Option would silently accept an omitted field as None. The plan
-    // records explicit null for TLS-ALPN, distinct from incomplete metadata.
-    #[serde(deserialize_with = "Option::deserialize")]
-    http_bind: Option<SocketAddr>,
-}
-
-impl Options {
-    pub(in crate::manage) fn enabled(&self) -> bool {
-        self.acme
-    }
-
-    /// Validate without reading a cache, binding a socket or contacting a CA.
-    /// Disabled ACME returns no plan; enabled ACME requires the same explicit
-    /// terms, DNS origin and challenge settings as manage serve.
-    pub(in crate::manage) fn plan(&self, origin: &str) -> io::Result<Option<PlanOptions>> {
-        Ok(self.configure(origin)?.map(|_| PlanOptions {
-            enabled: self.acme,
-            accept_terms: self.acme_accept_terms,
-            production: self.acme_production,
-            contacts: self.acme_contact.clone(),
-            challenge: self.acme_challenge,
-            http_bind: self.acme_http_bind,
-        }))
-    }
-
-    pub(super) fn configure(&self, origin: &str) -> io::Result<Option<Config>> {
-        if !self.acme {
-            return Ok(None);
-        }
-        if !self.acme_accept_terms {
+impl PlanOptions {
+    /// Validate CLI or saved choices without reading a cache, binding a socket
+    /// or contacting a CA.
+    pub(super) fn configure(&self, origin: &str) -> io::Result<Config> {
+        if !self.accept_terms {
             return Err(input("ACME requires explicit --acme-accept-terms"));
         }
-        let mut config = Config::offline_scope(origin, self.acme_production)?;
-        if self.acme_contact.len() > 4 {
+        let mut config = Config::offline_scope(origin, self.production)?;
+        if self.contacts.len() > 4 {
             return Err(input("ACME accepts at most four contact emails"));
         }
-        let mut contacts = Vec::with_capacity(self.acme_contact.len());
-        for contact in &self.acme_contact {
+        for contact in &self.contacts {
             if contact.len() > 254
                 || !contact.is_ascii()
                 || contact
                     .bytes()
                     .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
                 || contact.contains([':', '?', '#', '/', '\\'])
-                || contact.split('@').count() != 2
             {
                 return Err(input("invalid ACME contact email"));
             }
             let (local, host) = contact
                 .split_once('@')
                 .ok_or_else(|| input("invalid ACME contact email"))?;
-            if local.is_empty() || local.len() > 64 {
+            if local.is_empty() || local.len() > 64 || host.contains('@') {
                 return Err(input("invalid ACME contact email"));
             }
             validate_domain(host)?;
             let value = format!("mailto:{contact}");
-            if !contacts.contains(&value) {
-                contacts.push(value);
+            if !config.contacts.contains(&value) {
+                config.contacts.push(value);
             }
         }
-        let http_bind = match (self.acme_challenge, self.acme_http_bind) {
+        config.challenge = self.challenge;
+        config.http_bind = match (self.challenge, self.http_bind) {
             (Challenge::Http01, Some(bind)) if bind.port() != 0 => Some(bind),
             (Challenge::TlsAlpn01, None) => None,
             _ => {
@@ -161,35 +158,14 @@ impl Options {
                 ));
             }
         };
-        config.contacts = contacts;
-        config.challenge = self.acme_challenge;
-        config.http_bind = http_bind;
-        Ok(Some(config))
-    }
-}
-
-impl PlanOptions {
-    /// Restore the exact CLI choices without validating them or performing I/O.
-    /// The normal configure/prepare entry points remain responsible for consent,
-    /// DNS/challenge checks and any runtime cache access.
-    pub(in crate::manage) fn options(&self) -> Options {
-        Options {
-            acme: self.enabled,
-            acme_accept_terms: self.accept_terms,
-            acme_production: self.production,
-            acme_contact: self.contacts.clone(),
-            acme_challenge: self.challenge,
-            acme_http_bind: self.http_bind,
-        }
+        Ok(config)
     }
 
     /// Revalidate the serialized choices and emit distinct literal CLI arguments.
     /// A missing first leaf is not an error: actual cache validation and issuance
     /// belong to serve, after its process-author and listener gates.
     pub(in crate::manage) fn arguments(&self, origin: &str) -> io::Result<Vec<String>> {
-        self.options()
-            .configure(origin)?
-            .ok_or_else(|| input("an ACME launch plan must explicitly enable ACME"))?;
+        self.configure(origin)?;
         let mut arguments = vec!["--acme".to_owned(), "--acme-accept-terms".to_owned()];
         if self.production {
             arguments.push("--acme-production".to_owned());
@@ -209,10 +185,6 @@ impl PlanOptions {
             arguments.extend(["--acme-http-bind".to_owned(), bind.to_string()]);
         }
         Ok(arguments)
-    }
-
-    pub(in crate::manage) fn http_bind(&self) -> Option<SocketAddr> {
-        self.http_bind
     }
 }
 

@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { apiError, type ApiError, type SessionView } from "../../api/client";
-import type { AlertOptions, AlertPage } from "../../api/alerts";
-import type { NodeAlertPage } from "../../api/nodeAlerts";
+import { apiError, type ApiError } from "../../api/client";
+import type { AlertOptions, AlertPage, NodeAlertPage } from "../../api/alerts";
 import { useManagement } from "../../auth/context";
+import { pollVisible } from "../../hooks/pollVisible";
 
 export const ALERT_POLL_MS = 10_000;
 interface View {
@@ -11,220 +11,126 @@ interface View {
   loading: boolean;
   received: number | null;
   receivedMonotonic: number | null;
-  session: SessionView | null;
-  epoch: number;
-  peer: string | null;
   observerNode: string | null;
   interrupted: boolean;
 }
 
-/** Each visible read finishes before scheduling another. Hiding the page and
- * session changes also invalidate transports that ignore AbortSignal. */
+const empty: View = {
+  page: null,
+  error: null,
+  loading: false,
+  received: null,
+  receivedMonotonic: null,
+  observerNode: null,
+  interrupted: false,
+};
+
+interface Scope {
+  epoch: number;
+  peer: string | null;
+}
+
+/** Local observations resume on visibility. Each remote read requires its own
+ * explicit request, including after a tab switch interrupted the last read. */
 export function useAlerts(options: AlertOptions, peer: string | null = null) {
   const { controller, state } = useManagement();
   const session = state.session;
   const epoch = controller.generation();
-  const [refresh, setRefresh] = useState(0);
-  const issued = useRef(0);
-  const requested = useRef<{
-    session: SessionView | null;
-    epoch: number;
-  } | null>(null);
-  const localIdentity = useRef<{
-    session: SessionView;
-    epoch: number;
-    node: string;
-  } | null>(null);
+  const [request, setRequest] = useState<Scope | null>(null);
+  const issued = useRef<Scope | null>(null);
+  const localIdentity = useRef<{ epoch: number; node: string } | null>(null);
   const [paused, setPaused] = useState(
     () => document.visibilityState === "hidden",
   );
-  const [view, setView] = useState<View>({
-    page: null,
-    error: null,
-    loading: false,
-    received: null,
-    receivedMonotonic: null,
-    session: null,
-    epoch,
-    peer,
-    observerNode: null,
-    interrupted: false,
-  });
+  const [view, setView] = useState<View & Scope>({ ...empty, epoch, peer });
   useEffect(() => {
-    if (peer !== null && refresh === issued.current)
+    if (!session || state.busy) return;
+    const interrupt = () =>
       setView((previous) =>
         previous.loading
-          ? { ...previous, loading: false, interrupted: true }
+          ? {
+              ...previous,
+              loading: false,
+              interrupted: peer !== null,
+            }
           : previous,
       );
-    let disposed = false;
-    let serial = 0;
-    let pending: AbortController | null = null;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    let changed = false;
-    const visible = () => document.visibilityState !== "hidden";
-    const stop = () => {
-      serial++;
-      if (timer !== undefined) clearTimeout(timer);
-      timer = undefined;
-      pending?.abort();
-      pending = null;
-    };
-    const current = (id: number, request: AbortController) =>
-      !disposed &&
-      !request.signal.aborted &&
-      id === serial &&
-      controller.generation() === epoch &&
-      controller.snapshot().session === session;
-    const read = async () => {
-      if (
-        disposed ||
-        pending ||
-        changed ||
-        !visible() ||
-        !session ||
-        state.busy ||
-        state.phase !== "authenticated"
-      )
-        return;
-      if (
-        peer !== null &&
-        (refresh === issued.current ||
-          requested.current?.session !== session ||
-          requested.current.epoch !== epoch)
-      )
-        return;
-      if (peer !== null) issued.current = refresh;
-      const request = new AbortController();
-      pending = request;
-      const id = ++serial;
+    const read = async (signal: AbortSignal) => {
+      if (peer !== null) {
+        if (
+          request?.epoch !== epoch ||
+          request.peer !== peer ||
+          request === issued.current
+        ) {
+          interrupt();
+          return null;
+        }
+        issued.current = request;
+      }
+      const current = () =>
+        !signal.aborted && controller.generation() === epoch;
       setView((previous) => ({
-        ...(previous.session === session &&
-        previous.epoch === epoch &&
-        previous.peer === peer
+        ...(previous.epoch === epoch && previous.peer === peer
           ? previous
-          : {
-              page: null,
-              received: null,
-              receivedMonotonic: null,
-              observerNode: null,
-            }),
-        loading: true,
-        error:
-          previous.session === session &&
-          previous.epoch === epoch &&
-          previous.peer === peer
-            ? previous.error
-            : null,
-        session,
+          : empty),
         epoch,
         peer,
+        loading: true,
         interrupted: false,
       }));
       try {
         const result = await controller.resource(
           session,
-          async (client, _csrf, signal) => {
-            if (peer === null) {
-              // Source kinds may also belong to a foreign node. Cache only the
-              // current session's observer identity before constructing links.
-              const node =
-                localIdentity.current?.session === session &&
-                localIdentity.current.epoch === epoch
-                  ? localIdentity.current.node
-                  : (await client.node(signal)).node_id;
-              if (current(id, request))
-                localIdentity.current = { session, epoch, node };
+          async (client, _csrf, active) => {
+            if (peer !== null) {
+              await client.target(peer, active);
               return {
-                page: await client.alerts(options, signal),
-                observerNode: node,
+                page: await client.operationsAlerts(peer, options, active),
+                observerNode: peer,
               };
             }
-            // Resolve only the selected local registry entry before contacting it.
-            await client.target(peer, signal);
-            return {
-              page: await client.targetOperationsAlerts(peer, options, signal),
-              observerNode: peer,
-            };
+            // A local alert may refer to a different node's resource.
+            if (localIdentity.current?.epoch !== epoch) {
+              const node = await client.node(active);
+              active.throwIfAborted();
+              localIdentity.current = { epoch, node: node.node_id };
+            }
+            const observerNode = localIdentity.current.node;
+            return { page: await client.alerts(options, active), observerNode };
           },
-          request.signal,
+          signal,
         );
-        if (current(id, request))
-          setView({
-            page: result.page,
-            observerNode: result.observerNode,
-            loading: false,
-            error: null,
-            received: Date.now(),
-            receivedMonotonic: performance.now(),
-            session,
-            epoch,
-            peer,
-            interrupted: false,
-          });
+        if (!current()) return null;
+        setView({
+          ...empty,
+          ...result,
+          epoch,
+          peer,
+          received: Date.now(),
+          receivedMonotonic: performance.now(),
+        });
       } catch (failure) {
-        if (current(id, request)) {
-          const error = apiError(failure);
-          changed = error.status === 409 && error.code === "alerts_changed";
-          setView((previous) => ({ ...previous, loading: false, error }));
-        }
-      } finally {
-        if (pending === request) pending = null;
-        if (peer === null && current(id, request) && visible() && !changed)
-          timer = setTimeout(() => {
-            timer = undefined;
-            void read();
-          }, ALERT_POLL_MS);
+        if (!current()) return null;
+        const error = apiError(failure);
+        setView((previous) => ({ ...previous, loading: false, error }));
+        if (error.status === 409 && error.code === "alerts_changed")
+          return null;
       }
+      return peer === null ? ALERT_POLL_MS : null;
     };
-    const visibility = () => {
-      setPaused(!visible());
-      if (visible()) {
-        if (peer === null) void read();
-      } else {
-        const interrupted = peer !== null && pending !== null;
-        stop();
-        setView((previous) => ({
-          ...previous,
-          loading: false,
-          interrupted: previous.interrupted || interrupted,
-        }));
+    return pollVisible(read, (hidden) => {
+      setPaused(hidden);
+      if (hidden) {
+        issued.current = request;
+        interrupt();
       }
-    };
-    document.addEventListener("visibilitychange", visibility);
-    setPaused(!visible());
-    void read();
-    return () => {
-      disposed = true;
-      stop();
-      document.removeEventListener("visibilitychange", visibility);
-    };
-  }, [
-    controller,
-    session,
-    epoch,
-    state.busy,
-    state.phase,
-    options,
-    refresh,
-    peer,
-  ]);
-  const reload = useCallback(() => {
-    requested.current = { session, epoch };
-    setRefresh((value) => value + 1);
-  }, [session, epoch]);
-  const belongs =
-    view.session === session && view.epoch === epoch && view.peer === peer;
+    });
+  }, [controller, session, epoch, state.busy, options, request, peer]);
+  const reload = useCallback(() => setRequest({ epoch, peer }), [epoch, peer]);
   return {
-    page: belongs ? view.page : null,
-    error: belongs ? view.error : null,
-    loading: belongs && view.loading,
-    received: belongs ? view.received : null,
-    receivedMonotonic: belongs ? view.receivedMonotonic : null,
-    interrupted: belongs && view.interrupted,
-    observerNode: belongs ? view.observerNode : null,
+    ...(view.epoch === epoch && view.peer === peer ? view : empty),
     paused,
-    blocked: state.busy || state.phase !== "authenticated",
+    blocked: state.busy || !session,
     reload,
   };
 }

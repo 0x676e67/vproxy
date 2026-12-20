@@ -1,41 +1,57 @@
 # Experimental identity recovery
 
-The usual recovery path is a [backup imported as a new node](backup-recovery.md).
-Identity snapshots and witness records serve a different purpose and require an
-explicit recovery design. They are not an automatic failover switch.
+To run a replacement node,
+[restore a backup under a new identity](backup-recovery.md#restore-as-a-new-node).
+This build can capture and verify identity snapshots and maintain independent
+witness records. It cannot activate a snapshot under the original identity.
 
 ## Identity and configuration snapshots
 
-An ordinary database backup omits identity keys and startup configuration.
-A snapshot can capture selected identity and checked configuration files into a
-private, quarantined package. Treat it as sensitive as the running node itself.
+An identity snapshot includes selected private keys, startup configuration
+and a quarantined database. Keep the package private. Start with a checked
+launch plan that includes node mTLS. Choose `--surface api-only` or
+`--surface web` to match the intended installation.
 
 ```sh
-vproxy manage snapshot configure   --plan /secure/edge-01-launch --surface api-only   --output /secure/edge-01-snapshot-config
-vproxy manage snapshot create --data-dir /var/lib/vproxy/edge-01   --config /secure/edge-01-snapshot-config/configuration.json   --output /secure/backups/edge-01-identity
+vproxy manage snapshot configure --plan /secure/edge-01-launch \
+  --surface api-only --output /secure/edge-01-snapshot-config
+```
+
+Review `configuration.json` and add any settings you passed to `manage serve`
+outside the plan. The management, node and optional ACME HTTP listeners need
+separate local addresses. For example, `0.0.0.0:8443` overlaps `127.0.0.1:8443`.
+
+Stop management on the source node. Replace `REPORTED_DATA_DIR` with the
+`data_dir` printed by `snapshot configure`. For `setup prepare` this is the
+`state/` directory inside the preparation directory. For `setup recover` it is
+the original `restore --data-dir` directory. Choose a new output directory
+outside that directory.
+
+```sh
+vproxy manage snapshot create --data-dir REPORTED_DATA_DIR \
+  --config /secure/edge-01-snapshot-config/configuration.json \
+  --output /secure/backups/edge-01-identity
 vproxy manage snapshot verify --input /secure/backups/edge-01-identity
 ```
 
-Choose the surface that matches the plan; consult `snapshot configure --help`
-for Web or other supported surfaces. Configuration capture checks selected inputs;
-it does not make a live old node safe to run beside an identity copy.
+Run `snapshot verify` on the same operating system as the source. It checks
+package integrity and the archived identities. It cannot establish freshness
+or authorize a takeover. Keep the package intact. Never use the snapshot
+directory or its `database/` subdirectory as a live `--data-dir`. The database
+remains quarantined after verification. `recovery finalize` only accepts a
+pending new-node restore.
 
 ## Witness records
 
-`manage witness` maintains external records used by the recovery foundation.
-The experimental source transaction runtime has been retired. Existing source
-markers and database bindings still block ordinary startup and writes; removing
-the runtime does not release a protected identity. Ordinary backups, quarantined
-identity snapshots, and external witness records remain available.
+An independent witness keeps the latest sequence and state commitment for a
+registered writer. It holds no recoverable copy of that writer's data.
+Use `vproxy manage witness --help` on the witness node to review `bind`,
+`inspect` and `retire`. Stop that node's management service before binding
+or retiring a writer. Retirement is permanent.
 
-Before evaluating witnessed recovery, decide who owns the independent witness,
-how the old node is fenced, which snapshot/configuration is authoritative, and
-what data-loss and recovery-time bounds your deployment requires. Preserve unknown
-outcomes and reconcile the original operation rather than advancing a replacement.
-
-Use `vproxy manage witness --help` and `vproxy manage snapshot --help` for the
-available offline inspection and record operations. Keep witness and recovery
-material separate from ordinary proxy credentials and browser trust.
-
-A passing package verification proves the checks it reports. This build cannot
-start a protected source or complete a same-identity recovery.
+With the source service stopped, use `vproxy manage witness remote --help`
+to inspect, reserve or confirm a transition over node mTLS. A reservation
+does not commit anything on the source. Confirm only after establishing
+that the source commit succeeded. If a reply is lost, keep the original
+enrollment and transition files and inspect that exact binding before any
+further action. Ordinary management writes do not advance a witness.

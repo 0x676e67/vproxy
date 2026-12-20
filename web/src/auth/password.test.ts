@@ -6,17 +6,9 @@ import { SessionController } from "./session";
 const current = "current fixture passphrase",
   next = "new fixture passphrase";
 
-function deferred<T>() {
-  let resolve!: (value: T) => void;
-  const promise = new Promise<T>((accept) => {
-    resolve = accept;
-  });
-  return { promise, resolve };
-}
-
 describe("password-change session ownership", () => {
   it("clears session memory only after confirmed success and cancels old protected work", async () => {
-    const pending = deferred<Response>();
+    const pending = Promise.withResolvers<Response>();
     const fetcher = vi
       .fn<typeof fetch>()
       .mockResolvedValueOnce(jsonResponse(sessionFixture()))
@@ -68,6 +60,7 @@ describe("password-change session ownership", () => {
   it("drops local authority after an uncertain result without retrying or claiming success", async () => {
     for (const [response, notice] of [
       [new Error("response lost"), "unconfirmed"],
+      [jsonResponse({}), "unconfirmed"],
       [
         jsonResponse(
           { error: { code: "password_change_outcome_unknown" } },
@@ -107,7 +100,7 @@ describe("password-change session ownership", () => {
   });
 
   it("rejects duplicate submission and ignores late success from a superseded session", async () => {
-    const pending = deferred<Response>();
+    const pending = Promise.withResolvers<Response>();
     const fetcher = vi
       .fn<typeof fetch>()
       .mockResolvedValueOnce(jsonResponse(sessionFixture("first")))

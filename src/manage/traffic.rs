@@ -4,9 +4,11 @@
 //! counters on failure; only confirmed absolute-value commits advance durable
 //! watermarks. The final checkpoint must follow actual proxy runtime teardown.
 
+use crate::access::{CredentialId, PoolId};
+use crate::manage::RunId;
 use std::{
     collections::HashMap,
-    io,
+    fmt, io,
     sync::{Arc, Mutex, MutexGuard},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -16,61 +18,47 @@ use tokio_util::sync::CancellationToken;
 
 use super::{
     policy::{Coordinator, TrafficWriteFailure, TrafficWriteStage},
-    store,
+    store::{
+        self,
+        traffic::{MAX_BATCH, ZERO},
+    },
 };
-use crate::access::traffic::{PoolSnapshot, Registry, SeriesSnapshot};
 use crate::{
-    access::traffic::{PROTOCOL_COUNT, Protocol},
+    access::traffic::{PROTOCOL_COUNT, PoolSnapshot, Registry, SeriesSnapshot, protocol_index},
     traffic::Snapshot,
 };
 
 const CHECKPOINT_INTERVAL: Duration = Duration::from_secs(5);
-const BATCH_LIMIT: usize = 256;
-const ZERO: Snapshot = Snapshot {
-    upload: 0,
-    download: 0,
-    saturated: false,
-};
 
 /// Context belongs only to the collector, never to shared API error mapping.
 /// The original kind/source are retained; logs use only the fixed stage label.
 #[derive(Debug, thiserror::Error)]
 #[error("traffic checkpoint failed during {stage}")]
 struct CheckpointFailure {
-    stage: &'static str,
+    stage: CheckpointStage,
     #[source]
     error: io::Error,
 }
 
-fn checkpoint_failure(stage: &'static str, error: io::Error) -> io::Error {
+fn checkpoint_failure(stage: CheckpointStage, error: io::Error) -> io::Error {
     io::Error::new(error.kind(), CheckpointFailure { stage, error })
 }
 
 fn write_failure(failure: TrafficWriteFailure) -> io::Error {
     let stage = match failure.stage {
-        TrafficWriteStage::Admission => "write_admission",
-        TrafficWriteStage::UpdateGate => "update_gate",
-        TrafficWriteStage::Store => "store",
-        TrafficWriteStage::Worker => "worker",
+        TrafficWriteStage::Admission => CheckpointStage::WriteAdmission,
+        TrafficWriteStage::UpdateGate => CheckpointStage::UpdateGate,
+        TrafficWriteStage::Store => CheckpointStage::Store,
+        TrafficWriteStage::Worker => CheckpointStage::Worker,
     };
     checkpoint_failure(stage, failure.error)
-}
-
-/// Sampling includes read admission and the in-memory registry's blocking work.
-/// Store errors deliberately remain unclassified: the same kind can represent
-/// both SQLite contention and a stale run that must stay fenced.
-fn failure_stage(error: &io::Error) -> &'static str {
-    error
-        .get_ref()
-        .and_then(|source| source.downcast_ref::<CheckpointFailure>())
-        .map_or("observation", |failure| failure.stage)
 }
 
 /// Stage of this process's last failed checkpoint cycle. This does not identify
 /// the underlying cause or prove whether a write committed. Only a confirmed
 /// successful full cycle clears it; no error text crosses the API boundary.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde_with::SerializeDisplay, utoipa::ToSchema)]
+#[schema(rename_all = "snake_case")]
 pub(super) enum CheckpointStage {
     /// Read admission or blocking work while sampling the direct counters.
     Sample,
@@ -88,14 +76,23 @@ pub(super) enum CheckpointStage {
 
 impl CheckpointStage {
     fn from_error(error: &io::Error) -> Self {
-        match failure_stage(error) {
-            "sample" => Self::Sample,
-            "write_admission" => Self::WriteAdmission,
-            "update_gate" => Self::UpdateGate,
-            "store" => Self::Store,
-            "worker" => Self::Worker,
-            _ => Self::Observation,
-        }
+        error
+            .get_ref()
+            .and_then(|source| source.downcast_ref::<CheckpointFailure>())
+            .map_or(Self::Observation, |failure| failure.stage)
+    }
+}
+
+impl fmt::Display for CheckpointStage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Sample => "sample",
+            Self::WriteAdmission => "write_admission",
+            Self::UpdateGate => "update_gate",
+            Self::Store => "store",
+            Self::Worker => "worker",
+            Self::Observation => "observation",
+        })
     }
 }
 
@@ -118,7 +115,7 @@ struct State {
     durable: store::traffic::Status,
     // Unlike durable.run_id, this means this process opened a data-plane run.
     // An API-only process must not advertise a previous crashed run as active.
-    active_run: Option<String>,
+    active_run: Option<RunId>,
     checkpoint_failure: Option<CheckpointStage>,
     last_completed_at: Option<u64>,
     last_completed: Option<Instant>,
@@ -126,14 +123,29 @@ struct State {
     // Absolute values confirmed by storage. Filtering unchanged series here
     // keeps an idle 8192-credential node from opening 96 write transactions per
     // tick. Only a confirmed commit advances these bounded cold-path maps.
-    credentials: HashMap<Arc<str>, [Snapshot; PROTOCOL_COUNT]>,
-    pools: HashMap<Arc<str>, [Snapshot; PROTOCOL_COUNT]>,
+    credentials: HashMap<CredentialId, [Snapshot; PROTOCOL_COUNT]>,
+    pools: HashMap<PoolId, [Snapshot; PROTOCOL_COUNT]>,
+}
+
+impl State {
+    fn record_confirmed(&mut self, series: Vec<SeriesSnapshot>, pools: Vec<PoolSnapshot>) {
+        for row in series {
+            self.credentials
+                .entry(row.credential_id)
+                .or_insert([ZERO; PROTOCOL_COUNT])[protocol_index(row.protocol)] = row.value;
+        }
+        for row in pools {
+            self.pools
+                .entry(row.pool_id)
+                .or_insert([ZERO; PROTOCOL_COUNT])[protocol_index(row.protocol)] = row.value;
+        }
+    }
 }
 
 /// A cached checkpoint observation, not a promise of current wire throughput.
 pub(super) struct Observation {
     pub(super) durable: store::traffic::Status,
-    pub(super) active_run: Option<String>,
+    pub(super) active_run: Option<RunId>,
     pub(super) checkpoint_error: bool,
     pub(super) checkpoint_failure_stage: Option<CheckpointStage>,
     pub(super) last_completed_at: Option<u64>,
@@ -153,33 +165,9 @@ pub(super) async fn new(policy: Arc<Coordinator>) -> io::Result<(Handle, Runner)
             "traffic restoration changed before startup",
         ));
     }
-    let registry = policy.reader().traffic_registry();
-    let restored_registry = registry.clone();
-    let (series, pools) = policy
-        .read(move |_| {
-            Ok((
-                restored_registry.snapshot()?,
-                restored_registry.pool_snapshot()?,
-            ))
-        })
-        .await?;
-    // No proxy listener has started yet. These are the same absolute seeds
-    // validated above, including zero for newly configured untouched identities.
-    let mut credentials = HashMap::new();
-    let mut pool_values = HashMap::new();
-    for series in series {
-        credentials
-            .entry(series.credential_id)
-            .or_insert([ZERO; PROTOCOL_COUNT])[index(series.protocol)] = series.value;
-    }
-    for pool in pools {
-        pool_values
-            .entry(pool.pool_id)
-            .or_insert([ZERO; PROTOCOL_COUNT])[index(pool.protocol)] = pool.value;
-    }
     let handle = Handle(Arc::new(Shared {
+        registry: policy.reader().traffic_registry(),
         policy,
-        registry,
         state: Mutex::new(State {
             durable,
             active_run: None,
@@ -187,10 +175,13 @@ pub(super) async fn new(policy: Arc<Coordinator>) -> io::Result<(Handle, Runner)
             last_completed_at: None,
             last_completed: None,
             completion_sequence: 0,
-            credentials,
-            pools: pool_values,
+            credentials: HashMap::new(),
+            pools: HashMap::new(),
         }),
     }));
+    // Before listeners start, the registry still contains only restored seeds.
+    let (series, pools) = handle.sample().await?;
+    handle.state()?.record_confirmed(series, pools);
     Ok((handle.clone(), Runner { handle }))
 }
 
@@ -218,19 +209,30 @@ impl Handle {
         let run = self
             .0
             .policy
-            .store_write(move |dir, gate| {
-                crate::manage::store::traffic::start_run(dir, gate, &epoch, cursor, now())
+            .store_write(move |gate| {
+                crate::manage::store::traffic::start_run(gate, &epoch, cursor, now())
             })
             .await?;
-        let run_id = run
-            .status
-            .run_id
-            .clone()
-            .ok_or_else(|| io::Error::other("traffic run identity is missing"))?;
         let mut state = self.state()?;
-        state.durable = run.status;
-        state.active_run = Some(run_id);
+        state.active_run = run.run_id.clone();
+        state.durable = run;
         Ok(())
+    }
+
+    /// Load the durable checkpoint first, then read the matching live counters
+    /// under the same worker permit. The two samples overlap and must not be added.
+    pub(super) async fn totals(
+        &self,
+        scope: store::traffic::Scope,
+    ) -> io::Result<(store::traffic::Totals, [Snapshot; PROTOCOL_COUNT])> {
+        let registry = self.0.registry.clone();
+        self.0
+            .policy
+            .read(move |directory| {
+                let durable = store::traffic::totals(directory, &scope)?;
+                Ok((durable, registry.totals(&scope)?))
+            })
+            .await
     }
 
     /// Obtain bounded direct counter snapshots off the management executor.
@@ -246,7 +248,7 @@ impl Handle {
     pub(super) fn observation(&self) -> io::Result<Observation> {
         let state = self.state()?;
         let mut durable = state.durable.clone();
-        durable.loss_possible = observed_loss(&durable, state.active_run.as_deref());
+        durable.loss_possible = observed_loss(&durable, state.active_run.as_ref());
         Ok(Observation {
             durable,
             active_run: state.active_run.clone(),
@@ -272,23 +274,23 @@ impl Handle {
         let (mut series, mut pools) = self
             .0
             .policy
-            .traffic_sample(move || Ok((registry.snapshot()?, registry.pool_snapshot()?)))
+            .read_admitted(move |_| Ok((registry.snapshot()?, registry.pool_snapshot()?)))
             .await
-            .map_err(|error| checkpoint_failure("sample", error))?;
+            .map_err(|error| checkpoint_failure(CheckpointStage::Sample, error))?;
         {
             let state = self.state()?;
             series.retain(|row| {
                 state
                     .credentials
-                    .get(row.credential_id.as_ref())
-                    .map_or(ZERO, |values| values[index(row.protocol)])
+                    .get(&row.credential_id)
+                    .map_or(ZERO, |values| values[protocol_index(row.protocol)])
                     != row.value
             });
             pools.retain(|row| {
                 state
                     .pools
-                    .get(row.pool_id.as_ref())
-                    .map_or(ZERO, |values| values[index(row.protocol)])
+                    .get(&row.pool_id)
+                    .map_or(ZERO, |values| values[protocol_index(row.protocol)])
                     != row.value
             });
         }
@@ -298,33 +300,17 @@ impl Handle {
         // Even an empty node needs a confirmed observation rather than unknown
         // being rendered as zero. One iteration records that bounded interval.
         loop {
-            let series: Vec<_> = series_iter.by_ref().take(BATCH_LIMIT).collect();
-            let pools: Vec<_> = pools_iter
-                .by_ref()
-                .take(BATCH_LIMIT - series.len())
-                .collect();
+            let series: Vec<_> = series_iter.by_ref().take(MAX_BATCH).collect();
+            let pools: Vec<_> = pools_iter.by_ref().take(MAX_BATCH - series.len()).collect();
             let drained = series_iter.len() == 0 && pools_iter.len() == 0;
-            let confirmed_series: Vec<_> = series
-                .iter()
-                .map(|row| (row.credential_id.clone(), row.protocol, row.value))
-                .collect();
-            let confirmed_pools: Vec<_> = pools
-                .iter()
-                .map(|row| (row.pool_id.clone(), row.protocol, row.value))
-                .collect();
             let expected = run_id.clone();
-            let durable = self
+            let (durable, series, pools) = self
                 .0
                 .policy
-                .store_write_staged(move |dir, gate| {
-                    crate::manage::store::traffic::checkpoint(
-                        dir,
-                        gate,
-                        &expected,
-                        observed_at,
-                        &series,
-                        &pools,
-                    )
+                .store_write_staged(move |gate| {
+                    let durable =
+                        store::traffic::checkpoint(gate, &expected, observed_at, &series, &pools)?;
+                    Ok((durable, series, pools))
                 })
                 .await
                 .map_err(write_failure)?;
@@ -336,16 +322,7 @@ impl Handle {
                     return Err(io::Error::other("traffic checkpoint continuity changed"));
                 }
                 state.durable = durable;
-                for (id, protocol, value) in confirmed_series {
-                    state
-                        .credentials
-                        .entry(id)
-                        .or_insert([ZERO; PROTOCOL_COUNT])[index(protocol)] = value;
-                }
-                for (id, protocol, value) in confirmed_pools {
-                    state.pools.entry(id).or_insert([ZERO; PROTOCOL_COUNT])[index(protocol)] =
-                        value;
-                }
+                state.record_confirmed(series, pools);
             }
             if drained {
                 break;
@@ -394,8 +371,8 @@ impl Handle {
             let result = self
                 .0
                 .policy
-                .store_write(move |dir, gate| {
-                    crate::manage::store::traffic::finish(dir, gate, &run_id, now())
+                .store_write(move |gate| {
+                    crate::manage::store::traffic::finish(gate, &run_id, now())
                 })
                 .await;
             match result {
@@ -426,8 +403,9 @@ impl Runner {
             // Do not cancel an in-flight write on shutdown: its worker owns the
             // gate through commit. Final flush follows real runtime teardown.
             if let Err(error) = self.handle.checkpoint().await {
-                self.handle.state()?.checkpoint_failure = Some(CheckpointStage::from_error(&error));
-                tracing::warn!(stage = failure_stage(&error), kind = ?error.kind(), "traffic checkpoint delayed; live counters retained");
+                let stage = CheckpointStage::from_error(&error);
+                self.handle.state()?.checkpoint_failure = Some(stage);
+                tracing::warn!(%stage, kind = ?error.kind(), "traffic checkpoint delayed; live counters retained");
             }
         }
     }
@@ -446,155 +424,72 @@ pub(super) fn now() -> Option<u64> {
     (value <= 9_007_199_254_740_991).then_some(value)
 }
 
-fn index(protocol: Protocol) -> usize {
-    crate::access::traffic::protocol_index(protocol)
-}
-
 /// A stored open marker is normal only for this process's matching active run.
 /// An API-only restart must expose the previous unconfirmed tail immediately,
 /// without waiting for another proxy start or mutating history just to read it.
-pub(super) fn observed_loss(status: &store::traffic::Status, active_run: Option<&str>) -> bool {
-    status.loss_possible || (!status.clean && status.run_id.as_deref() != active_run)
+pub(super) fn observed_loss(status: &store::traffic::Status, active_run: Option<&RunId>) -> bool {
+    status.loss_possible || (!status.clean && status.run_id.as_ref() != active_run)
 }
 
 #[cfg(test)]
 mod tests {
     use std::{
-        fs,
         path::PathBuf,
         sync::{Arc, mpsc},
         thread,
     };
 
-    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
     use tokio::{sync::oneshot, task::JoinHandle, time::timeout};
     use zeroize::Zeroizing;
 
     use super::*;
     use crate::{
-        manage::store::PolicyChange,
+        access::{Revision, traffic::Protocol},
+        manage::changes::{Edit, Input},
         traffic::{Direction, Meter},
     };
 
     struct Fixture {
-        directory: PathBuf,
-        administrator: String,
-        policy: Option<Arc<Coordinator>>,
-        author: Option<Arc<store::Guard>>,
+        policy: Arc<Coordinator>,
+        node: store::TestNode,
+        credential: crate::access::CredentialView,
+        secret: Zeroizing<String>,
     }
 
     impl Fixture {
         fn new() -> io::Result<Self> {
-            let mut unique = [0; 16];
-            getrandom::fill(&mut unique)
-                .map_err(|_| io::Error::other("fixture entropy unavailable"))?;
-            let mut fixture = Self {
-                directory: std::env::temp_dir().join(format!(
-                    "vproxy-traffic-collector-{}",
-                    URL_SAFE_NO_PAD.encode(unique)
-                )),
-                administrator: String::new(),
-                policy: None,
-                author: None,
-            };
-            store::initialize(&fixture.directory, "collector node", "admin", "fixture PHC")?;
-            fixture.administrator =
-                rusqlite::Connection::open(fixture.directory.join("management.sqlite3"))
-                    .map_err(io::Error::other)?
-                    .query_row("SELECT id FROM administrators", [], |row| row.get(0))
-                    .map_err(io::Error::other)?;
-            fixture.author = Some(Arc::new(store::lock(&fixture.directory)?));
-            fixture.reload()?;
-            Ok(fixture)
-        }
-
-        fn policy(&self) -> Arc<Coordinator> {
-            self.policy.as_ref().expect("fixture coordinator").clone()
-        }
-
-        fn reload(&mut self) -> io::Result<()> {
-            self.policy.take();
-            self.policy = Some(Coordinator::new(
-                self.directory.clone(),
-                store::load_policy(&self.directory)?,
-                self.author.as_ref().expect("fixture author").clone(),
-            )?);
-            Ok(())
-        }
-
-        async fn identity(&self) -> io::Result<Identity> {
-            let policy = self.policy();
-            let revision = policy.reader().revision()?;
-            let created = policy
-                .change(
-                    self.administrator.clone(),
-                    revision,
-                    PolicyChange::CreateUser {
-                        name: "counter owner".into(),
-                        protocols: vec![crate::access::Protocol::Http],
-                        concurrent_limit: 8,
-                    },
-                )
-                .await?;
-            let user = created.user.expect("created user").id;
-            let created = policy
-                .change(
-                    self.administrator.clone(),
-                    created.revision,
-                    PolicyChange::CreateCredential {
-                        user_id: user.clone(),
-                    },
-                )
-                .await?;
-            let credential = created.credential.expect("created credential");
-            Ok(Identity {
-                user,
-                credential: credential.id,
-                login: credential.login,
-                secret: created.secret.expect("one-time secret"),
+            let node = store::TestNode::new()?;
+            let issued =
+                store::fixture_identity(&store::update_lock(&node.directory)?, &node.writer())?;
+            Ok(Self {
+                policy: node.coordinator()?,
+                node,
+                credential: issued.credential,
+                secret: issued.secret.expect("one-time secret"),
             })
         }
 
-        fn total(&self, credential: &str) -> io::Result<Snapshot> {
+        fn total(&self) -> io::Result<Snapshot> {
             Ok(store::traffic::totals(
-                &self.directory,
-                store::traffic::Scope::Credential(credential.to_owned()),
+                &self.node.directory,
+                &store::traffic::Scope::Credential {
+                    id: self.credential.id.clone(),
+                },
             )?
-            .items
-            .into_iter()
-            .find(|row| row.protocol == Protocol::Http)
-            .expect("HTTP cumulative row")
-            .value)
+            .values[protocol_index(Protocol::Http)])
         }
-    }
 
-    impl Drop for Fixture {
-        fn drop(&mut self) {
-            self.policy.take();
-            self.author.take();
-            let _ = fs::remove_dir_all(&self.directory);
-        }
-    }
-
-    struct Identity {
-        user: String,
-        credential: String,
-        login: String,
-        secret: Zeroizing<String>,
-    }
-
-    impl Identity {
-        fn meters(&self, fixture: &Fixture) -> (Meter, Meter) {
-            let admitted = fixture
-                .policy()
+        fn meters(&self) -> (Meter, Meter) {
+            let admitted = self
+                .policy
                 .reader()
                 .authenticate(
-                    &self.login,
+                    &self.credential.login,
                     self.secret.as_bytes(),
                     crate::access::Protocol::Http,
                 )
                 .expect("real managed admission");
-            assert_eq!(admitted.lease.user_id.as_ref(), self.user);
+            assert_eq!(admitted.lease.user_id, self.credential.user_id);
             // A queued DATA/writer may outlive the authentication result itself.
             (
                 admitted.lease.meter(Direction::Upload),
@@ -700,10 +595,9 @@ mod tests {
     async fn failed_checkpoint_retains_live_bytes_and_only_commits_advance_the_cache()
     -> io::Result<()> {
         let fixture = Fixture::new()?;
-        let identity = fixture.identity().await?;
-        let (handle, runner) = new(fixture.policy()).await?;
+        let (handle, runner) = new(fixture.policy.clone()).await?;
         handle.begin().await?;
-        let open = store::traffic::status(&fixture.directory)?;
+        let open = store::traffic::status(&fixture.node.directory)?;
         let observation = handle.observation()?;
         assert!(!open.clean && !observation.durable.loss_possible);
         assert_eq!(open.run_id, observation.active_run);
@@ -711,11 +605,11 @@ mod tests {
             handle.begin().await.unwrap_err().kind(),
             io::ErrorKind::AlreadyExists
         );
-        let (upload, download) = identity.meters(&fixture);
+        let (upload, download) = fixture.meters();
         upload.add(100);
         download.add(40);
         handle.checkpoint().await?;
-        let confirmed = fixture.total(&identity.credential)?;
+        let confirmed = fixture.total()?;
         assert_eq!(
             confirmed,
             Snapshot {
@@ -729,10 +623,13 @@ mod tests {
         upload.add(23);
         download.add(7);
 
-        let gate = HeldGate::new(fixture.directory.clone()).await?;
+        let gate = HeldGate::new(fixture.node.directory.clone()).await?;
         let error = handle.checkpoint().await.unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
-        assert_eq!(failure_stage(&error), "update_gate");
+        assert_eq!(
+            CheckpointStage::from_error(&error),
+            CheckpointStage::UpdateGate
+        );
         let running = Running::new(runner);
         observed(&handle, |view| view.checkpoint_error).await;
         running.stop().await?;
@@ -742,13 +639,13 @@ mod tests {
         );
         assert_eq!(handle.observation()?.durable.cursor, cursor);
         assert_eq!(handle.observation()?.completion_sequence, completion);
-        assert_eq!(fixture.total(&identity.credential)?, confirmed);
+        assert_eq!(fixture.total()?, confirmed);
         assert_eq!(
             handle
                 .state()?
                 .credentials
-                .get(identity.credential.as_str())
-                .unwrap()[index(Protocol::Http)],
+                .get(&fixture.credential.id)
+                .unwrap()[protocol_index(Protocol::Http)],
             confirmed
         );
         assert_eq!(
@@ -773,7 +670,7 @@ mod tests {
         assert_eq!(handle.observation()?.checkpoint_failure_stage, None);
         assert_eq!(handle.observation()?.completion_sequence, completion + 1);
         assert_eq!(
-            fixture.total(&identity.credential)?,
+            fixture.total()?,
             Snapshot {
                 upload: 123,
                 download: 47,
@@ -783,7 +680,7 @@ mod tests {
         handle.checkpoint().await?;
         assert_eq!(handle.observation()?.completion_sequence, completion + 2);
         assert_eq!(
-            fixture.total(&identity.credential)?,
+            fixture.total()?,
             Snapshot {
                 upload: 123,
                 download: 47,
@@ -798,24 +695,28 @@ mod tests {
     async fn final_flush_after_collector_stop_keeps_drain_bytes_and_revoked_identity()
     -> io::Result<()> {
         let fixture = Fixture::new()?;
-        let identity = fixture.identity().await?;
-        let (handle, runner) = new(fixture.policy()).await?;
+        let (handle, runner) = new(fixture.policy.clone()).await?;
         handle.begin().await?;
-        let (upload, download) = identity.meters(&fixture);
+        let (upload, download) = fixture.meters();
         upload.add(11);
         let running = Running::new(runner);
         observed(&handle, |view| view.last_completed_at.is_some()).await;
         running.stop().await?;
-        assert_eq!(fixture.total(&identity.credential)?.upload, 11);
+        assert_eq!(fixture.total()?.upload, 11);
 
-        let policy = fixture.policy();
+        let policy = &fixture.policy;
         policy.deactivate();
         policy
             .change(
-                fixture.administrator.clone(),
-                policy.reader().revision()?,
-                PolicyChange::RevokeCredential {
-                    id: identity.credential.clone(),
+                fixture.node.administrator.clone(),
+                None,
+                Input {
+                    expected_node_id: fixture.node.id.clone(),
+                    expected_epoch: Revision::INITIAL,
+                    expected_revision: policy.reader().revision()?,
+                    change: Edit::Credential(store::CredentialChange::RevokeCredential {
+                        id: fixture.credential.id.clone(),
+                    }),
                 },
             )
             .await?;
@@ -823,8 +724,8 @@ mod tests {
             policy
                 .reader()
                 .authenticate(
-                    &identity.login,
-                    identity.secret.as_bytes(),
+                    &fixture.credential.login,
+                    fixture.secret.as_bytes(),
                     crate::access::Protocol::Http
                 )
                 .is_err()
@@ -833,23 +734,23 @@ mod tests {
         // the periodic task. Revocation must not erase a queued writer's identity.
         upload.add(29);
         download.add(17);
-        assert!(!store::traffic::status(&fixture.directory)?.clean);
+        assert!(!store::traffic::status(&fixture.node.directory)?.clean);
         handle.finish(true).await?;
         assert_eq!(
-            fixture.total(&identity.credential)?,
+            fixture.total()?,
             Snapshot {
                 upload: 40,
                 download: 17,
                 saturated: false
             }
         );
-        let closed = store::traffic::status(&fixture.directory)?;
+        let closed = store::traffic::status(&fixture.node.directory)?;
         assert!(closed.clean);
         assert!(handle.observation()?.active_run.is_none());
         let closed_cursor = closed.cursor;
         handle.finish(true).await?;
         assert_eq!(
-            store::traffic::status(&fixture.directory)?.cursor,
+            store::traffic::status(&fixture.node.directory)?.cursor,
             closed_cursor
         );
         Ok(())

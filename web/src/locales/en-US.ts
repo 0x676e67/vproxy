@@ -10,7 +10,6 @@ import alerts from "./alerts/en";
 import certificates from "./certificates/en";
 import maintenance from "./maintenance/en";
 import runtime from "./runtime/en";
-import commandHistory from "./commandHistory/en";
 import alertEvents from "./alertEvents/en";
 import notifications from "./notifications/en";
 import service from "./service/en";
@@ -38,13 +37,14 @@ export default {
   ...certificates,
   ...maintenance,
   ...runtime,
-  ...commandHistory,
   ...alertEvents,
   ...notifications,
   "menu.nodes": "Nodes",
   "app.language": "Interface language",
   "app.tools": "Tools",
   "app.projectRepository": "GitHub repository",
+  "app.demoTitle": "Demo mode only shows sample nodes",
+  "app.demoNodes": "View sample nodes",
   "app.pageUnavailable": "This page could not be displayed",
   "app.pageReloadNotice":
     "Submitted operations may still be running. Reload the page and check their results before submitting again.",
@@ -58,7 +58,8 @@ export default {
   "auth.password": "Administrator password",
   "auth.usernameRequired": "Enter the administrator username",
   "auth.passwordRequired": "Enter the administrator password",
-  "auth.passwordLength": "Use at most 1024 UTF-8 bytes for the password",
+  "auth.passwordLength":
+    "Use at most {bytes} UTF-8 bytes and omit control characters",
   "auth.credentialsNotice":
     "Use administrator credentials created by manage init. Proxy-user credentials cannot sign in here.",
   "auth.signIn": "Sign in",
@@ -99,9 +100,10 @@ export default {
   "auth.rateLimited": "Too many login attempts. Wait a minute and try again.",
   "auth.busy": "Authentication is temporarily busy. Please try again shortly.",
   "auth.logoutUnconfirmed":
-    "Sign-out could not be confirmed. Your session may still be active; please retry signing out.",
+    "Sign-out could not be confirmed. You may still be signed in.",
   "api.network":
     "Cannot connect to the management API. Check the same-origin HTTPS service and try again.",
+  "api.invalidRequest": "Check the format of the request parameters.",
   "api.format":
     "The management API returned an unexpected response. Check frontend/backend versions and same-origin deployment.",
   "api.server":

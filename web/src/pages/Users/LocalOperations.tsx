@@ -8,15 +8,15 @@ import {
   Tag,
   Typography,
 } from "antd";
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import Table from "../../components/DataTable";
-import { ApiError, apiError, type ManagementClient } from "../../api/client";
+import { useCursorPages } from "../../components/CursorPager";
+import { useSessionRead } from "../../hooks/useSessionRead";
+import { ApiError } from "../../api/error";
 import { errorMessage } from "../../api/messages";
 import { canonicalId } from "../../api/proxy";
-import type {
-  UserOperation,
-  UserOperationPage,
-} from "../../api/userOperations";
+import type { UserOperation } from "../../api/userOperations";
+import { queries, schemas } from "../../api/contract";
 import { useManagement } from "../../auth/context";
 import { useMessages, type MessageKey } from "../../hooks/useMessages";
 
@@ -31,132 +31,80 @@ const stateLabels = {
   reserved: "users.historyReserved",
   saved: "users.historySaved",
   rejected: "users.historyRejected",
-} as const satisfies Record<UserOperation["state"], MessageKey>;
+} as const satisfies Record<UserOperation["result"]["state"], MessageKey>;
 
-/** Read-only recovery: only an explicit exact-ID read may reconcile a live
- * attempt. A list row, matching name or new session cannot identify its input. */
+/** Only explicit reads of historical operations. Current UI writes use the direct APIs. */
 export default function LocalOperations({
   open,
   onClose,
   onClosed,
-  onInspect,
   disabled,
 }: {
   open: boolean;
   onClose: () => void;
   onClosed: (region: HTMLElement | null) => void;
-  onInspect: (operation: UserOperation) => void;
   disabled: boolean;
 }) {
   const { t } = useMessages();
-  const { controller, state } = useManagement();
-  const epoch = controller.generation();
-  const [page, setPage] = useState<UserOperationPage | null>(null);
-  const [cursors, setCursors] = useState<(string | undefined)[]>([undefined]);
-  const [detail, setDetail] = useState<UserOperation | null>(null);
-  const [id, setId] = useState("");
-  const [pending, setPending] = useState(false);
-  const [error, setError] = useState<ApiError | null>(null);
-  const request = useRef<AbortController | null>(null);
-  const panel = useRef<HTMLDivElement | null>(null);
-  const serial = useRef(0);
-  const inspect = useRef(onInspect);
-  inspect.current = onInspect;
+  const { state } = useManagement();
   const visible = open && state.phase === "authenticated" && !state.busy;
-
-  const read = async <T,>(
-    work: (client: ManagementClient, signal: AbortSignal) => Promise<T>,
-    apply: (result: T) => void,
-  ) => {
-    if (!visible || disabled || !state.session || request.current) return;
-    const active = new AbortController();
-    const number = ++serial.current;
-    const generation = controller.generation();
-    request.current = active;
-    setPending(true);
-    setError(null);
-    try {
-      const result = await controller.resource(
-        state.session,
-        (client, _csrf, signal) => work(client, signal),
-        active.signal,
-      );
-      if (
-        !active.signal.aborted &&
-        number === serial.current &&
-        generation === controller.generation()
-      )
-        apply(result);
-    } catch (failure) {
-      if (
-        !active.signal.aborted &&
-        number === serial.current &&
-        generation === controller.generation()
-      )
-        setError(apiError(failure));
-    } finally {
-      if (request.current === active) {
-        request.current = null;
-        setPending(false);
-      }
-    }
-  };
-
-  const list = (next: (string | undefined)[]) => {
-    if (!visible || disabled || request.current) return;
-    setPage(null);
-    setDetail(null);
-    void read(
+  const panel = useRef<HTMLDivElement | null>(null);
+  const pages = useCursorPages();
+  const { cursor, reset } = pages;
+  const [id, setId] = useState("");
+  const [selected, setSelected] = useState("");
+  const records = useSessionRead(
+    useCallback(
       (client, signal) =>
-        client.userOperations({ before: next.at(-1), limit: 25 }, signal),
-      (result) => {
-        setPage(result);
-        setCursors(next);
-      },
-    );
-  };
-  const exact = (operationId: string) => {
-    if (!visible || disabled || request.current || !canonicalId(operationId))
-      return;
-    setDetail(null);
-    setId(operationId);
-    void read(
-      (client, signal) => client.userOperation(operationId, signal),
-      (result) => {
-        setDetail(result);
-        inspect.current(result);
-      },
-    );
-  };
+        client.userOperations(
+          {
+            before: cursor,
+            limit: queries["/proxy/user-operations"].limit.default,
+          },
+          signal,
+        ),
+      [cursor],
+    ),
+    { enabled: visible },
+  );
+  const lookup = useSessionRead(
+    useCallback(
+      (client, signal) => client.userOperation(selected, signal),
+      [selected],
+    ),
+    { enabled: visible && !!selected },
+  );
 
   useEffect(() => {
-    setPage(null);
-    setDetail(null);
-    setId("");
-    setError(null);
-    setCursors([undefined]);
-    if (visible) list([undefined]);
-    // Closing or replacing the session invalidates even an abort-ignoring read.
-    return () => {
-      ++serial.current;
-      request.current?.abort();
-      request.current = null;
-      setPending(false);
-    };
-  }, [open, epoch, state.session, state.phase, state.busy, controller]);
+    if (!visible) {
+      reset();
+      setId("");
+      setSelected("");
+    }
+  }, [visible, reset]);
 
+  const page = records.value;
+  const detail = lookup.value;
+  const error = selected ? lookup.error : records.error;
+  const pending = records.loading || lookup.loading;
   const blocked = disabled || pending || !visible;
+  const exact = (operationId: string) => {
+    if (blocked || !canonicalId(operationId)) return;
+    setId(operationId);
+    if (selected === operationId) void lookup.refresh();
+    else setSelected(operationId);
+  };
   const status = (operation: UserOperation) => (
     <Tag
       color={
-        operation.state === "saved"
+        operation.result.state === "saved"
           ? "green"
-          : operation.state === "rejected"
+          : operation.result.state === "rejected"
             ? "warning"
             : "default"
       }
     >
-      {t(stateLabels[operation.state])}
+      {t(stateLabels[operation.result.state])}
     </Tag>
   );
   return (
@@ -176,10 +124,10 @@ export default function LocalOperations({
         <Typography.Paragraph type="secondary">
           {t("users.historyHint")}
         </Typography.Paragraph>
-        <Space.Compact className="full-width">
+        <Space.Compact className="management-id-lookup">
           <Input
             value={id}
-            maxLength={22}
+            maxLength={schemas.Id.maxLength}
             aria-label={t("users.operationId")}
             placeholder={t("users.operationId")}
             disabled={blocked}
@@ -257,16 +205,21 @@ export default function LocalOperations({
                 {
                   key: "saved",
                   label: t("users.savedRevision"),
-                  children: detail.saved_revision ?? "—",
+                  children:
+                    detail.result.state === "saved"
+                      ? detail.result.saved_revision
+                      : "—",
                 },
               ]}
             />
             <Alert
-              type={detail.state === "rejected" ? "warning" : "info"}
+              type={detail.result.state === "rejected" ? "warning" : "info"}
               title={t(
-                detail.rejection
-                  ? errorMessage(new ApiError("server", detail.rejection))
-                  : detail.state === "saved"
+                detail.result.state === "rejected"
+                  ? errorMessage(
+                      new ApiError("server", detail.result.rejection),
+                    )
+                  : detail.result.state === "saved"
                     ? "users.historySavedHint"
                     : "users.historyReservedHint",
               )}
@@ -276,7 +229,11 @@ export default function LocalOperations({
         <Button
           disabled={blocked}
           loading={pending}
-          onClick={() => list([undefined])}
+          onClick={() => {
+            setSelected("");
+            if (cursor) reset();
+            else void records.refresh();
+          }}
         >
           {t("users.historyRefresh")}
         </Button>
@@ -322,16 +279,20 @@ export default function LocalOperations({
         />
         <Space wrap>
           <Button
-            disabled={blocked || cursors.length <= 1}
-            onClick={() => list(cursors.slice(0, -1))}
+            disabled={blocked || pages.page === 1}
+            onClick={() => {
+              setSelected("");
+              pages.back();
+            }}
           >
             {t("users.historyPrevious")}
           </Button>
           <Button
             disabled={blocked || !page?.next_cursor}
-            onClick={() =>
-              page?.next_cursor && list([...cursors, page.next_cursor])
-            }
+            onClick={() => {
+              setSelected("");
+              if (page?.next_cursor) pages.advance(page.next_cursor);
+            }}
           >
             {t("users.historyNext")}
           </Button>

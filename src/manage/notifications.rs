@@ -8,17 +8,26 @@
 
 pub(super) mod transport;
 
+use crate::manage::{AlertResourceId, DeliveryId, NodeId, WebhookId};
 use std::{io, sync::Arc, time::Duration};
 
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
+use utoipa::openapi::schema::{ObjectBuilder, SchemaType, Type};
 use zeroize::Zeroize;
 
-use super::{policy::Coordinator, store::notifications as storage};
+use super::{contract, policy::Coordinator, store::notifications as storage};
+use crate::access::{
+    Revision,
+    revision::{Counter, Sequence},
+};
 
 const POLL: Duration = Duration::from_secs(5);
 pub(super) const MAX_EVENTS: usize = 16;
 pub(super) const MAX_BODY: usize = 32 * 1024;
+pub(super) const ENVELOPE_VERSION: u8 = 1;
+const MAX_URL_BYTES: usize = 2048;
+const MAX_BEARER_BYTES: usize = 1024;
 
 /// Write-only destination authority. Even the URL path/query can contain a
 /// capability; neither Debug nor the read model exposes any part of it.
@@ -29,6 +38,17 @@ pub(super) struct Destination {
     pub(super) bearer: String,
 }
 
+impl Destination {
+    /// An unused destination may be empty. A bearer always needs a URL.
+    pub(super) fn valid_for(&self, enabled: bool) -> bool {
+        if self.url.is_empty() {
+            !enabled && self.bearer.is_empty()
+        } else {
+            transport::validate(self)
+        }
+    }
+}
+
 impl Drop for Destination {
     fn drop(&mut self) {
         self.url.zeroize();
@@ -36,20 +56,51 @@ impl Drop for Destination {
     }
 }
 
-/// Input is bound to this node and a CAS revision. A repeated operation is
-/// recognized only by its actor and the digest of this exact request. Empty
-/// replacement fields retain stored secrets; clearing a token is explicit.
-#[derive(Deserialize, Serialize)]
+fn secret_field<const MAX: usize>() -> ObjectBuilder {
+    ObjectBuilder::new()
+        .schema_type(SchemaType::from_iter([Type::String, Type::Null]))
+        .min_length(Some(1))
+        .max_length(Some(MAX))
+        .write_only(true)
+}
+
+fn destination_url() -> ObjectBuilder {
+    secret_field::<MAX_URL_BYTES>()
+        .description(Some(
+            "Public HTTPS destination without userinfo, fragment or port zero.",
+        ))
+        .pattern(Some(r"^[^\u0000-\u001f\u007f-\u009f]+$"))
+        .extensions(Some(
+            [("x-vproxy-utf8-max-bytes", MAX_URL_BYTES)]
+                .into_iter()
+                .collect(),
+        ))
+}
+
+fn bearer_token() -> ObjectBuilder {
+    secret_field::<MAX_BEARER_BYTES>()
+        .description(Some("Bearer credentials follow RFC 6750 section 2.1."))
+        .pattern(Some(r"^[A-Za-z0-9\-._~+/]+=*$"))
+}
+
+/// Only the same actor and exact operation can match a saved request.
+/// Omitted or null replacement fields retain stored secrets. Clearing is explicit.
+#[derive(Deserialize, Serialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
+#[schema(as = WebhookChange)]
 pub(super) struct Change {
-    pub(super) expected_node_id: String,
-    pub(super) expected_revision: String,
-    pub(super) operation_id: String,
+    pub(super) expected_node_id: NodeId,
+    pub(super) expected_revision: Sequence,
+    pub(super) operation_id: WebhookId,
     pub(super) enabled: bool,
     pub(super) automatic_retry: bool,
+    #[schema(schema_with = destination_url)]
     pub(super) url: Option<String>,
+    #[schema(schema_with = bearer_token)]
     pub(super) bearer: Option<String>,
+    /// Omit the replacement token when clearing it.
     pub(super) clear_bearer: bool,
+    /// Disable delivery, omit replacement secrets and leave clear_bearer false.
     pub(super) clear_destination: bool,
     pub(super) discard_pending: bool,
 }
@@ -67,12 +118,14 @@ impl Drop for Change {
 
 /// A retry grants one more attempt for this exact retained batch, never creates
 /// another batch or silently resets an attempt counter after a lost response.
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
+#[schema(as = WebhookRetry)]
 pub(super) struct Retry {
-    pub(super) expected_node_id: String,
-    pub(super) expected_revision: String,
-    pub(super) delivery_id: String,
+    pub(super) expected_node_id: NodeId,
+    pub(super) expected_revision: Revision,
+    pub(super) delivery_id: DeliveryId,
+    #[schema(minimum = 1, maximum = 4294967294u32)]
     pub(super) expected_attempts: u32,
 }
 
@@ -82,11 +135,11 @@ pub(super) struct Retry {
 #[serde(deny_unknown_fields)]
 pub(super) struct Envelope {
     pub(super) version: u8,
-    pub(super) delivery_id: String,
-    pub(super) observer_node_id: String,
-    pub(super) after_sequence: String,
-    pub(super) through_sequence: String,
-    pub(super) history_trimmed_through: String,
+    pub(super) delivery_id: DeliveryId,
+    pub(super) observer_node_id: NodeId,
+    pub(super) after_sequence: Sequence,
+    pub(super) through_sequence: Revision,
+    pub(super) history_trimmed_through: Sequence,
     pub(super) events: Vec<Event>,
 }
 
@@ -95,24 +148,27 @@ pub(super) struct Envelope {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Event {
-    pub(super) sequence: String,
-    pub(super) episode_id: String,
-    pub(super) origin_node_id: String,
+    pub(super) sequence: Revision,
+    pub(super) episode_id: Revision,
+    pub(super) origin_node_id: NodeId,
     pub(super) kind: super::alerts::Kind,
     pub(super) transition: super::store::alerts::history::EventKind,
     pub(super) code: String,
-    pub(super) resource_id: Option<String>,
+    pub(super) resource_id: Option<AlertResourceId>,
     pub(super) target: Option<std::net::SocketAddr>,
-    pub(super) observed_at_unix_ms: Option<String>,
+    pub(super) observed_at_unix_ms: Option<Counter>,
 }
 
 /// Durable transport fact, not a claim that a person saw a notification.
 /// Sending after a crash is indeterminate and becomes Unknown before retry.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "snake_case")]
+#[schema(as = WebhookOutcome)]
 pub(super) enum Outcome {
     Ready,
     Sending,
+    // Acceptance consumes the pending delivery. It cannot be stored or returned as pending.
+    #[serde(skip)]
     Accepted,
     Rejected,
     Deferred,
@@ -133,31 +189,42 @@ pub(super) struct Pending {
 
 /// Public metadata only. Reconfiguration starts at the current event watermark;
 /// skipped history and an explicitly discarded pending batch remain visible.
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
+#[schema(as = WebhookStatus)]
 pub(super) struct View {
-    pub(super) node_id: String,
-    pub(super) revision: String,
+    pub(super) node_id: NodeId,
+    pub(super) revision: Sequence,
     pub(super) enabled: bool,
     pub(super) automatic_retry: bool,
     pub(super) configured: bool,
     pub(super) has_bearer: bool,
-    pub(super) operation_id: Option<String>,
-    pub(super) cursor: String,
-    pub(super) skipped_through: String,
-    pub(super) last_accepted_delivery_id: Option<String>,
-    pub(super) discarded_delivery_id: Option<String>,
+    #[schema(required)]
+    pub(super) operation_id: Option<WebhookId>,
+    pub(super) cursor: Sequence,
+    pub(super) skipped_through: Sequence,
+    #[schema(required)]
+    pub(super) last_accepted_delivery_id: Option<DeliveryId>,
+    #[schema(required)]
+    pub(super) discarded_delivery_id: Option<DeliveryId>,
+    #[schema(required)]
     pub(super) pending: Option<DeliveryView>,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
+#[schema(as = WebhookDelivery)]
 pub(super) struct DeliveryView {
-    pub(super) id: String,
+    pub(super) id: DeliveryId,
+    #[schema(minimum = 1, maximum = 4294967295u32)]
     pub(super) attempts: u32,
     pub(super) outcome: Outcome,
+    #[schema(minimum = 100, maximum = 599, required)]
     pub(super) http_status: Option<u16>,
-    pub(super) after_sequence: String,
-    pub(super) through_sequence: String,
-    pub(super) history_trimmed_through: String,
+    pub(super) after_sequence: Sequence,
+    pub(super) through_sequence: Revision,
+    pub(super) history_trimmed_through: Sequence,
+    #[schema(schema_with = contract::count::<MAX_EVENTS>)]
     pub(super) event_count: usize,
     pub(super) automatic_retry_eligible: bool,
 }
@@ -176,7 +243,7 @@ pub(super) async fn run(policy: Arc<Coordinator>, shutdown: CancellationToken) -
         let attempt = tokio::select! {
             biased;
             _ = shutdown.cancelled() => return Ok(()),
-            value = policy.store_write(move |dir, gate| storage::prepare(dir, gate, permission.as_ref())) => value,
+            value = policy.store_write(move |gate| storage::prepare(gate, permission.as_ref())) => value,
         };
         match attempt {
             Ok(Some(storage::Work::Send(attempt))) => {
@@ -189,7 +256,7 @@ pub(super) async fn run(policy: Arc<Coordinator>, shutdown: CancellationToken) -
                 // Revision + ID + attempt fence rejects a late answer after
                 // disable/reconfigure or an explicit retry. No lock spans HTTP.
                 if policy
-                    .store_write(move |dir, gate| storage::finish(dir, gate, &attempt, result))
+                    .store_write(move |gate| storage::finish(gate, &attempt, result))
                     .await
                     .is_err()
                 {

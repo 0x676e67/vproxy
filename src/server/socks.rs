@@ -1100,7 +1100,9 @@ mod tests {
                     reader.authenticate(LOGIN, &password, Protocol::Http),
                     Err(crate::access::Error::Capacity)
                 ));
-                reader.publish(policy(2, 1)).unwrap();
+                reader
+                    .publish(crate::access::compile(policy(2, 1)).unwrap())
+                    .unwrap();
                 assert!(matches!(
                     reader.authenticate(LOGIN, &password, Protocol::Socks5),
                     Err(crate::access::Error::Capacity)
@@ -1217,7 +1219,7 @@ mod tests {
             // Publication and the last flow disappearing must not erase bytes
             // already accepted while the tunnel was still open.
             reader
-                .publish(crate::access::tests::routed_policy(2, 8))
+                .publish(crate::access::compile(crate::access::tests::routed_policy(2, 8)).unwrap())
                 .unwrap();
             server.abort();
             assert!(server.await.unwrap_err().is_cancelled());

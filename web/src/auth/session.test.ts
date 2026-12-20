@@ -1,15 +1,11 @@
 import { describe, expect, it, vi } from "vitest";
-import { ManagementClient } from "../api/client";
-import { jsonResponse, sessionFixture } from "../api/client.fixtures";
+import { authenticationRequired, ManagementClient } from "../api/client";
+import {
+  jsonResponse,
+  responseClient,
+  sessionFixture,
+} from "../api/client.fixtures";
 import { SessionController, sessionRecheckDelay } from "./session";
-
-function deferred<T>() {
-  let resolve!: (value: T) => void;
-  const promise = new Promise<T>((accept) => {
-    resolve = accept;
-  });
-  return { promise, resolve };
-}
 
 describe("in-memory session ownership", () => {
   it("schedules expiry revalidation without trusting a skewed clock or looping immediately", () => {
@@ -20,13 +16,8 @@ describe("in-memory session ownership", () => {
     );
   });
   it("does not authenticate a rejected login", async () => {
-    const fetcher = vi
-      .fn<typeof fetch>()
-      .mockResolvedValue(
-        jsonResponse({ error: { code: "invalid_credentials" } }, 403),
-      );
     const controller = new SessionController(
-      new ManagementClient(fetcher, () => true),
+      responseClient({ error: { code: "invalid_credentials" } }, 403),
     );
     expect(
       await controller.login("operator", "incorrect fixture password"),
@@ -34,8 +25,9 @@ describe("in-memory session ownership", () => {
     expect(controller.snapshot()).toMatchObject({
       phase: "anonymous",
       session: null,
-      error: { code: "invalid_credentials" },
+      error: { kind: "server", code: "invalid_credentials", status: 403 },
     });
+    expect(authenticationRequired(controller.snapshot().error)).toBe(false);
   });
   it("keeps a connection failure distinct from an anonymous session", async () => {
     const fetcher = vi
@@ -53,7 +45,7 @@ describe("in-memory session ownership", () => {
   });
 
   it("survives StrictMode cleanup/restart and ignores the old check response", async () => {
-    const old = deferred<Response>();
+    const old = Promise.withResolvers<Response>();
     const fetcher = vi
       .fn<typeof fetch>()
       .mockReturnValueOnce(old.promise)
@@ -77,7 +69,7 @@ describe("in-memory session ownership", () => {
   });
 
   it("does not let an older login replace a newer authenticated user", async () => {
-    const old = deferred<Response>();
+    const old = Promise.withResolvers<Response>();
     const fetcher = vi
       .fn<typeof fetch>()
       .mockReturnValueOnce(old.promise)
@@ -96,7 +88,7 @@ describe("in-memory session ownership", () => {
     );
   });
 
-  it("never fabricates successful logout after a network or CSRF failure", async () => {
+  it("cancels all protected reads on logout but retains the session until confirmation", async () => {
     const fetcher = vi
       .fn<typeof fetch>()
       .mockResolvedValueOnce(jsonResponse(sessionFixture()))
@@ -109,8 +101,16 @@ describe("in-memory session ownership", () => {
       new ManagementClient(fetcher, () => true),
     );
     await controller.check();
-    const original = controller.snapshot().session;
+    const original = controller.snapshot().session!;
+    const generation = controller.generation();
+    const pending = Promise.withResolvers<string>();
+    const first = controller.resource(original, () => pending.promise);
+    const second = controller.resource(original, () => pending.promise);
     await controller.logout();
+    pending.resolve("stale");
+    await expect(first).rejects.toMatchObject({ name: "AbortError" });
+    await expect(second).rejects.toMatchObject({ name: "AbortError" });
+    expect(controller.generation()).toBeGreaterThan(generation);
     expect(controller.snapshot()).toMatchObject({
       phase: "authenticated",
       session: original,

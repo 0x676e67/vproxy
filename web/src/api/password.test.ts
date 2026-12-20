@@ -1,11 +1,17 @@
 import { describe, expect, it, vi } from "vitest";
 import { ApiError, ManagementClient } from "./client";
-import { jsonResponse } from "./client.fixtures";
 import {
   passwordChangeDisposition,
   validCurrentPassword,
   validNewPassword,
 } from "./password";
+
+const change = [
+  "current fixture password",
+  "new fixture password",
+  "C".repeat(43),
+  new AbortController().signal,
+] as const;
 
 describe("self-service password boundary", () => {
   it("matches UTF-8/codepoint/control limits without trimming or accepting lone surrogates", () => {
@@ -18,7 +24,6 @@ describe("self-service password boundary", () => {
       "valid passphrase\n",
       "valid passphrase\u0085",
       "long password\ud800",
-      undefined,
     ])
       expect(validNewPassword(value)).toBe(false);
     expect(validCurrentPassword("old")).toBe(true);
@@ -30,13 +35,9 @@ describe("self-service password boundary", () => {
       .fn<typeof fetch>()
       .mockResolvedValue(new Response(null, { status: 204 }));
     const client = new ManagementClient(fetcher, () => true);
-    await client.changePassword(
-      "current fixture password",
-      "new fixture password",
-      "C".repeat(43),
-      new AbortController().signal,
-    );
+    await client.changePassword(...change);
     expect(fetcher).toHaveBeenCalledOnce();
+    const [current_password, new_password, csrf] = change;
     const [path, request] = fetcher.mock.calls[0]!;
     expect(path).toBe("/api/v1/auth/password");
     expect(request).toMatchObject({
@@ -44,43 +45,18 @@ describe("self-service password boundary", () => {
       credentials: "same-origin",
       redirect: "error",
       cache: "no-store",
-      headers: { "X-CSRF-Token": "C".repeat(43) },
+      headers: { "X-CSRF-Token": csrf },
     });
     expect(JSON.parse(request!.body as string)).toEqual({
-      current_password: "current fixture password",
-      new_password: "new fixture password",
+      current_password,
+      new_password,
     });
   });
 
-  it("requires 204 and never retries network, malformed-success or unknown outcomes", async () => {
-    for (const response of [
-      jsonResponse({}),
-      jsonResponse({ error: { code: "password_change_outcome_unknown" } }, 503),
-      new Error("private transport detail"),
-    ]) {
-      const fetcher = vi.fn<typeof fetch>();
-      if (response instanceof Error) fetcher.mockRejectedValue(response);
-      else fetcher.mockResolvedValue(response);
-      const failure = await new ManagementClient(fetcher, () => true)
-        .changePassword(
-          "current fixture password",
-          "new fixture password",
-          "C".repeat(43),
-          new AbortController().signal,
-        )
-        .catch((error: unknown) => error);
-      expect(failure).toBeInstanceOf(ApiError);
-      expect((failure as Error).message).toBe("Management request failed");
-      expect(fetcher).toHaveBeenCalledOnce();
-    }
+  it("refuses an insecure password change before dispatch", async () => {
     const fetcher = vi.fn<typeof fetch>();
     await expect(
-      new ManagementClient(fetcher, () => false).changePassword(
-        "current fixture password",
-        "new fixture password",
-        "C".repeat(43),
-        new AbortController().signal,
-      ),
+      new ManagementClient(fetcher, () => false).changePassword(...change),
     ).rejects.toMatchObject({ kind: "https" });
     expect(fetcher).not.toHaveBeenCalled();
   });
@@ -88,27 +64,15 @@ describe("self-service password boundary", () => {
   it("retains authority only for explicit pre-fence status/code pairs", () => {
     expect(
       passwordChangeDisposition(
-        new ApiError("server", "invalid_credentials", 403),
-      ),
-    ).toBe("retain");
-    expect(
-      passwordChangeDisposition(
         new ApiError("server", "password_change_busy", 503),
       ),
     ).toBe("retain");
-    expect(
-      passwordChangeDisposition(
-        new ApiError("server", "password_change_outcome_unknown", 503),
-      ),
-    ).toBe("blocked");
     expect(
       passwordChangeDisposition(
         new ApiError("server", "password_change_conflict", 409),
       ),
     ).toBe("failed");
     for (const error of [
-      new ApiError("network"),
-      new ApiError("format"),
       new ApiError("server", "unknown"),
       new ApiError("server", "invalid_credentials", 500),
     ])

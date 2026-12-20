@@ -1,9 +1,10 @@
 import { createMemoryHistory } from "history";
 import { describe, expect, it } from "vitest";
 import { ApiError } from "../api/error";
-import { trafficHref, trafficLocation } from "../api/traffic";
-import { resourcesHref } from "../api/targets";
 import {
+  trafficHref,
+  trafficLocation,
+  resourcesHref,
   checkedScopeHref,
   menuScopeHref,
   scopeHref,
@@ -178,6 +179,9 @@ describe("URL-owned management node scope", () => {
       "/users\n",
       "/users#remote",
       "//outside.invalid/users",
+      "/\\outside.invalid/users",
+      "\\/outside.invalid/users",
+      "\\\\outside.invalid/users",
       "https://outside.invalid/users",
       "/users/../resources",
       "/:id(.*)*",
@@ -224,13 +228,11 @@ describe("URL-owned management node scope", () => {
       ...details,
     });
     history.push(
-      checkedScopeHref(
-        trafficHref({ kind: "node", id: null }, second, details),
-      ),
+      checkedScopeHref(trafficHref({ kind: "node" }, second, details)),
     );
     expect(trafficLocation(history.location.search)).toEqual({
       peer: second,
-      scope: { kind: "node", id: null },
+      scope: { kind: "node" },
       ...details,
     });
     history.back();
@@ -238,7 +240,7 @@ describe("URL-owned management node scope", () => {
     const sidebar = menuScopeHref("/traffic", history.location)!;
     expect(trafficLocation(sidebar.split("?")[1])).toEqual({
       peer: first,
-      scope: { kind: "node", id: null },
+      scope: { kind: "node" },
       resolution: "hour",
       protocol: undefined,
     });

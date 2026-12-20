@@ -11,23 +11,26 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-use super::{Error, valid_id};
+use super::{Error, PoolId, UserId, schema as contract};
 use crate::ebpf::Profile;
 
 /// One user's complete preset grant. An empty grant preserves native sockets;
 /// it never authorizes every built-in preset. IDs remain stable after deletion.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct UserPreset {
-    pub(crate) user_id: String,
+    pub(crate) user_id: UserId,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    #[schema(required)]
     pub(crate) default_preset: Option<Profile>,
-    /// At most the five distinct built-in presets. A default must be included.
+    /// Distinct built-in presets. A configured default must be included.
+    #[schema(schema_with = contract::choices::<Profile, { Profile::ALL.len() }>)]
     pub(crate) allowed_presets: Vec<Profile>,
 }
 
 impl UserPreset {
     /// Explicit compatibility record for a new or migrated native-only user.
-    pub(crate) fn native(user_id: String) -> Self {
+    pub(crate) fn native(user_id: UserId) -> Self {
         Self {
             user_id,
             default_preset: None,
@@ -38,16 +41,18 @@ impl UserPreset {
 
 /// A shared pool's suggested TCP preset. It does not grant users permission to
 /// apply it, and it has no effect on UDP or passive listening sockets.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct PoolPreset {
-    pub(crate) pool_id: String,
+    pub(crate) pool_id: PoolId,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    #[schema(required)]
     pub(crate) default_preset: Option<Profile>,
 }
 
 impl PoolPreset {
     /// Explicit native pool configuration, not an inferred missing-row fallback.
-    pub(crate) fn native(pool_id: String) -> Self {
+    pub(crate) fn native(pool_id: PoolId) -> Self {
         Self {
             pool_id,
             default_preset: None,
@@ -68,28 +73,14 @@ impl PresetData {
     /// Test fixtures still declare their exact user/pool set; this helper must
     /// not become a production missing-row compatibility fallback.
     pub(crate) fn native(
-        users: impl IntoIterator<Item = String>,
-        pools: impl IntoIterator<Item = String>,
+        users: impl IntoIterator<Item = UserId>,
+        pools: impl IntoIterator<Item = PoolId>,
     ) -> Self {
         Self {
             users: users.into_iter().map(UserPreset::native).collect(),
             pools: pools.into_iter().map(PoolPreset::native).collect(),
         }
     }
-}
-
-/// Non-secret cold-path mutation result. Replay returns only the stable receipt
-/// reference, never a configuration guessed from a newer policy revision.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(
-    tag = "kind",
-    content = "value",
-    rename_all = "snake_case",
-    deny_unknown_fields
-)]
-pub(crate) enum PresetEntity {
-    User(UserPreset),
-    Pool(PoolPreset),
 }
 
 /// An admitted flow keeps only these copied choices, not the policy or maps.
@@ -127,8 +118,8 @@ struct User {
 
 /// Immutable indexes built off the data plane; admission performs no I/O.
 pub(super) struct Compiled {
-    users: HashMap<String, User>,
-    pools: HashMap<String, Option<Profile>>,
+    users: HashMap<UserId, User>,
+    pools: HashMap<PoolId, Option<Profile>>,
 }
 
 impl Compiled {
@@ -136,8 +127,8 @@ impl Compiled {
     /// default is only a suggestion and cannot enlarge this user's grant.
     pub(super) fn select(
         &self,
-        user_id: &str,
-        pool_id: Option<&str>,
+        user_id: &UserId,
+        pool_id: Option<&PoolId>,
         requested: Option<Profile>,
     ) -> Result<Selection, Error> {
         let user = self.users.get(user_id).ok_or(Error::Unavailable)?;
@@ -158,17 +149,17 @@ impl Compiled {
 
 /// Validates exact relationships, uniqueness and the fixed five-preset bound.
 /// Missing rows fail closed rather than inventing a permissive default.
-pub(super) fn compile(
+pub(super) fn compile<P>(
     data: PresetData,
-    users: &HashSet<&str>,
-    pools: &HashSet<&str>,
+    users: &HashSet<&UserId>,
+    pools: &HashMap<PoolId, P>,
 ) -> io::Result<Compiled> {
     if data.users.len() != users.len() || data.pools.len() != pools.len() {
         return Err(invalid());
     }
     let mut compiled_users = HashMap::with_capacity(users.len());
     for value in data.users {
-        if !valid_id(&value.user_id) || !users.contains(value.user_id.as_str()) {
+        if !users.contains(&value.user_id) {
             return Err(invalid());
         }
         let allowed = allowed_mask(&value)?;
@@ -187,8 +178,7 @@ pub(super) fn compile(
     }
     let mut compiled_pools = HashMap::with_capacity(pools.len());
     for value in data.pools {
-        if !valid_id(&value.pool_id)
-            || !pools.contains(value.pool_id.as_str())
+        if !pools.contains_key(&value.pool_id)
             || compiled_pools
                 .insert(value.pool_id, value.default_preset)
                 .is_some()
@@ -202,21 +192,8 @@ pub(super) fn compile(
     })
 }
 
-/// Applies the same complete relationship checks without publishing a policy.
-/// Management read/write snapshots use this before exposing or committing data.
-pub(crate) fn validate(
-    data: &PresetData,
-    users: &HashSet<&str>,
-    pools: &HashSet<&str>,
-) -> io::Result<()> {
-    compile(data.clone(), users, pools).map(|_| ())
-}
-
 /// Shared cold-path validation for SQLite mutations and candidate compilation.
 pub(crate) fn allowed_mask(value: &UserPreset) -> io::Result<u8> {
-    if value.allowed_presets.len() > 5 {
-        return Err(invalid());
-    }
     let mut allowed = 0;
     for &profile in &value.allowed_presets {
         let flag = bit(profile);

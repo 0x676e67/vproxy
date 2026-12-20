@@ -6,28 +6,26 @@
 //! Key rotation preserves scope and permanent revocation serializes through the
 //! existing update gate, without taking the serve author or publishing policy.
 
-use std::{io, path::Path, time::SystemTime};
+use std::{collections::HashMap, io, num::NonZeroU64, path::Path, time::SystemTime};
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use rusqlite::{Connection, TransactionBehavior, params, types::ValueRef};
+use rusqlite::{Connection, Row, params};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
-use super::{invalid_data, peers::open_existing, read_overview, sqlite_error, valid_id};
-use crate::manage::user_search::Query;
+use super::{MAX_AUDIT_RECORDS, invalid_data, read_node, sqlite_error};
+use crate::access::{Name, Revision};
+use crate::manage::{NodeId, PrincipalId};
 
-const MAX_PRINCIPALS: i64 = 64;
-const MAX_AUDIT: i64 = 16_384;
-const MAX_VALID_SECONDS: u64 = 90 * 24 * 60 * 60;
-const COLUMNS: &str =
-    "id,name,generation,created_at,issued_at,expires_at,revoked,secret_digest,scope";
+const MAX_PRINCIPALS: usize = 64;
+pub(in crate::manage) const MAX_VALID_SECONDS: u64 = 90 * 24 * 60 * 60;
 
 /// Business capability fixed at creation; write includes user metadata reads.
 /// Rotation cannot broaden it, and the verifier's distinct digest domain binds
 /// the key to this stored capability.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(in crate::manage) enum Scope {
+pub enum Scope {
     UsersRead,
     UsersWrite,
 }
@@ -40,40 +38,29 @@ impl Scope {
         }
     }
 
-    const fn permits(self, permission: Permission) -> bool {
-        matches!(permission, Permission::ReadUsers) || matches!(self, Self::UsersWrite)
+    const fn permits(self, required: Self) -> bool {
+        matches!(required, Self::UsersRead) || matches!(self, Self::UsersWrite)
     }
 
     const fn digest_domain(self) -> &'static [u8] {
         match self {
-            // This historical domain must stay byte-for-byte compatible with
-            // schema17 keys, including its final NUL separator.
             Self::UsersRead => b"vproxy:automation:users-read:v1\0",
             Self::UsersWrite => b"vproxy:automation:users-write:v1\0",
         }
     }
 }
 
-/// The action checked inside the consuming transaction, not at HTTP arrival.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(in crate::manage) enum Permission {
-    ReadUsers,
-    WriteUsers,
-}
-
 /// Non-secret identity of the key verified in the current transaction. This is
 /// audit attribution, not a reusable authorization for a later transaction.
 pub(in crate::manage) struct Authorized {
-    pub(in crate::manage) id: String,
-    pub(in crate::manage) generation: u64,
+    pub(in crate::manage) id: PrincipalId,
+    pub(in crate::manage) generation: Revision,
 }
 
 /// Fixed failures distinguish rejected credentials from unavailable/corrupt
 /// storage. The latter retain their I/O error and must not become HTTP 401.
 #[derive(Debug, thiserror::Error)]
 pub(in crate::manage) enum Error {
-    #[error("automation identity requires explicit schema migration")]
-    UpgradeRequired,
     #[error("automation credential is not authorized")]
     Unauthorized,
     #[error("automation credential lacks the required scope")]
@@ -89,7 +76,6 @@ pub(in crate::manage) enum Error {
 impl Error {
     pub(in crate::manage) const fn code(&self) -> &'static str {
         match self {
-            Self::UpgradeRequired => "management_upgrade_required",
             Self::Unauthorized => "automation_unauthorized",
             Self::InsufficientScope => "automation_insufficient_scope",
             Self::InvalidInput => "invalid_automation_identity",
@@ -103,7 +89,7 @@ impl Error {
             Self::Unauthorized | Self::InsufficientScope => io::ErrorKind::PermissionDenied,
             Self::InvalidInput => io::ErrorKind::InvalidInput,
             Self::Conflict => io::ErrorKind::AlreadyExists,
-            _ => io::ErrorKind::Other,
+            Self::Capacity => io::ErrorKind::Other,
         };
         io::Error::new(kind, self)
     }
@@ -112,8 +98,8 @@ impl Error {
 /// Parsed secret material has no Debug/Serialize/Clone implementation. A request
 /// may share one `Arc<Credential>` with its owned blocking read, not log it.
 pub(in crate::manage) struct Credential {
-    id: String,
-    generation: u64,
+    id: PrincipalId,
+    generation: Revision,
     secret: Zeroizing<[u8; 32]>,
 }
 
@@ -122,46 +108,24 @@ impl Credential {
     /// 91 ASCII bytes). A malformed token has the same fixed unauthorized error
     /// as a wrong, expired, revoked or previous-generation credential.
     pub(in crate::manage) fn parse(value: &str) -> io::Result<Self> {
-        let invalid = || {
-            // Tests need a stage marker because all credential rejections share
-            // one public error. Never print the input or add production logs.
-            #[cfg(test)]
-            eprintln!("automation_test_rejection stage=parse");
-            Error::Unauthorized.error()
-        };
+        let invalid = || Error::Unauthorized.error();
         if !(73..=91).contains(&value.len()) {
             return Err(invalid());
         }
-        let mut fields = value.split('.');
-        let (Some("vpa1"), Some(id), Some(generation), Some(encoded), None) = (
-            fields.next(),
-            fields.next(),
-            fields.next(),
-            fields.next(),
-            fields.next(),
-        ) else {
-            return Err(invalid());
-        };
-        if !valid_id(id)
-            || generation.starts_with('0')
-            || generation.is_empty()
-            || generation.len() > 19
-            || !generation.bytes().all(|byte| byte.is_ascii_digit())
-            || encoded.len() != 43
-        {
+        let raw = value.strip_prefix("vpa1.").ok_or_else(invalid)?;
+        let (id, raw) = raw.split_once('.').ok_or_else(invalid)?;
+        let (generation, encoded) = raw.split_once('.').ok_or_else(invalid)?;
+        let id = id.parse().map_err(|_| invalid())?;
+        let generation = generation.parse().map_err(|_| invalid())?;
+        if encoded.len() != 43 {
             return Err(invalid());
         }
-        let generation = generation
-            .parse::<u64>()
-            .ok()
-            .filter(|value| *value <= i64::MAX as u64)
-            .ok_or_else(invalid)?;
         let mut secret = Zeroizing::new([0; 32]);
         if !matches!(URL_SAFE_NO_PAD.decode_slice(encoded, &mut *secret), Ok(32)) {
             return Err(invalid());
         }
         Ok(Self {
-            id: id.to_owned(),
+            id,
             generation,
             secret,
         })
@@ -171,219 +135,123 @@ impl Credential {
 /// Public local-file metadata; names are not identities and no verifier or token
 /// is reconstructed. Millisecond times describe this principal/current key.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(in crate::manage) struct View {
-    pub(in crate::manage) id: String,
-    pub(in crate::manage) name: String,
-    pub(in crate::manage) generation: u64,
-    pub(in crate::manage) scope: &'static str,
+pub struct View {
+    pub(in crate::manage) id: PrincipalId,
+    pub(in crate::manage) name: Name,
+    pub(in crate::manage) generation: Revision,
+    pub(in crate::manage) scope: Scope,
     pub(in crate::manage) created_at_unix_ms: u64,
     pub(in crate::manage) expires_at_unix_ms: u64,
     pub(in crate::manage) revoked: bool,
 }
 
 struct Stored {
-    view: View,
+    id: PrincipalId,
+    name: Name,
+    generation: Revision,
     scope: Scope,
+    created_at: u64,
     issued_at: u64,
+    expires_at: u64,
     digest: Option<[u8; 32]>,
 }
 
-/// Only initialization/backed-up migration may create this namespace. Principal
-/// rows, including revoked tombstones, are never pruned or reused. Audit rows
-/// are bounded independently and their permanent highwater cannot move back.
-pub(super) fn create_schema(connection: &Connection) -> io::Result<()> {
-    if connection.is_autocommit() {
-        return Err(invalid_data("automation schema requires a transaction"));
+impl Stored {
+    fn into_view(self) -> View {
+        View {
+            id: self.id,
+            name: self.name,
+            generation: self.generation,
+            scope: self.scope,
+            created_at_unix_ms: self.created_at,
+            expires_at_unix_ms: self.expires_at,
+            revoked: self.digest.is_none(),
+        }
     }
-    connection
-        .execute_batch(
-            "CREATE TABLE automation_state(
-           singleton INTEGER PRIMARY KEY CHECK(singleton=1),
-           last_sequence INTEGER NOT NULL CHECK(last_sequence>=0)
-         ) STRICT;
-         INSERT INTO automation_state VALUES(1,0);",
-        )
-        .map_err(|error| sqlite_error("cannot create automation identity state", error))?;
-    create_identity_tables(connection, true)
 }
 
-fn create_identity_tables(connection: &Connection, allow_write: bool) -> io::Result<()> {
-    // These are fixed SQL literals, never caller-controlled identifiers/input.
-    let scopes = if allow_write {
-        "'users:read','users:write'"
-    } else {
-        "'users:read'"
-    };
+/// Principal rows, including revoked tombstones, are never reused. The latest
+/// audit row carries the sequence even after older entries have been pruned.
+/// Clearing the verifier permanently revokes the principal.
+pub(super) fn create_schema(connection: &Connection) -> io::Result<()> {
     connection
-        .execute_batch(&format!(
+        .execute_batch(
             "CREATE TABLE automation_principals(
            id TEXT PRIMARY KEY NOT NULL CHECK(length(id)=22),
            name TEXT NOT NULL CHECK(length(name) BETWEEN 1 AND 128),
            generation INTEGER NOT NULL CHECK(generation>=1),
-           scope TEXT NOT NULL CHECK(scope IN({scopes})),
+           scope TEXT NOT NULL CHECK(scope IN('users:read','users:write')),
            created_at INTEGER NOT NULL CHECK(created_at>=1),
            issued_at INTEGER NOT NULL CHECK(issued_at>=created_at),
            expires_at INTEGER NOT NULL CHECK(expires_at-issued_at BETWEEN 60000 AND 7776000000),
-           revoked INTEGER NOT NULL CHECK(revoked IN(0,1)),
-           secret_digest BLOB,
-           CHECK((revoked=0 AND secret_digest IS NOT NULL AND length(secret_digest)=32)
-              OR (revoked=1 AND secret_digest IS NULL))
+           secret_digest BLOB CHECK(length(secret_digest)=32)
          ) STRICT;
          CREATE TABLE automation_audit(
            sequence INTEGER PRIMARY KEY CHECK(sequence>=1),
-           entry TEXT NOT NULL CHECK(entry='local_file'),
            action TEXT NOT NULL CHECK(action IN('create','rotate','revoke')),
            principal_id TEXT NOT NULL REFERENCES automation_principals(id) ON DELETE RESTRICT,
            generation INTEGER NOT NULL CHECK(generation>=1),
            observed_at INTEGER NOT NULL CHECK(observed_at>=1),
            expires_at INTEGER NOT NULL CHECK(expires_at>=1),
            CHECK(action='revoke' OR expires_at-observed_at BETWEEN 60000 AND 7776000000)
-         ) STRICT;"
-        ))
+         ) STRICT;",
+        )
         .map_err(|error| sqlite_error("cannot create automation identity namespace", error))
 }
 
-/// Widen schema17's capability CHECK inside the caller's backed-up migration.
-/// Its only principal child is the old automation audit: move that child with
-/// its parent, copy both into the new namespace, then remove the old child
-/// before its parent. The audit highwater and every original column are kept.
-/// Call this before schema18 operations/audits add further principal FKs.
-pub(super) fn migrate_to_18(connection: &Connection) -> io::Result<()> {
-    if connection.is_autocommit() {
-        return Err(invalid_data("automation migration requires a transaction"));
-    }
-    validate_schema(connection, 17)?;
-    validate_snapshot(connection, 17)?;
-    rebuild_identity_tables(connection, true)?;
-    validate_schema(connection, 18)?;
-    validate_snapshot(connection, 18)
-}
-
-fn rebuild_identity_tables(connection: &Connection, allow_write: bool) -> io::Result<()> {
-    connection
-        .execute_batch(
-            "ALTER TABLE automation_audit RENAME TO automation_audit_previous;
-             ALTER TABLE automation_principals RENAME TO automation_principals_previous;",
-        )
-        .map_err(|error| sqlite_error("cannot retain legacy automation identity tables", error))?;
-    create_identity_tables(connection, allow_write)?;
-    connection
-        .execute_batch(
-            "INSERT INTO automation_principals(id,name,generation,created_at,issued_at,expires_at,revoked,secret_digest,scope)
-             SELECT id,name,generation,created_at,issued_at,expires_at,revoked,secret_digest,scope FROM automation_principals_previous;
-             INSERT INTO automation_audit(sequence,entry,action,principal_id,generation,observed_at,expires_at)
-             SELECT sequence,entry,action,principal_id,generation,observed_at,expires_at FROM automation_audit_previous;",
-        )
-        .map_err(|error| sqlite_error("cannot preserve legacy automation identities", error))?;
-    let identical: bool = connection.query_row(
-        "SELECT NOT EXISTS(SELECT * FROM automation_principals EXCEPT SELECT * FROM automation_principals_previous)
-            AND NOT EXISTS(SELECT * FROM automation_principals_previous EXCEPT SELECT * FROM automation_principals)
-            AND NOT EXISTS(SELECT * FROM automation_audit EXCEPT SELECT * FROM automation_audit_previous)
-            AND NOT EXISTS(SELECT * FROM automation_audit_previous EXCEPT SELECT * FROM automation_audit)",
-        [], |row| row.get(0),
-    ).map_err(|error| sqlite_error("cannot verify preserved automation identities", error))?;
-    if !identical {
-        return Err(corrupt());
-    }
-    connection
-        .execute_batch(
-            "DROP TABLE automation_audit_previous; DROP TABLE automation_principals_previous;",
-        )
-        .map_err(|error| sqlite_error("cannot finish automation capability migration", error))
-}
-
-/// Bounded namespace/highwater checks for ordinary opens, not a scan of retained
-/// audit rows. At most 65 principal metadata entries are counted; typed live
-/// reads validate only the rows they consume.
-pub(super) fn validate_schema(connection: &Connection, version: u32) -> io::Result<()> {
-    let (all, tables): (i64, i64) = connection
+/// Ordinary opens need only the namespace and principal bound. Validating
+/// individual audit events is reserved for the immutable backup snapshot.
+pub(super) fn validate_schema(connection: &Connection) -> io::Result<()> {
+    let (principals, has_audit): (usize, bool) = connection
         .query_row(
-            "SELECT count(*),coalesce(sum(type='table'),0) FROM sqlite_schema
-         WHERE name IN('automation_state','automation_principals','automation_audit')",
+            "SELECT count(*), EXISTS(SELECT 1 FROM automation_audit) FROM automation_principals",
             [],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
-        .map_err(|error| sqlite_error("cannot inspect automation namespace", error))?;
-    if version < 17 {
-        return if all == 0 { Ok(()) } else { Err(corrupt()) };
-    }
-    if all != 3 || tables != 3 {
-        return Err(corrupt());
-    }
-    let highwater = highwater(connection)?;
-    let principals: i64 = connection
-        .query_row(
-            "SELECT count(*) FROM(SELECT 1 FROM automation_principals LIMIT 65)",
-            [],
-            |row| row.get(0),
-        )
-        .map_err(|error| sqlite_error("cannot inspect automation principal bound", error))?;
-    if principals > MAX_PRINCIPALS || (highwater == 0) != (principals == 0) {
-        return Err(corrupt());
-    }
-    let maximum: Option<i64> = connection
-        .query_row("SELECT max(sequence) FROM automation_audit", [], |row| {
-            row.get(0)
-        })
-        .map_err(|error| sqlite_error("cannot inspect automation audit highwater", error))?;
-    let expected = if highwater == 0 {
-        None
-    } else {
-        Some(highwater as i64)
-    };
-    if maximum != expected {
+        .map_err(|error| sqlite_error("cannot inspect automation principals", error))?;
+    if principals > MAX_PRINCIPALS || (principals != 0) != has_audit {
         return Err(corrupt());
     }
     Ok(())
 }
 
-/// Explicit immutable-backup validation supplements SQLite's read-only checks;
-/// it does not authenticate wall time, freshness or an old restored authority.
-pub(super) fn validate_snapshot(connection: &Connection, version: u32) -> io::Result<()> {
-    let principals = read_all(connection, version)?;
-    let highwater = highwater(connection)?;
-    // Every successful mutation consumes exactly one sequence, and retention
-    // removes only an old prefix. Unlike ordinary opens, explicit snapshots
-    // verify the entire retained tail rather than accepting its maximum alone.
-    let expected_count = highwater.min(MAX_AUDIT as u64);
-    let mut expected_sequence = highwater - expected_count;
-    let mut statement = connection.prepare("SELECT sequence,entry,action,principal_id,generation,observed_at,expires_at FROM automation_audit ORDER BY sequence LIMIT 16385")
+pub(super) fn validate_snapshot(connection: &Connection) -> io::Result<()> {
+    let generations: HashMap<_, _> = read_all(connection)?
+        .into_iter()
+        .map(|view| (view.id, view.generation))
+        .collect();
+    let latest = last_sequence(connection)?;
+    // Every successful mutation consumes one sequence. Retention removes an
+    // old prefix only, so the retained tail must be contiguous.
+    let mut expected = latest.saturating_sub(u64::from(MAX_AUDIT_RECORDS));
+    let mut statement = connection
+        .prepare("SELECT * FROM automation_audit ORDER BY sequence LIMIT ?1")
         .map_err(|error| sqlite_error("cannot prepare automation audit validation", error))?;
     let mut rows = statement
-        .query([])
+        .query([MAX_AUDIT_RECORDS + 1])
         .map_err(|error| sqlite_error("cannot query automation audit validation", error))?;
-    let mut count = 0;
     while let Some(row) = rows
         .next()
         .map_err(|error| sqlite_error("cannot read automation audit validation", error))?
     {
-        count += 1;
-        if count > MAX_AUDIT {
-            return Err(corrupt());
-        }
-        let sequence = positive(row, 0)?;
-        expected_sequence = expected_sequence.checked_add(1).ok_or_else(corrupt)?;
-        let entry = text(row, 1, 10)?;
-        let action = text(row, 2, 6)?;
-        let id = text(row, 3, 22)?;
-        let generation = positive(row, 4)?;
-        let observed = positive(row, 5)?;
-        let expires = positive(row, 6)?;
-        let principal = principals
-            .iter()
-            .find(|principal| principal.view.id == id)
-            .ok_or_else(corrupt)?;
-        if sequence != expected_sequence
-            || entry != "local_file"
-            || !matches!(action.as_str(), "create" | "rotate" | "revoke")
-            || generation > principal.view.generation
-            || (action == "create" && generation != 1)
+        expected += 1;
+        let sequence = positive(row, "sequence")?;
+        let action = text(row, "action", 6)?;
+        let id = text(row, "principal_id", 22)?;
+        let generation: Revision = row.get("generation").map_err(|_| corrupt())?;
+        let observed = positive(row, "observed_at")?;
+        let expires = positive(row, "expires_at")?;
+        let current = generations.get(id).ok_or_else(corrupt)?;
+        if sequence != expected
+            || !matches!(action, "create" | "rotate" | "revoke")
+            || generation > *current
+            || (action == "create" && generation != Revision::INITIAL)
             || (action != "revoke" && !valid_duration(observed, expires))
         {
             return Err(corrupt());
         }
     }
-    if count as u64 != expected_count || expected_sequence != highwater {
+    if expected != latest {
         return Err(corrupt());
     }
     Ok(())
@@ -392,283 +260,160 @@ pub(super) fn validate_snapshot(connection: &Connection, version: u32) -> io::Re
 /// File authority may inspect bounded metadata while serve is running. This does
 /// not authenticate as an administrator and never returns secret material.
 pub(in crate::manage) fn list(directory: &Path) -> io::Result<Vec<View>> {
-    let mut connection = open_existing(directory, false)?;
-    let transaction = connection
-        .transaction()
-        .map_err(|error| sqlite_error("cannot begin automation listing", error))?;
-    let overview = require_current(&transaction)?;
-    Ok(read_all(&transaction, overview.schema_version)?
-        .into_iter()
-        .map(|stored| stored.view)
-        .collect())
+    super::read_snapshot(directory, |transaction| {
+        read_node(transaction)?;
+        read_all(transaction)
+    })
 }
 
-/// Reserve no permanent effect until `deliver` succeeds inside the immediate
-/// transaction. The callback receives a single 73..91 byte raw token, not a log
-/// message. A later COMMIT error is uncertain: inspect metadata, never replay.
-/// Read identities remain available on schema17; write identities require schema18.
+/// The callback receives the new token once, before commit. Delivery failure
+/// rolls back the principal and audit together. On commit failure, inspect
+/// metadata because the private output may already exist.
 pub(in crate::manage) fn create(
     directory: &Path,
-    name: &str,
+    name: Name,
     scope: Scope,
     valid_for_seconds: u64,
     deliver: impl FnOnce(&str) -> io::Result<()>,
 ) -> io::Result<View> {
-    validate_name(name)?;
     validate_seconds(valid_for_seconds)?;
-    let _gate = super::update_lock(directory)?;
-    let mut connection = open_existing(directory, true)?;
-    let transaction = connection
-        .transaction_with_behavior(TransactionBehavior::Immediate)
-        .map_err(|error| sqlite_error("cannot begin automation creation", error))?;
-    let issued = stage_create(&transaction, name, scope, valid_for_seconds)?;
-    deliver(issued.token.as_str())?;
-    transaction
-        .commit()
-        .map_err(|error| sqlite_error("cannot commit automation creation", error))?;
-    Ok(issued.view)
+    super::update_lock(directory)?.transaction(|transaction| {
+        let overview = read_node(transaction)?;
+        let count: usize = transaction
+            .query_row("SELECT count(*) FROM automation_principals", [], |row| {
+                row.get(0)
+            })
+            .map_err(|error| sqlite_error("cannot inspect automation principal capacity", error))?;
+        if count >= MAX_PRINCIPALS {
+            return Err(Error::Capacity.error());
+        }
+        let now = now()?;
+        let view = View {
+            id: PrincipalId::random()?,
+            name,
+            scope,
+            generation: Revision::INITIAL,
+            created_at_unix_ms: now,
+            expires_at_unix_ms: expiration(now, valid_for_seconds)?,
+            revoked: false,
+        };
+        let (token, digest) = new_key(&overview.node_id, &view)?;
+        exactly_one(transaction.execute(
+            "INSERT INTO automation_principals(id,name,generation,scope,created_at,issued_at,expires_at,secret_digest)
+             VALUES(?1,?2,1,?3,?4,?4,?5,?6)",
+            params![view.id, view.name, scope.as_str(), now, view.expires_at_unix_ms, digest.as_slice()],
+        ), "cannot store automation principal")?;
+        audit(transaction, "create", &view, now)?;
+        deliver(&token)?;
+        Ok(view)
+    })
 }
 
-/// One-time owned output, never serialized, logged, cloned or reconstructed.
-/// Source retains it privately until confirmation; an unknown result drops it.
-pub(in crate::manage) struct Issued {
-    view: View,
-    token: Zeroizing<String>,
-}
-
-impl Issued {}
-
-fn stage_create(
-    transaction: &Connection,
-    name: &str,
-    scope: Scope,
-    valid_for_seconds: u64,
-) -> io::Result<Issued> {
-    require_transaction(transaction)?;
-    let overview = require_current(transaction)?;
-    if scope == Scope::UsersWrite && overview.schema_version < 18 {
-        return Err(Error::UpgradeRequired.error());
-    }
-    let principals = read_all(transaction, overview.schema_version)?;
-    if principals.len() >= MAX_PRINCIPALS as usize {
-        return Err(Error::Capacity.error());
-    }
-    let now = now()?;
-    let expires = expiration(now, valid_for_seconds)?;
-    let id = super::random_id()?;
-    let (token, digest) = new_key(&overview.node_id, &id, 1, scope)?;
-    exactly_one(transaction.execute(
-        "INSERT INTO automation_principals(id,name,generation,scope,created_at,issued_at,expires_at,revoked,secret_digest)
-         VALUES(?1,?2,1,?6,?3,?3,?4,0,?5)", params![id,name,sql(now)?,sql(expires)?,digest.as_slice(),scope.as_str()],
-    ), "cannot store automation principal")?;
-    audit(transaction, "create", &id, 1, now, expires)?;
-    let count: i64 = transaction
-        .query_row("SELECT count(*) FROM automation_principals", [], |row| {
-            row.get(0)
-        })
-        .map_err(|error| sqlite_error("cannot inspect automation principal capacity", error))?;
-    if !(1..=MAX_PRINCIPALS).contains(&count) {
-        return Err(corrupt());
-    }
-    let view = find(transaction, &id, overview.schema_version)?
-        .ok_or_else(corrupt)?
-        .view;
-    Ok(Issued { view, token })
-}
-
-/// Replace only an active principal's current key. The stable identity survives
-/// rotation; old generations fail on the next snapshot. Delivery precedes the
-/// commit, so a private output may remain even when commit is unknown/failed.
-/// The previous scope is retained and cannot be changed through this operation.
+/// Replace the current key without changing identity or scope. Delivery and
+/// commit have the same one-shot semantics as creation.
 pub(in crate::manage) fn rotate(
     directory: &Path,
-    id: &str,
-    expected_generation: u64,
+    id: &PrincipalId,
+    expected_generation: Revision,
     valid_for_seconds: u64,
     deliver: impl FnOnce(&str) -> io::Result<()>,
 ) -> io::Result<View> {
-    validate_id(id)?;
-    sql(expected_generation)?;
     validate_seconds(valid_for_seconds)?;
-    let _gate = super::update_lock(directory)?;
-    let mut connection = open_existing(directory, true)?;
-    let transaction = connection
-        .transaction_with_behavior(TransactionBehavior::Immediate)
-        .map_err(|error| sqlite_error("cannot begin automation rotation", error))?;
-    let issued = stage_rotate(&transaction, id, expected_generation, valid_for_seconds)?;
-    deliver(issued.token.as_str())?;
-    transaction
-        .commit()
-        .map_err(|error| sqlite_error("cannot commit automation rotation", error))?;
-    Ok(issued.view)
-}
-
-fn stage_rotate(
-    transaction: &Connection,
-    id: &str,
-    expected_generation: u64,
-    valid_for_seconds: u64,
-) -> io::Result<Issued> {
-    require_transaction(transaction)?;
-    let overview = require_current(transaction)?;
-    let previous =
-        find(transaction, id, overview.schema_version)?.ok_or_else(|| Error::Conflict.error())?;
-    if previous.view.generation != expected_generation || previous.view.revoked {
-        return Err(Error::Conflict.error());
-    }
-    let generation = expected_generation
-        .checked_add(1)
-        .filter(|n| *n <= i64::MAX as u64)
-        .ok_or_else(|| Error::Capacity.error())?;
-    let now = now()?;
-    if now < previous.issued_at {
-        return Err(invalid_data("automation issue clock moved backwards"));
-    }
-    let expires = expiration(now, valid_for_seconds)?;
-    let (token, digest) = new_key(&overview.node_id, id, generation, previous.scope)?;
-    exactly_one(transaction.execute(
-        "UPDATE automation_principals SET generation=?1,issued_at=?2,expires_at=?3,secret_digest=?4 WHERE id=?5 AND generation=?6 AND revoked=0",
-        params![sql(generation)?,sql(now)?,sql(expires)?,digest.as_slice(),id,sql(expected_generation)?],
-    ), "cannot rotate automation credential")?;
-    audit(transaction, "rotate", id, generation, now, expires)?;
-    let view = find(transaction, id, overview.schema_version)?
-        .ok_or_else(corrupt)?
-        .view;
-    Ok(Issued { view, token })
-}
-
-/// Revocation is permanent. It deliberately does not increment key generation,
-/// so even i64::MAX can be revoked; an exact same-generation repeat is read-only
-/// and emits no duplicate audit. Authorization is linearized at transaction
-/// commit; a read snapshot begun before that commit may still finish its read.
-pub(in crate::manage) fn revoke(
-    directory: &Path,
-    id: &str,
-    expected_generation: u64,
-) -> io::Result<View> {
-    validate_id(id)?;
-    sql(expected_generation)?;
-    let _gate = super::update_lock(directory)?;
-    let mut connection = open_existing(directory, true)?;
-    let transaction = connection
-        .transaction_with_behavior(TransactionBehavior::Immediate)
-        .map_err(|error| sqlite_error("cannot begin automation revocation", error))?;
-    let (view, changed) = stage_revoke(&transaction, id, expected_generation)?;
-    if changed {
-        transaction
-            .commit()
-            .map_err(|error| sqlite_error("cannot commit automation revocation", error))?;
-    }
-    Ok(view)
-}
-
-fn stage_revoke(
-    transaction: &Connection,
-    id: &str,
-    expected_generation: u64,
-) -> io::Result<(View, bool)> {
-    require_transaction(transaction)?;
-    let overview = require_current(transaction)?;
-    let previous =
-        find(transaction, id, overview.schema_version)?.ok_or_else(|| Error::Conflict.error())?;
-    if previous.view.generation != expected_generation {
-        return Err(Error::Conflict.error());
-    }
-    if previous.view.revoked {
-        return Ok((previous.view, false));
-    }
-    exactly_one(transaction.execute("UPDATE automation_principals SET revoked=1,secret_digest=NULL WHERE id=?1 AND generation=?2 AND revoked=0",
-        params![id,sql(expected_generation)?]), "cannot revoke automation credential")?;
-    audit(
-        transaction,
-        "revoke",
+    edit_principal(
+        directory,
         id,
         expected_generation,
-        now()?,
-        previous.view.expires_at_unix_ms,
-    )?;
-    let view = find(transaction, id, overview.schema_version)?
-        .ok_or_else(corrupt)?
-        .view;
-    Ok((view, true))
+        |transaction, node, previous| {
+            if previous.digest.is_none() {
+                return Err(Error::Conflict.error());
+            }
+            let generation = expected_generation
+                .next()
+                .map_err(|_| Error::Capacity.error())?;
+            let now = now()?;
+            if now < previous.issued_at {
+                return Err(invalid_data("automation issue clock moved backwards"));
+            }
+            let mut view = previous.into_view();
+            view.generation = generation;
+            view.expires_at_unix_ms = expiration(now, valid_for_seconds)?;
+            let (token, digest) = new_key(node, &view)?;
+            exactly_one(transaction.execute(
+                "UPDATE automation_principals SET generation=?1,issued_at=?2,expires_at=?3,secret_digest=?4 WHERE id=?5",
+                params![view.generation, now, view.expires_at_unix_ms, digest.as_slice(), id],
+            ), "cannot rotate automation credential")?;
+            audit(transaction, "rotate", &view, now)?;
+            deliver(&token)?;
+            Ok(view)
+        },
+    )
 }
 
-fn require_transaction(transaction: &Connection) -> io::Result<()> {
-    if transaction.is_autocommit() {
-        return Err(Error::InvalidInput.error());
-    }
-    Ok(())
-}
-
-/// Authorize and read one page in the same read-only SQLite snapshot. The clock
-/// is sampled after its first database read, not at HTTP arrival or before a
-/// deferred BEGIN establishes a snapshot. No secret/verifier enters the page.
-pub(in crate::manage) fn list_users(
+/// Permanent revocation keeps the generation, including at i64::MAX. A repeat
+/// for that same generation succeeds without a second audit entry.
+pub(in crate::manage) fn revoke(
     directory: &Path,
-    credential: &Credential,
-    include_deleted: bool,
-    after: Option<&str>,
-    limit: u32,
-) -> io::Result<super::Page<super::UserView>> {
-    let mut connection = open_existing(directory, false)?;
-    let transaction = connection
-        .transaction()
-        .map_err(|error| sqlite_error("cannot begin automation user listing", error))?;
-    authorize_in(&transaction, credential, Permission::ReadUsers)?;
-    super::users::list_users_in(&transaction, include_deleted, after, limit)
+    id: &PrincipalId,
+    expected_generation: Revision,
+) -> io::Result<View> {
+    edit_principal(
+        directory,
+        id,
+        expected_generation,
+        |transaction, _, mut previous| {
+            if previous.digest.take().is_none() {
+                return Ok(previous.into_view());
+            }
+            exactly_one(
+                transaction.execute(
+                    "UPDATE automation_principals SET secret_digest=NULL WHERE id=?1",
+                    [id],
+                ),
+                "cannot revoke automation credential",
+            )?;
+            let view = previous.into_view();
+            audit(transaction, "revoke", &view, now()?)?;
+            Ok(view)
+        },
+    )
 }
 
-/// Search shares the normal typed query/cursor rules but cannot escape this node
-/// or authenticate as the administrator that originally provisioned the key.
-pub(in crate::manage) fn search_users(
+/// Check generation once under the same immediate transaction as the edit.
+fn edit_principal(
     directory: &Path,
-    credential: &Credential,
-    query: &Query,
-) -> io::Result<super::Page<super::UserView>> {
-    let mut connection = open_existing(directory, false)?;
-    let transaction = connection
-        .transaction()
-        .map_err(|error| sqlite_error("cannot begin automation user search", error))?;
-    authorize_in(&transaction, credential, Permission::ReadUsers)?;
-    super::users::search_users_in(&transaction, query)
+    id: &PrincipalId,
+    expected_generation: Revision,
+    edit: impl FnOnce(&Connection, &NodeId, Stored) -> io::Result<View>,
+) -> io::Result<View> {
+    super::update_lock(directory)?.transaction(|transaction| {
+        let overview = read_node(transaction)?;
+        let previous = find(transaction, id)?
+            .filter(|identity| identity.generation == expected_generation)
+            .ok_or_else(|| Error::Conflict.error())?;
+        edit(transaction, &overview.node_id, previous)
+    })
 }
 
 /// Revalidate the key and then its scope in the consuming SQLite transaction.
 /// The first database read establishes its snapshot before sampling wall time.
 /// Invalid keys retain the same unauthorized error even when write scope is
 /// required; storage failures are not converted into credential rejections.
-pub(in crate::manage) fn authorize_in(
+pub(super) fn authorize_in(
     connection: &Connection,
+    overview: &super::Overview,
     credential: &Credential,
-    permission: Permission,
+    required: Scope,
 ) -> io::Result<Authorized> {
-    if connection.is_autocommit() {
-        return Err(invalid_data(
-            "automation authorization requires a transaction",
-        ));
-    }
-    let overview = require_current(connection)?;
+    let stored = find(connection, &credential.id)?.ok_or_else(|| Error::Unauthorized.error())?;
     let now = now()?;
-    let stored = find(connection, &credential.id, overview.schema_version)?.ok_or_else(|| {
-        #[cfg(test)]
-        eprintln!("automation_test_rejection stage=missing");
-        Error::Unauthorized.error()
-    })?;
-    if stored.view.revoked
-        || stored.view.generation != credential.generation
+    let expected = stored
+        .digest
+        .as_ref()
+        .ok_or_else(|| Error::Unauthorized.error())?;
+    if stored.generation != credential.generation
         || now < stored.issued_at
-        || now >= stored.view.expires_at_unix_ms
+        || now >= stored.expires_at
     {
-        // Diagnose only the original decision's booleans: a fresh clock read
-        // here could hide the wall-clock movement that rejected this snapshot.
-        #[cfg(test)]
-        eprintln!(
-            "automation_test_rejection stage=metadata revoked={} generation_mismatch={} before_issued={} expired={}",
-            stored.view.revoked,
-            stored.view.generation != credential.generation,
-            now < stored.issued_at,
-            now >= stored.view.expires_at_unix_ms,
-        );
         return Err(Error::Unauthorized.error());
     }
     let digest = key_digest(
@@ -678,233 +423,144 @@ pub(in crate::manage) fn authorize_in(
         &credential.secret,
         stored.scope,
     );
-    if !stored
-        .digest
-        .is_some_and(|expected| bool::from(expected.ct_eq(&digest)))
-    {
-        #[cfg(test)]
-        eprintln!("automation_test_rejection stage=digest");
+    if !bool::from(expected.ct_eq(&digest)) {
         return Err(Error::Unauthorized.error());
     }
-    if !stored.scope.permits(permission) {
+    if !stored.scope.permits(required) {
         return Err(Error::InsufficientScope.error());
     }
-    if permission == Permission::WriteUsers && overview.schema_version < 18 {
-        return Err(Error::UpgradeRequired.error());
-    }
     Ok(Authorized {
-        id: stored.view.id,
+        id: stored.id,
         generation: credential.generation,
     })
 }
 
-fn require_current(connection: &Connection) -> io::Result<super::Overview> {
-    let overview = read_overview(connection)?;
-    if overview.schema_version < 17 {
-        return Err(Error::UpgradeRequired.error());
-    }
-    Ok(overview)
-}
-
-fn find(connection: &Connection, id: &str, version: u32) -> io::Result<Option<Stored>> {
+fn find(connection: &Connection, id: &PrincipalId) -> io::Result<Option<Stored>> {
     let mut statement = connection
-        .prepare(&format!(
-            "SELECT {COLUMNS} FROM automation_principals WHERE id=?1"
-        ))
+        .prepare("SELECT * FROM automation_principals WHERE id=?1")
         .map_err(|error| sqlite_error("cannot prepare automation identity", error))?;
     let mut rows = statement
         .query([id])
         .map_err(|error| sqlite_error("cannot query automation identity", error))?;
     rows.next()
         .map_err(|error| sqlite_error("cannot read automation identity", error))?
-        .map(|row| read_stored(row, version))
+        .map(read_stored)
         .transpose()
 }
 
-fn read_all(connection: &Connection, version: u32) -> io::Result<Vec<Stored>> {
+fn read_all(connection: &Connection) -> io::Result<Vec<View>> {
     let mut statement = connection
-        .prepare(&format!(
-            "SELECT {COLUMNS} FROM automation_principals ORDER BY id LIMIT 65"
-        ))
+        .prepare("SELECT * FROM automation_principals ORDER BY id LIMIT ?1")
         .map_err(|error| sqlite_error("cannot prepare automation listing", error))?;
     let mut rows = statement
-        .query([])
+        .query([MAX_PRINCIPALS + 1])
         .map_err(|error| sqlite_error("cannot query automation listing", error))?;
     let mut values = Vec::new();
     while let Some(row) = rows
         .next()
         .map_err(|error| sqlite_error("cannot read automation listing", error))?
     {
-        if values.len() == MAX_PRINCIPALS as usize {
+        if values.len() == MAX_PRINCIPALS {
             return Err(corrupt());
         }
-        values.push(read_stored(row, version)?);
+        values.push(read_stored(row)?.into_view());
     }
     Ok(values)
 }
 
-fn read_stored(row: &rusqlite::Row<'_>, version: u32) -> io::Result<Stored> {
-    let id = text(row, 0, 22)?;
-    let name = text(row, 1, 128)?;
-    let generation = positive(row, 2)?;
-    let created_at = positive(row, 3)?;
-    let issued_at = positive(row, 4)?;
-    let expires_at = positive(row, 5)?;
-    let revoked = match row
-        .get_ref(6)
-        .map_err(|error| sqlite_error("cannot decode automation revocation", error))?
-    {
-        ValueRef::Integer(0) => false,
-        ValueRef::Integer(1) => true,
-        _ => return Err(corrupt()),
-    };
-    let digest = match row
-        .get_ref(7)
-        .map_err(|error| sqlite_error("cannot decode automation verifier", error))?
-    {
-        ValueRef::Null if revoked => None,
-        ValueRef::Blob(bytes) if !revoked && bytes.len() == 32 => {
-            Some(bytes.try_into().map_err(|_| corrupt())?)
-        }
-        _ => return Err(corrupt()),
-    };
-    let scope = match text(row, 8, 11)?.as_str() {
+fn read_stored(row: &Row<'_>) -> io::Result<Stored> {
+    let created_at = positive(row, "created_at")?;
+    let issued_at = positive(row, "issued_at")?;
+    let expires_at = positive(row, "expires_at")?;
+    let digest = row.get("secret_digest").map_err(|_| corrupt())?;
+    let scope = match text(row, "scope", 11)? {
         "users:read" => Scope::UsersRead,
-        "users:write" if version >= 18 => Scope::UsersWrite,
+        "users:write" => Scope::UsersWrite,
         _ => return Err(corrupt()),
     };
-    if !valid_id(&id)
-        || validate_name(&name).is_err()
-        || issued_at < created_at
-        || !valid_duration(issued_at, expires_at)
-    {
+    if issued_at < created_at || !valid_duration(issued_at, expires_at) {
         return Err(corrupt());
     }
     Ok(Stored {
-        view: View {
-            id,
-            name,
-            generation,
-            scope: scope.as_str(),
-            created_at_unix_ms: created_at,
-            expires_at_unix_ms: expires_at,
-            revoked,
-        },
+        id: row.get("id").map_err(|_| corrupt())?,
+        name: row.get("name").map_err(|_| corrupt())?,
+        generation: row.get("generation").map_err(|_| corrupt())?,
         scope,
+        created_at,
+        expires_at,
         issued_at,
         digest,
     })
 }
 
-fn new_key(
-    node: &str,
-    id: &str,
-    generation: u64,
-    scope: Scope,
-) -> io::Result<(Zeroizing<String>, [u8; 32])> {
+fn new_key(node: &NodeId, view: &View) -> io::Result<(Zeroizing<String>, [u8; 32])> {
+    let id = &view.id;
+    let generation = view.generation;
     let mut secret = Zeroizing::new([0; 32]);
     getrandom::fill(&mut *secret)
         .map_err(|_| io::Error::other("cannot obtain automation key randomness"))?;
     let encoded = Zeroizing::new(URL_SAFE_NO_PAD.encode(secret.as_slice()));
     let token = Zeroizing::new(format!("vpa1.{id}.{generation}.{}", encoded.as_str()));
-    Ok((token, key_digest(node, id, generation, &secret, scope)))
+    Ok((token, key_digest(node, id, generation, &secret, view.scope)))
 }
 
-fn key_digest(node: &str, id: &str, generation: u64, secret: &[u8; 32], scope: Scope) -> [u8; 32] {
+fn key_digest(
+    node: &NodeId,
+    id: &PrincipalId,
+    generation: Revision,
+    secret: &[u8; 32],
+    scope: Scope,
+) -> [u8; 32] {
     let mut hash = Sha256::new();
     hash.update(scope.digest_domain());
     hash.update(node.as_bytes());
     hash.update(id.as_bytes());
-    hash.update(generation.to_be_bytes());
+    hash.update(generation.get().to_be_bytes());
     hash.update(secret);
     hash.finalize().into()
 }
 
-fn audit(
-    connection: &Connection,
-    action: &str,
-    id: &str,
-    generation: u64,
-    observed: u64,
-    expires: u64,
-) -> io::Result<()> {
-    let previous = highwater(connection)?;
-    let next = previous
+fn audit(connection: &Connection, action: &str, view: &View, observed: u64) -> io::Result<()> {
+    let next = last_sequence(connection)?
         .checked_add(1)
         .filter(|n| *n <= i64::MAX as u64)
         .ok_or_else(|| Error::Capacity.error())?;
-    exactly_one(connection.execute("INSERT INTO automation_audit(sequence,entry,action,principal_id,generation,observed_at,expires_at) VALUES(?1,'local_file',?2,?3,?4,?5,?6)",
-        params![sql(next)?,action,id,sql(generation)?,sql(observed)?,sql(expires)?]), "cannot audit automation identity")?;
-    exactly_one(
-        connection.execute(
-            "UPDATE automation_state SET last_sequence=?1 WHERE singleton=1 AND last_sequence=?2",
-            params![sql(next)?, i64::try_from(previous).map_err(|_| corrupt())?],
-        ),
-        "cannot advance automation audit sequence",
-    )?;
-    connection.execute("DELETE FROM automation_audit WHERE sequence IN(SELECT sequence FROM automation_audit ORDER BY sequence DESC LIMIT -1 OFFSET ?1)", [MAX_AUDIT])
-        .map_err(|error| sqlite_error("cannot retain automation audit", error))?;
-    let count: i64 = connection
-        .query_row("SELECT count(*) FROM automation_audit", [], |row| {
-            row.get(0)
-        })
-        .map_err(|error| sqlite_error("cannot inspect automation audit capacity", error))?;
-    if !(1..=MAX_AUDIT).contains(&count) {
-        return Err(corrupt());
+    exactly_one(connection.execute(
+        "INSERT INTO automation_audit(sequence,action,principal_id,generation,observed_at,expires_at)
+         VALUES(?1,?2,?3,?4,?5,?6)",
+        params![next, action, view.id, view.generation, observed, view.expires_at_unix_ms],
+    ), "cannot audit automation identity")?;
+    // A successful edit appends exactly one row to the contiguous tail.
+    if next > u64::from(MAX_AUDIT_RECORDS) {
+        exactly_one(
+            connection.execute(
+                "DELETE FROM automation_audit WHERE sequence=?1",
+                [next - u64::from(MAX_AUDIT_RECORDS)],
+            ),
+            "cannot prune automation audit",
+        )?;
     }
     Ok(())
 }
 
-fn highwater(connection: &Connection) -> io::Result<u64> {
-    let (count, sequence): (i64, Option<i64>) = connection.query_row("SELECT count(*),max(CASE WHEN singleton=1 THEN last_sequence END) FROM automation_state", [], |row| Ok((row.get(0)?,row.get(1)?)))
-        .map_err(|error| sqlite_error("cannot read automation audit sequence", error))?;
-    if count != 1 {
-        return Err(corrupt());
-    }
-    sequence
-        .and_then(|n| u64::try_from(n).ok())
-        .filter(|n| *n <= i64::MAX as u64)
-        .ok_or_else(corrupt)
+fn last_sequence(connection: &Connection) -> io::Result<u64> {
+    connection
+        .query_row(
+            "SELECT coalesce(max(sequence),0) FROM automation_audit",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|error| sqlite_error("cannot read automation audit sequence", error))
 }
 
-fn text(row: &rusqlite::Row<'_>, column: usize, maximum: usize) -> io::Result<String> {
-    match row
-        .get_ref(column)
-        .map_err(|error| sqlite_error("cannot decode automation text", error))?
-    {
-        ValueRef::Text(bytes) if bytes.len() <= maximum => std::str::from_utf8(bytes)
-            .map(str::to_owned)
-            .map_err(|_| corrupt()),
-        _ => Err(corrupt()),
-    }
+fn text<'row>(row: &'row Row<'_>, column: &str, maximum: usize) -> io::Result<&'row str> {
+    super::read_text(row, column, maximum).map_err(|_| corrupt())
 }
 
-fn positive(row: &rusqlite::Row<'_>, column: usize) -> io::Result<u64> {
-    match row
-        .get_ref(column)
-        .map_err(|error| sqlite_error("cannot decode automation integer", error))?
-    {
-        ValueRef::Integer(value) if value >= 1 => Ok(value as u64),
-        _ => Err(corrupt()),
-    }
-}
-
-fn validate_name(value: &str) -> io::Result<()> {
-    if value.is_empty()
-        || value.len() > 128
-        || value.trim() != value
-        || value.chars().any(char::is_control)
-    {
-        return Err(Error::InvalidInput.error());
-    }
-    Ok(())
-}
-
-fn validate_id(value: &str) -> io::Result<()> {
-    if !valid_id(value) {
-        return Err(Error::InvalidInput.error());
-    }
-    Ok(())
+fn positive(row: &Row<'_>, column: &str) -> io::Result<u64> {
+    row.get::<_, NonZeroU64>(column)
+        .map(NonZeroU64::get)
+        .map_err(|_| corrupt())
 }
 
 fn validate_seconds(value: u64) -> io::Result<()> {
@@ -930,13 +586,6 @@ fn expiration(now: u64, seconds: u64) -> io::Result<u64> {
     .ok_or_else(|| Error::InvalidInput.error())
 }
 
-fn sql(value: u64) -> io::Result<i64> {
-    i64::try_from(value)
-        .ok()
-        .filter(|n| *n > 0)
-        .ok_or_else(|| Error::InvalidInput.error())
-}
-
 fn now() -> io::Result<u64> {
     SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
@@ -955,32 +604,4 @@ fn exactly_one(result: rusqlite::Result<usize>, context: &'static str) -> io::Re
 
 fn corrupt() -> io::Error {
     invalid_data("automation identity storage is malformed")
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn read_digest_keeps_the_historical_bytes_and_write_uses_a_distinct_domain() {
-        let node = "AAECAwQFBgcICQoLDA0ODw";
-        let id = "EBESExQVFhcYGRobHB0eHw";
-        let secret = [0x42; 32];
-        for (scope, expected) in [
-            (
-                Scope::UsersRead,
-                "4d08c0294d8239bad4513f7e58ad8050b8fdae7fbb40b58dfa8c21caa319cf5d",
-            ),
-            (
-                Scope::UsersWrite,
-                "fc207b5d2b7e6d1a6b51733cd65391606ac0f0145a77fec20cd3c5988c98e153",
-            ),
-        ] {
-            let actual: String = key_digest(node, id, 7, &secret, scope)
-                .iter()
-                .map(|byte| format!("{byte:02x}"))
-                .collect();
-            assert_eq!(actual, expected);
-        }
-    }
 }

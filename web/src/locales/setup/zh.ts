@@ -5,7 +5,7 @@ export default {
   "setup.firstUse.notTested": "尚未测试客户端连通。",
   "setup.firstUse.users": "1. 用户与凭证",
   "setup.firstUse.userHint":
-    "选择或创建用户，再选择或创建该用户的凭证。已保存的密码可在连接配置中再次读取；旧凭证可能没有副本。",
+    "选择或创建用户，再选择或创建该用户的凭证。在连接配置中可以查看已保存的密码。",
   "setup.firstUse.ownerUnknown": "控制归属未确认，请刷新节点状态。",
   "setup.firstUse.delegated":
     "本机由其他节点控制。此处可查看，更改请到控制节点。",
@@ -87,7 +87,7 @@ export default {
   "setup.stopHint":
     "先安排维护窗口，并自行停止该子节点的 manage serve。离线命令会拒绝运行中的实例，不会代为停止服务；停止受管实例也会停止其受管代理监听器。",
   "setup.epochHint":
-    "需要 schema 13 及 owner CLI。停止子节点后，先读取 owner status，再将实际当前 epoch 填入 grant。不要猜测为 1，也不要复用旧代次。本管理端须已作为非自身的启用 peer 登记在子节点上；即使授予同一控制端，也会推进代次。",
+    "停止子节点后，先读取 owner status，再将实际当前 epoch 填入 grant。不要猜测为 1，也不要复用旧代次。本管理端须已作为非自身的启用 peer 登记在子节点上；即使授予同一控制端，也会推进代次。",
   "setup.restartHint":
     "再次用 owner status 核对控制节点 ID 与本管理端完全一致，再使用原先已核验的 serve 配置启动子节点。向导不能代子节点授信或重启。命令结果不确定时，先检查 status，再决定下一步，不要自动重放。",
   "setup.close": "关闭向导",
@@ -113,5 +113,5 @@ export default {
     "受验证的子节点策略未将本管理端指定为控制节点，不能据此认定控制成功。",
   "setup.troubleshoot": "验证失败时应检查什么",
   "setup.failureHint":
-    "请核对固定的 node 源地址、双方确切证书登记及版本、CA 信任、证书有效期/SAN 与 serverAuth/clientAuth 双用途、子节点 owner status，以及软件和 schema 兼容性。仅凭授权错误无法判断哪一端配置有误。不要关闭 TLS 校验、自动信任新证书，或重放变更来排查。",
+    "请核对固定的 node 源地址、双方确切证书登记及版本、CA 信任、证书有效期/SAN 与 serverAuth/clientAuth 双用途、子节点 owner status，以及两端的软件版本。仅凭授权错误无法判断哪一端配置有误。不要关闭 TLS 校验、自动信任新证书，或重放变更来排查。",
 };

@@ -1,6 +1,13 @@
 // @vitest-environment jsdom
 // @vitest-environment-options {"url":"https://manager.example/"}
 import {
+  nodeFixture,
+  targetFixture,
+  policyFixture,
+  jsonResponse,
+  sessionFixture,
+} from "../../api/client.fixtures";
+import {
   act,
   cleanup,
   fireEvent,
@@ -12,17 +19,17 @@ import {
 import { ConfigProvider } from "antd";
 import { createMemoryRouter, RouterProvider } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { jsonResponse, sessionFixture } from "../../api/client.fixtures";
 import type { Owner, Target } from "../../api/targets";
 import { ManagementProvider, useManagement } from "../../auth/context";
-import { JOURNAL_PREFIX } from "../../auth/review-journal";
+import ManagementGate from "../../components/ManagementGate";
+import { drainFixture } from "../../api/runtime.fixtures";
+import { NodeChanges } from "../../auth/node-changes";
+import { browserJournal, JOURNAL_PREFIX } from "../../auth/review-journal";
 import LiveNodes from "./LiveNodes";
 
 // Keep the page, target form, confirmation, session and client decoders real.
 // Only captions, Umi's Router re-export and the synthetic HTTP boundary differ.
-vi.mock("@umijs/max", async () => ({
-  Link: (await import("react-router-dom")).Link,
-}));
+vi.mock("@umijs/max", () => import("react-router-dom"));
 vi.mock("../../hooks/useMessages", () => ({
   useMessages: () => ({
     t: (key: string) => key,
@@ -35,83 +42,75 @@ const CHILD = "AQEBAQEBAQEBAQEBAQEBAQ";
 const OTHER_CHILD = "AgICAgICAgICAgICAgICAg";
 const CHANGED_ORIGIN = "https://changed.example:9443";
 const NEXT_ORIGIN = "https://next.example:9443";
-const target = (): Target => ({
-  node_id: CHILD,
-  name: "Remote fixture",
-  origin: "https://child.example:9443",
-  server_ip: null,
-  active: true,
-  retired: false,
-  revision: "3",
-  observed_epoch: null,
-  observed_command: null,
-  observed_policy_revision: null,
-  rollback_detected: false,
-});
+const target = (): Target =>
+  targetFixture({
+    node_id: CHILD,
+    name: "Remote fixture",
+    origin: "https://child.example:9443",
+    revision: "3",
+  });
 type RequestRecord = { path: string; method: string; body: unknown };
 let requests: RequestRecord[];
 let unexpected: string[];
 let saved: Target;
-let registered: Target | null;
+let controllerAvailable: boolean;
 let currentOwner: Owner;
-let failure: "malformed" | "network" | "rejected";
-let action: "edit" | "pause";
-let onRead: (path: string) => Promise<Response> | undefined;
-let onWrite: (request: RequestRecord) => Promise<Response> | undefined;
-let checkSession: (() => Promise<void>) | null;
+let onRead: (
+  path: string,
+  signal: AbortSignal | null,
+) => Response | Promise<Response> | undefined;
+let onWrite: () => Response | Promise<Response>;
+let checkSession: () => Promise<void>;
 let lastWriteSignal: AbortSignal | null;
 let targetQueries: URLSearchParams[];
 
 const mutations = () => requests.filter(({ method }) => method !== "GET");
-const directoryReads = () =>
-  requests.filter(
-    ({ path, method }) => path === "/targets" && method === "GET",
-  );
+const targetPath = `/targets/${CHILD}`;
+const originalEdit = {
+  path: targetPath,
+  method: "PUT",
+  body: {
+    expected_revision: "3",
+    origin: CHANGED_ORIGIN,
+    active: true,
+    server_ip: null,
+  },
+};
+const changed = (): Target => ({
+  ...target(),
+  origin: CHANGED_ORIGIN,
+  revision: "4",
+});
+const lostReply = () =>
+  new Response("{", { headers: { "Content-Type": "application/json" } });
+const readsAt = (path: string) =>
+  requests.filter((item) => item.method === "GET" && item.path === path);
+const targetReview = [
+  ["GET", "/node"],
+  ["GET", "/proxy/policy"],
+  ["GET", targetPath],
+];
 
 beforeEach(() => {
   requests = [];
   unexpected = [];
   saved = target();
-  registered = null;
+  controllerAvailable = true;
   currentOwner = {
     controller_node_id: null,
     epoch: "1",
-    last_terminal_command: "0",
   };
-  failure = "malformed";
-  action = "edit";
   onRead = () => undefined;
-  onWrite = () => undefined;
-  checkSession = null;
+  onWrite = () => {
+    saved = changed();
+    return lostReply();
+  };
   lastWriteSignal = null;
   targetQueries = [];
   vi.stubGlobal("__VPROXY_DEMO__", false);
-  // These missing jsdom APIs select no geometry or application behavior.
-  vi.stubGlobal(
-    "ResizeObserver",
-    class {
-      observe() {}
-      unobserve() {}
-      disconnect() {}
-    },
-  );
-  vi.stubGlobal("matchMedia", (query: string) => ({
-    matches: false,
-    media: query,
-    onchange: null,
-    addListener() {},
-    removeListener() {},
-    addEventListener() {},
-    removeEventListener() {},
-    dispatchEvent: () => false,
-  }));
-  const computed = window.getComputedStyle.bind(window);
-  vi.spyOn(window, "getComputedStyle").mockImplementation((element) =>
-    computed(element),
-  );
   vi.stubGlobal(
     "fetch",
-    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = new URL(String(input), "https://manager.example");
       const path = url.pathname.replace(/^\/api\/v1/, "");
       if (path === "/targets") targetQueries.push(url.searchParams);
@@ -121,98 +120,38 @@ beforeEach(() => {
         : null;
       requests.push({ path, method, body });
       if (method === "GET") {
-        const intercepted = onRead(path);
+        const intercepted = onRead(path, init?.signal ?? null);
         if (intercepted) return intercepted;
-        if (path === "/auth/session")
-          return jsonResponse({
-            ...sessionFixture(),
-            expires_at: Math.floor(Date.now() / 1000) + 3600,
-          });
-        if (path === "/node")
-          return jsonResponse({
-            node_id: LOCAL,
-            name: "Local fixture",
-            version: "test",
-            os: "linux",
-            arch: "x86_64",
-            capabilities: ["local_administration"],
-          });
+        if (path === "/auth/session") return jsonResponse(sessionFixture());
+        if (path === "/node") return jsonResponse(nodeFixture(LOCAL));
         if (path === "/proxy/policy")
-          return jsonResponse({
-            saved_revision: "9",
-            applied_revision: null,
-            durable_applied_revision: null,
-            proxy_running: false,
-            user_count: 0,
-            credential_count: 0,
-          });
-        if (path === "/proxy/owner") return jsonResponse(currentOwner);
+          return jsonResponse(
+            policyFixture(LOCAL, {
+              saved_revision: "9",
+              controller_node_id: currentOwner.controller_node_id,
+              controller_epoch: currentOwner.epoch,
+            }),
+          );
         if (path === "/targets")
           return jsonResponse({
-            items: registered ? [saved, registered] : [saved],
+            items: [saved],
             next_cursor: null,
-            controller_available: true,
+            controller_available: controllerAvailable,
           });
-        if (path === `/targets/${CHILD}`) return jsonResponse(saved);
-        if (registered && path === `/targets/${registered.node_id}`)
-          return jsonResponse(registered);
+        if (path === targetPath) return jsonResponse(saved);
       } else {
         lastWriteSignal = init?.signal ?? null;
-        const intercepted = onWrite({ path, method, body });
-        if (intercepted) return intercepted;
-      }
-      const expectedPath = `/targets/${CHILD}${action === "pause" ? "/state" : ""}`;
-      if (
-        path === expectedPath &&
-        method === (action === "edit" ? "PUT" : "POST")
-      ) {
-        expect(body).toEqual(
-          action === "edit"
-            ? {
-                expected_revision: "3",
-                origin: CHANGED_ORIGIN,
-                active: true,
-                server_ip: null,
-              }
-            : { expected_revision: "3", active: false },
-        );
-        // The first write is already effective in the model before the client
-        // loses its reply. A second dispatch is counted, not simulated as safe.
-        if (mutations().length === 1) {
-          if (failure === "rejected")
-            return jsonResponse({ error: { code: "invalid_csrf" } }, 403);
-          saved = {
-            ...saved,
-            revision: "4",
-            ...(action === "edit"
-              ? { origin: CHANGED_ORIGIN }
-              : { active: false }),
-          };
-          if (failure === "network")
-            throw new TypeError(
-              "Synthetic response unavailable after dispatch",
-            );
-          return new Response("{", {
-            status: 200,
-            headers: { "Content-Type": "application/json; charset=utf-8" },
-          });
-        }
-        return jsonResponse(saved);
+        return onWrite();
       }
       unexpected.push(`${method} ${path}`);
       throw new Error("Unexpected node mutation fixture request");
-    }),
+    },
   );
 });
 
 afterEach(() => {
   cleanup();
-  try {
-    expect(unexpected).toEqual([]);
-  } finally {
-    vi.restoreAllMocks();
-    vi.unstubAllGlobals();
-  }
+  expect(unexpected).toEqual([]);
 });
 
 function SessionProbe() {
@@ -235,94 +174,89 @@ function mount() {
     >
       <ManagementProvider>
         <SessionProbe />
-        <RouterProvider router={router} />
+        <ManagementGate>
+          <RouterProvider router={router} />
+        </ManagementGate>
       </ManagementProvider>
     </ConfigProvider>,
   );
   return { ...view, router };
 }
 function button(caption: string, region: HTMLElement = document.body) {
-  const control = within(region)
-    .getByText(caption, { exact: true })
-    .closest("button");
-  if (!(control instanceof HTMLButtonElement))
-    throw new Error("Expected a fixture button");
-  return control;
+  return within(region).getByText(caption).closest("button")!;
 }
 function remoteCard() {
-  const card = screen.getByText("Remote fixture").closest(".node-card");
-  if (!(card instanceof HTMLElement))
-    throw new Error("Expected the remote card");
-  return card;
+  return screen.getByText("Remote fixture").closest<HTMLElement>(".node-card")!;
 }
 async function ready() {
   await screen.findByText("Remote fixture");
+  await settled();
+}
+async function reopen(router: ReturnType<typeof createMemoryRouter>) {
+  await act(() => router.navigate("/users"));
+  expect(screen.getByText("Other fixture page")).toBeTruthy();
+  await act(() => router.navigate("/nodes"));
+  await ready();
+}
+async function settled() {
   await waitFor(() => {
     const refresh = button("nodes.refresh");
     expect(refresh.disabled).toBe(false);
     expect(refresh.querySelector(".ant-btn-loading-icon")).toBeNull();
   });
 }
-async function openDetails() {
-  await ready();
-  const card = remoteCard();
-  const operations = within(card).getByRole("button", {
-    name: "control.operations",
-  });
-  if (operations.getAttribute("aria-expanded") !== "true")
-    await act(async () => fireEvent.click(operations));
-  const header = within(card)
-    .getByText("control.nodeDetails")
-    .closest('[role="button"]');
-  if (!(header instanceof HTMLElement))
-    throw new Error("Expected the details header");
+async function expand(card: HTMLElement, name: string) {
+  const label = within(card).getByText(name);
+  const item = label.closest<HTMLElement>(".ant-collapse-item")!;
+  const header = within(item).getByRole("button", { name });
   if (header.getAttribute("aria-expanded") !== "true")
     await act(async () => fireEvent.click(header));
   expect(header.getAttribute("aria-expanded")).toBe("true");
+}
+async function openDetails() {
+  await ready();
+  const card = remoteCard();
+  await expand(card, "control.operations");
+  await expand(card, "control.nodeDetails");
   return card;
 }
-async function dialog(caption: string) {
-  return waitFor(() => {
-    const dialogs = screen
-      .queryAllByText(caption, { exact: true })
-      .map((element) => element.closest('[role="dialog"]'))
-      .filter(
-        (element): element is HTMLElement => element instanceof HTMLElement,
-      );
-    expect(dialogs).toHaveLength(1);
-    return dialogs[0];
-  });
+function dialog(caption: string) {
+  return screen.findByLabelText(caption, { selector: '[role="dialog"]' });
 }
-async function edit() {
+async function edit(origin = CHANGED_ORIGIN) {
   const card = await openDetails();
   fireEvent.click(button("control.editTarget", card));
   const form = await dialog("control.editTarget");
-  fireEvent.change(within(form).getByLabelText("control.origin"), {
-    target: { value: CHANGED_ORIGIN },
-  });
+  const field = within(form).getByLabelText(
+    "control.origin",
+  ) as HTMLInputElement;
+  expect(field.value).toBe(saved.origin);
+  fireEvent.change(field, { target: { value: origin } });
   const submit = button("users.save", form);
   await act(async () => fireEvent.click(submit));
   return { form, submit };
 }
-async function unknown(submit: HTMLButtonElement) {
-  await screen.findAllByText("users.mutationUncertain");
+async function unavailable(
+  submit: HTMLButtonElement,
+  message = "users.mutationUncertain",
+) {
+  await screen.findAllByText(message);
   await waitFor(() =>
     expect(submit.querySelector(".ant-btn-loading-icon")).toBeNull(),
   );
+  if (submit.isConnected) await act(async () => fireEvent.click(submit));
   expect(mutations()).toHaveLength(1);
-  expect(saved.revision).toBe("4");
 }
 async function closeEditor(form: HTMLElement) {
   if (form.isConnected)
     await act(async () => fireEvent.click(button("users.cancel", form)));
   await waitFor(() => expect(form.isConnected).toBe(false));
 }
-function deferred<T>() {
-  let resolve!: (value: T) => void;
-  const promise = new Promise<T>((accept) => {
-    resolve = accept;
-  });
-  return { promise, resolve };
+async function unknownEdit() {
+  const { form, submit } = await edit();
+  await unavailable(submit);
+  expect(mutations()).toEqual([originalEdit]);
+  await closeEditor(form);
 }
 async function review() {
   const before = requests.length;
@@ -332,36 +266,143 @@ async function review() {
   return requests.slice(before);
 }
 
+describe("control verification from a registered node", () => {
+  const policyPath = `${targetPath}/proxy/policy`;
+  const policy = policyFixture(CHILD, { controller_node_id: LOCAL });
+
+  async function openGuide() {
+    const card = await openDetails();
+    fireEvent.click(button("setup.continue", card));
+    return dialog("setup.title");
+  }
+
+  it.each([
+    [{ state: "paused" }, true],
+    [{ rollback_detected: true }, true],
+    [{}, false],
+  ] as const)(
+    "blocks verification for %j with outbound TLS %s",
+    async (patch, available) => {
+      saved = { ...saved, ...patch };
+      controllerAvailable = available;
+      mount();
+      const guide = await openGuide();
+      expect(
+        within(guide).getByText(
+          available ? "setup.inactive" : "control.tlsUnavailable",
+        ),
+      ).toBeTruthy();
+      const verify = button("setup.verifyAction", guide);
+      expect(verify.disabled).toBe(true);
+      fireEvent.click(verify);
+      expect(readsAt(policyPath)).toHaveLength(0);
+      expect(screen.queryByText("setup.verified")).toBeNull();
+    },
+  );
+
+  it("withdraws verified control of an API-only node when its registration changes during a later read", async () => {
+    onRead = (path) => (path === policyPath ? jsonResponse(policy) : undefined);
+    mount();
+    const guide = await openGuide();
+    const verify = button("setup.verifyAction", guide);
+    expect(readsAt(policyPath)).toHaveLength(0);
+    expect(screen.queryByText("setup.verified")).toBeNull();
+    fireEvent.click(verify);
+    await screen.findByText("setup.verified");
+    expect(within(guide).getByText("users.apiOnly")).toBeTruthy();
+    expect(
+      within(guide)
+        .getByRole("link", { name: "control.manageUsers" })
+        .getAttribute("href"),
+    ).toBe(`/users?target=${CHILD}`);
+    onRead = (path) => {
+      if (path !== policyPath) return;
+      saved = changed();
+      return jsonResponse(policy);
+    };
+    await act(async () => fireEvent.click(button("setup.verifyAction", guide)));
+    expect(readsAt(policyPath)).toHaveLength(2);
+    expect(readsAt(targetPath)).toHaveLength(4);
+    expect(within(guide).getByText("setup.changed")).toBeTruthy();
+    expect(screen.queryByText("setup.verified")).toBeNull();
+    expect(within(guide).queryByText("control.manageUsers")).toBeNull();
+    // A changed registration still belongs to an existing installation.
+    for (let step = 4; step > 0; step--)
+      fireEvent.click(button("setup.previous", guide));
+    const instructions = within(guide);
+    expect(instructions.getByText("setup.progressHint")).toBeTruthy();
+    expect(instructions.getByText("setup.existingLocked")).toBeTruthy();
+    expect(instructions.queryByText("setup.adminOriginHint")).toBeNull();
+    fireEvent.click(instructions.getByText("setup.addressDetails"));
+    expect(instructions.getByText("setup.adminOriginHint")).toBeTruthy();
+    fireEvent.click(instructions.getByText("setup.commands"));
+    expect(guide.textContent).toContain("vproxy manage status --data-dir");
+    expect(guide.textContent).not.toContain("vproxy manage setup prepare");
+    expect(mutations()).toHaveLength(0);
+  });
+
+  it.each(["close", "session"])(
+    "discards a late verification after %s",
+    async (boundary) => {
+      const late = Promise.withResolvers<Response>();
+      const pending = Promise.withResolvers<AbortSignal | null>();
+      onRead = (path, signal) => {
+        if (path !== policyPath) return;
+        pending.resolve(signal);
+        return late.promise;
+      };
+      mount();
+      const guide = await openGuide();
+      fireEvent.click(button("setup.verifyAction", guide));
+      const signal = await pending.promise;
+      if (boundary === "close") fireEvent.click(button("setup.close", guide));
+      else await act(() => checkSession());
+      await waitFor(() => expect(guide.isConnected).toBe(false));
+      expect(signal?.aborted).toBe(true);
+      await act(async () => late.resolve(jsonResponse(policy)));
+      await openGuide();
+      expect(screen.queryByText("setup.verified")).toBeNull();
+      expect(readsAt(targetPath)).toHaveLength(1);
+      expect(readsAt(policyPath)).toHaveLength(1);
+    },
+  );
+
+  it("loses the session if verification requires authentication", async () => {
+    onRead = (path) =>
+      path === policyPath
+        ? jsonResponse({ error: { code: "authentication_required" } }, 403)
+        : undefined;
+    mount();
+    fireEvent.click(button("setup.verifyAction", await openGuide()));
+    await waitFor(() =>
+      expect(screen.getByTestId("session-phase").textContent).toBe("anonymous"),
+    );
+    expect(screen.queryByText("setup.verified")).toBeNull();
+    expect(readsAt(targetPath)).toHaveLength(1);
+  });
+});
+
 describe("node mutations with an unavailable first result", () => {
   it("searches the registry on submit, resets pagination, retains filters and only performs reads", async () => {
     const found = { ...target(), node_id: OTHER_CHILD, name: "Elsewhere node" };
-    const settled = () =>
-      waitFor(() => {
-        expect(button("nodes.refresh").disabled).toBe(false);
-        expect(
-          button("nodes.refresh").querySelector(".ant-btn-loading-icon"),
-        ).toBeNull();
-      });
     onRead = (path) => {
       if (path !== "/targets") return;
       const query = targetQueries.at(-1)!;
-      return Promise.resolve(
-        jsonResponse({
-          items: query.get("q") ? [found] : [saved],
-          next_cursor: query.get("after")
-            ? null
-            : query.get("q")
-              ? OTHER_CHILD
-              : CHILD,
-          controller_available: true,
-        }),
-      );
+      return jsonResponse({
+        items: query.has("after") ? [] : query.get("q") ? [found] : [saved],
+        next_cursor: query.get("after")
+          ? null
+          : query.get("q")
+            ? OTHER_CHILD
+            : CHILD,
+        controller_available: true,
+      });
     };
     mount();
     await ready();
     fireEvent.click(button("users.next"));
     await waitFor(() => expect(targetQueries.at(-1)?.get("after")).toBe(CHILD));
-    await ready();
+    await settled();
     const search = screen.getByRole("searchbox", {
       name: "control.searchNodes",
     });
@@ -395,163 +436,134 @@ describe("node mutations with an unavailable first result", () => {
     expect(clear).toBeTruthy();
     const readsBeforeClear = targetQueries.length;
     fireEvent.click(clear!);
-    await screen.findByText("Remote fixture");
     await ready();
     expect(targetQueries.at(-1)?.has("q")).toBe(false);
     expect(targetQueries).toHaveLength(readsBeforeClear + 1);
     expect(targetQueries.at(-1)?.get("include_retired")).toBe("true");
     expect(mutations()).toHaveLength(0);
   });
-  it.each(["malformed", "network"] as const)(
-    "does not redispatch an edited destination after its effective write has a %s reply",
-    async (response) => {
-      failure = response;
-      mount();
-      const { submit } = await edit();
-      await unknown(submit);
-      expect(saved.origin).toBe(CHANGED_ORIGIN);
-      // Closing the obsolete form or rejecting its old button are both valid;
-      // another activation must never invoke the original write again.
-      if (submit.isConnected) await act(async () => fireEvent.click(submit));
-      expect(mutations()).toHaveLength(1);
-    },
-  );
+  it("finds a retired target outside the filter and reactivates it without replaying its unresolved drain", async () => {
+    const changes = new NodeChanges(browserJournal);
+    const token = await changes.begin(
+      { administratorId: sessionFixture().administrator.id, nodeId: LOCAL },
+      {
+        kind: "runtime-drain",
+        targetId: CHILD,
+        targetRevision: "2",
+        request: { ...drainFixture(true), expected_node_id: CHILD },
+      },
+    );
+    changes.runtimeAccepted(token!);
+    changes.release(token!);
+    saved = { ...saved, state: "retired" };
+    onRead = (path) => {
+      if (path !== "/targets") return;
+      const query = targetQueries.at(-1)!;
+      return jsonResponse({
+        items:
+          query.get("q") === CHILD && query.get("include_retired") === "true"
+            ? [saved]
+            : [],
+        next_cursor: null,
+        controller_available: true,
+      });
+    };
+    onWrite = () => {
+      saved = { ...saved, state: "active", revision: "4" };
+      return jsonResponse(saved);
+    };
 
-  it("retains the unknown outcome after an explicit read displays the effective destination", async () => {
     mount();
-    const { form, submit } = await edit();
-    await unknown(submit);
-    if (form.isConnected)
-      await act(async () => fireEvent.click(button("users.cancel", form)));
-    const before = directoryReads().length;
-    fireEvent.click(button("nodes.refresh"));
-    await waitFor(() => expect(directoryReads()).toHaveLength(before + 1));
+    const locate = await screen.findByRole("button", {
+      name: /runtime.locate/,
+    });
+    expect(screen.queryByText("Remote fixture")).toBeNull();
+    fireEvent.click(locate);
+    const card = await openDetails();
+    expect(within(card).getByText("runtime.lookup")).toBeTruthy();
+    fireEvent.click(button("control.reactivate", card));
+    const confirmation = await dialog("control.reactivate");
+    fireEvent.click(button("users.confirm", confirmation));
+    await waitFor(() => expect(confirmation.isConnected).toBe(false));
     await ready();
-    expect(within(remoteCard()).getByText(CHANGED_ORIGIN)).toBeTruthy();
-    expect(mutations()).toHaveLength(1);
-    expect(
-      screen.queryAllByText("users.mutationUncertain").length,
-    ).toBeGreaterThan(0);
+    expect(within(remoteCard()).getByText("runtime.unknown")).toBeTruthy();
+    expect(within(remoteCard()).queryByText("runtime.start")).toBeNull();
+    expect(mutations()).toEqual([
+      {
+        path: `/targets/${CHILD}/state`,
+        method: "POST",
+        body: { expected_revision: "3", state: "active" },
+      },
+    ]);
   });
 
   it("does not redispatch an uncertain pause from its original confirmation", async () => {
-    action = "pause";
+    onWrite = () => {
+      saved = { ...target(), revision: "4", state: "paused" };
+      return lostReply();
+    };
     mount();
     const card = await openDetails();
     fireEvent.click(button("control.pause", card));
     const confirmation = await dialog("control.pause");
     const submit = button("users.confirm", confirmation);
     await act(async () => fireEvent.click(submit));
-    await unknown(submit);
-    expect(saved.active).toBe(false);
+    await unavailable(submit);
+    expect(mutations()).toEqual([
+      {
+        path: targetPath + "/state",
+        method: "POST",
+        body: { expected_revision: "3", state: "paused" },
+      },
+    ]);
     const operations = within(card).getByRole("button", {
       name: "control.operations",
     });
     await act(async () => fireEvent.click(operations));
     expect(operations.getAttribute("aria-expanded")).toBe("true");
     expect(mutations()).toHaveLength(1);
-    if (submit.isConnected) await act(async () => fireEvent.click(submit));
-    expect(mutations()).toHaveLength(1);
   });
 
-  it("retains the unknown note across route remounts and same-administrator session checks", async () => {
+  it("keeps an unknown edit but invalidates the exact review across navigation, session checks and reload", async () => {
     const view = mount();
-    const { form, submit } = await edit();
-    await unknown(submit);
-    await closeEditor(form);
-    await act(async () => {
-      await view.router.navigate("/users");
-    });
-    expect(screen.getByText("Other fixture page")).toBeTruthy();
-    await act(async () => {
-      await view.router.navigate("/nodes");
-    });
-    await ready();
-    expect(
-      screen.queryAllByText("users.mutationUncertain").length,
-    ).toBeGreaterThan(0);
-    expect(button("control.continueChange").disabled).toBe(true);
-    expect(button("setup.title").disabled).toBe(true);
-    // Local historical reads stay available while an unknown intent locks writes.
-    expect(button("commandHistory.open", remoteCard()).disabled).toBe(false);
-
-    await review();
-    expect(button("control.continueChange").disabled).toBe(false);
-
-    await act(async () => {
-      await view.router.navigate("/users");
-    });
-    await act(async () => {
-      await view.router.navigate("/nodes");
-    });
-    await ready();
-    expect(button("control.continueChange").disabled).toBe(true);
-    await review();
-    expect(button("control.continueChange").disabled).toBe(false);
-
-    const checks = requests.filter(
-      ({ path }) => path === "/auth/session",
-    ).length;
-    const check = checkSession;
-    if (!check) throw new Error("Expected the real session-check fixture");
-    // Automatic checks use this same real method; no timer is shortened here.
-    await act(async () => {
-      await check();
-    });
-    await ready();
-    expect(
-      requests.filter(({ path }) => path === "/auth/session"),
-    ).toHaveLength(checks + 1);
-    expect(screen.getByTestId("session-phase").textContent).toBe(
-      "authenticated",
-    );
-    expect(
-      screen.queryAllByText("users.mutationUncertain").length,
-    ).toBeGreaterThan(0);
-    expect(button("control.continueChange").disabled).toBe(true);
-    expect(button("setup.title").disabled).toBe(true);
-    expect(
-      requests.filter(
-        ({ path, method }) => method === "GET" && path === `/targets/${CHILD}`,
-      ),
-    ).toHaveLength(2);
-    expect(mutations()).toHaveLength(1);
-  });
-
-  it("restores an uncertain note after replacing the whole provider without replaying or retaining the old observation", async () => {
-    const view = mount();
-    const first = await edit();
-    await unknown(first.submit);
-    await closeEditor(first.form);
-    await review();
-    expect(button("control.continueChange").disabled).toBe(false);
+    await unknownEdit();
     const name = `${JOURNAL_PREFIX}nodes.${LOCAL}:${LOCAL}`;
     const stored = window.localStorage.getItem(name)!;
-    expect(JSON.parse(stored).value).toEqual({
-      scope: { administratorId: LOCAL, nodeId: LOCAL },
-      intent: {
-        kind: "target",
-        action: "configure",
-        targetId: CHILD,
-        expectedRevision: "3",
-      },
-      phase: "unknown",
+    expect(JSON.parse(stored).value.intent).toEqual({
+      kind: "target",
+      action: "configure",
+      targetId: CHILD,
+      expectedRevision: "3",
     });
     expect(stored).not.toContain(CHANGED_ORIGIN);
-    expect(stored).not.toMatch(/csrf|observation|Remote fixture/);
+    expect(stored).not.toMatch(/csrf|origin|observation|Remote fixture/);
 
-    view.unmount();
-    const before = requests.length;
-    mount();
-    await ready();
-    await screen.findAllByText("users.mutationUncertain");
-    expect(button("control.continueChange").disabled).toBe(true);
-    expect(button("setup.title").disabled).toBe(true);
-    expect(screen.queryByText("control.changeObservationHint")).toBeNull();
-    expect(requests.slice(before).every(({ method }) => method === "GET")).toBe(
-      true,
-    );
-    expect(mutations()).toHaveLength(1);
+    for (const boundary of ["route", "session", "reload"]) {
+      await review();
+      expect(button("control.continueChange").disabled).toBe(false);
+      const before = readsAt(targetPath).length;
+      if (boundary === "route") await reopen(view.router);
+      if (boundary === "session") {
+        const checks = readsAt("/auth/session").length;
+        await act(() => checkSession());
+        await ready();
+        expect(readsAt("/auth/session")).toHaveLength(checks + 1);
+      }
+      if (boundary === "reload") {
+        view.unmount();
+        mount();
+        await ready();
+      }
+      expect(
+        screen.getAllByText("users.mutationUncertain").length,
+      ).toBeGreaterThan(0);
+      expect(screen.queryByText("control.changeObservationHint")).toBeNull();
+      expect(button("control.continueChange").disabled).toBe(true);
+      expect(button("setup.title").disabled).toBe(true);
+      expect(readsAt(targetPath)).toHaveLength(before);
+      expect(window.localStorage.getItem(name)).toBe(stored);
+      expect(mutations()).toEqual([originalEdit]);
+    }
 
     await review();
     await act(async () => fireEvent.click(button("control.continueChange")));
@@ -559,25 +571,7 @@ describe("node mutations with an unavailable first result", () => {
       expect(screen.queryByText("control.readChangeState")).toBeNull(),
     );
     expect(window.localStorage.getItem(name)).toBeNull();
-    onWrite = async () => {
-      saved = { ...saved, origin: NEXT_ORIGIN, revision: "5" };
-      return jsonResponse(saved);
-    };
-    const card = await openDetails();
-    fireEvent.click(button("control.editTarget", card));
-    const fresh = await dialog("control.editTarget");
-    fireEvent.change(within(fresh).getByLabelText("control.origin"), {
-      target: { value: NEXT_ORIGIN },
-    });
-    await act(async () => fireEvent.click(button("users.save", fresh)));
-    await waitFor(() => expect(mutations()).toHaveLength(2));
-    await ready();
-    expect(mutations()[1].body).toEqual({
-      expected_revision: "4",
-      origin: NEXT_ORIGIN,
-      active: true,
-      server_ip: null,
-    });
+    expect(mutations()).toEqual([originalEdit]);
   });
 
   it("does not send a mutation when its review note cannot be saved and leaves reads available", async () => {
@@ -592,11 +586,10 @@ describe("node mutations with an unavailable first result", () => {
       expect(submit.querySelector(".ant-btn-loading-icon")).toBeNull(),
     );
     expect(mutations()).toEqual([]);
-    expect(saved.revision).toBe("3");
     expect(window.localStorage.length).toBe(0);
-    const reads = directoryReads().length;
+    const reads = readsAt("/targets").length;
     fireEvent.click(button("nodes.refresh"));
-    await waitFor(() => expect(directoryReads()).toHaveLength(reads + 1));
+    await waitFor(() => expect(readsAt("/targets")).toHaveLength(reads + 1));
     await ready();
     expect(mutations()).toEqual([]);
   });
@@ -605,8 +598,8 @@ describe("node mutations with an unavailable first result", () => {
     mount();
     await ready();
     const lockRequests = vi.spyOn(navigator.locks, "request");
-    const entered = deferred<void>();
-    const held = deferred<void>();
+    const entered = Promise.withResolvers<void>();
+    const held = Promise.withResolvers<void>();
     const registry = navigator.locks.request(
       `${JOURNAL_PREFIX}nodes.registry`,
       async () => {
@@ -626,11 +619,7 @@ describe("node mutations with an unavailable first result", () => {
         ).toHaveLength(2),
       );
       expect(mutations()).toEqual([]);
-      const check = checkSession;
-      if (!check) throw new Error("Expected the real session-check fixture");
-      await act(async () => {
-        await check();
-      });
+      await act(() => checkSession());
     } finally {
       await act(async () => {
         held.resolve();
@@ -642,37 +631,33 @@ describe("node mutations with an unavailable first result", () => {
     );
     expect(mutations()).toEqual([]);
     expect(window.localStorage.length).toBe(0);
-    expect(saved.revision).toBe("3");
   });
 
   it("requires an exact target and owner read before acknowledgement, then uses a fresh editor and revision", async () => {
+    onWrite = () => {
+      saved = changed();
+      throw new TypeError("Network unavailable after dispatch");
+    };
     mount();
-    const first = await edit();
-    await unknown(first.submit);
-    await closeEditor(first.form);
+    await unknownEdit();
+    const before = readsAt("/targets").length;
     fireEvent.click(button("nodes.refresh"));
+    await waitFor(() => expect(readsAt("/targets")).toHaveLength(before + 1));
     await ready();
-    expect(button("control.continueChange").disabled).toBe(true);
+    expect(within(remoteCard()).getByText(CHANGED_ORIGIN)).toBeTruthy();
+    expect(mutations()).toHaveLength(1);
     expect(
-      requests.filter(
-        ({ path, method }) => method === "GET" && path === `/targets/${CHILD}`,
-      ),
-    ).toHaveLength(0);
+      screen.getAllByText("users.mutationUncertain").length,
+    ).toBeGreaterThan(0);
+    expect(button("control.continueChange").disabled).toBe(true);
+    expect(readsAt(targetPath)).toHaveLength(0);
 
-    const exact = deferred<Response>();
-    onRead = (path) =>
-      path === `/targets/${CHILD}` ? exact.promise : undefined;
+    const exact = Promise.withResolvers<Response>();
+    onRead = (path) => (path === targetPath ? exact.promise : undefined);
     const start = requests.length;
     try {
       fireEvent.click(button("control.readChangeState"));
-      await waitFor(() =>
-        expect(
-          requests.filter(
-            ({ path, method }) =>
-              method === "GET" && path === `/targets/${CHILD}`,
-          ),
-        ).toHaveLength(1),
-      );
+      await waitFor(() => expect(readsAt(targetPath)).toHaveLength(1));
       expect(button("control.continueChange").disabled).toBe(true);
       expect(mutations()).toHaveLength(1);
     } finally {
@@ -681,35 +666,22 @@ describe("node mutations with an unavailable first result", () => {
     await ready();
     expect(
       requests.slice(start).map(({ path, method }) => [method, path]),
-    ).toEqual([
-      ["GET", "/node"],
-      ["GET", "/proxy/owner"],
-      ["GET", `/targets/${CHILD}`],
-    ]);
+    ).toEqual(targetReview);
     expect(button("control.continueChange").disabled).toBe(false);
     await act(async () => fireEvent.click(button("control.continueChange")));
     expect(mutations()).toHaveLength(1);
-    expect(first.form.isConnected).toBe(false);
     expect(screen.queryByText("control.readChangeState")).toBeNull();
 
     onRead = () => undefined;
-    onWrite = async () => {
+    onWrite = () => {
       saved = { ...saved, origin: NEXT_ORIGIN, revision: "5" };
       return jsonResponse(saved);
     };
-    const card = await openDetails();
-    fireEvent.click(button("control.editTarget", card));
-    const fresh = await dialog("control.editTarget");
-    const origin = within(fresh).getByLabelText(
-      "control.origin",
-    ) as HTMLInputElement;
-    expect(origin.value).toBe(CHANGED_ORIGIN);
-    fireEvent.change(origin, { target: { value: NEXT_ORIGIN } });
-    await act(async () => fireEvent.click(button("users.save", fresh)));
+    await edit(NEXT_ORIGIN);
     await waitFor(() => expect(mutations()).toHaveLength(2));
     await ready();
     expect(mutations()[1]).toEqual({
-      path: `/targets/${CHILD}`,
+      path: targetPath,
       method: "PUT",
       body: {
         expected_revision: "4",
@@ -721,82 +693,21 @@ describe("node mutations with an unavailable first result", () => {
     expect(within(remoteCard()).getByText(NEXT_ORIGIN)).toBeTruthy();
   });
 
-  it("keeps a guide registration's parent lock after the guide is closed and the registry is refreshed", async () => {
-    onWrite = async () => {
-      registered = {
-        ...target(),
-        node_id: OTHER_CHILD,
-        name: "New destination fixture",
-        origin: NEXT_ORIGIN,
-        revision: "1",
-      };
-      return new Response("{", {
-        status: 200,
-        headers: { "Content-Type": "application/json" },
-      });
-    };
-    mount();
-    await ready();
-    fireEvent.click(button("setup.title"));
-    const guide = await dialog("setup.title");
-    for (let step = 0; step < 3; step++)
-      await act(async () => fireEvent.click(button("setup.next", guide)));
-    fireEvent.change(within(guide).getByLabelText("control.nodeId"), {
-      target: { value: OTHER_CHILD },
-    });
-    fireEvent.change(within(guide).getByLabelText("control.origin"), {
-      target: { value: NEXT_ORIGIN },
-    });
-    await act(async () => fireEvent.click(button("setup.saveAction", guide)));
-    await screen.findAllByText("users.mutationUncertain");
-    expect(mutations()).toEqual([
-      {
-        path: "/targets",
-        method: "POST",
-        body: {
-          node_id: OTHER_CHILD,
-          origin: NEXT_ORIGIN,
-          active: true,
-          server_ip: null,
-        },
-      },
-    ]);
-    await waitFor(() =>
-      expect(button("setup.saveAction", guide).disabled).toBe(true),
-    );
-    await act(async () => fireEvent.click(button("setup.close", guide)));
-    await waitFor(() => expect(guide.isConnected).toBe(false));
-    expect(button("setup.title").disabled).toBe(true);
-    fireEvent.click(button("setup.title"));
-    fireEvent.click(button("nodes.refresh"));
-    await ready();
-    expect(screen.getByText("New destination fixture")).toBeTruthy();
-    expect(button("setup.title").disabled).toBe(true);
-    expect(button("control.continueChange").disabled).toBe(true);
-    expect(mutations()).toHaveLength(1);
-  });
-
   it("retains an unknown owner grant and reviews the owner without another grant", async () => {
-    onWrite = async () => {
+    onWrite = () => {
       currentOwner = {
         controller_node_id: OTHER_CHILD,
         epoch: "2",
-        last_terminal_command: "0",
       };
       throw new TypeError("Synthetic owner reply unavailable after dispatch");
     };
     mount();
     await ready();
-    const operations = within(
-      screen.getByText("Local fixture").closest(".node-card")!,
-    ).getByRole("button", { name: "control.operations" });
-    await act(async () => fireEvent.click(operations));
-    const heading = screen
-      .getByText("control.localOwner")
-      .closest('[role="button"]');
-    if (!(heading instanceof HTMLElement))
-      throw new Error("Expected the owner header");
-    await act(async () => fireEvent.click(heading));
+    const card = screen
+      .getByText("Local fixture")
+      .closest<HTMLElement>(".node-card")!;
+    await expand(card, "control.operations");
+    await expand(card, "control.localOwner");
     fireEvent.click(button("control.grant"));
     const form = await dialog("control.grant");
     fireEvent.change(within(form).getByLabelText("control.nodeId"), {
@@ -804,11 +715,7 @@ describe("node mutations with an unavailable first result", () => {
     });
     const submit = button("users.confirm", form);
     await act(async () => fireEvent.click(submit));
-    await screen.findAllByText("users.mutationUncertain");
-    await waitFor(() =>
-      expect(submit.querySelector(".ant-btn-loading-icon")).toBeNull(),
-    );
-    if (submit.isConnected) await act(async () => fireEvent.click(submit));
+    await unavailable(submit);
     expect(mutations()).toEqual([
       {
         path: "/proxy/owner",
@@ -821,35 +728,29 @@ describe("node mutations with an unavailable first result", () => {
     const reads = await review();
     expect(reads.map(({ path, method }) => [method, path])).toEqual([
       ["GET", "/node"],
-      ["GET", "/proxy/owner"],
+      ["GET", "/proxy/policy"],
     ]);
     expect(button("control.continueChange").disabled).toBe(false);
     expect(
       screen.queryAllByText("users.mutationUncertain").length,
     ).toBeGreaterThan(0);
-    expect(currentOwner.epoch).toBe("2");
     expect(mutations()).toHaveLength(1);
   });
 
   it("labels a known invalid-CSRF rejection separately but still requires current-state review", async () => {
-    failure = "rejected";
+    onWrite = () => jsonResponse({ error: { code: "invalid_csrf" } }, 403);
     mount();
     const { form, submit } = await edit();
-    await screen.findAllByText("users.operationRejected");
-    await waitFor(() =>
-      expect(submit.querySelector(".ant-btn-loading-icon")).toBeNull(),
-    );
-    expect(saved.revision).toBe("3");
+    await unavailable(submit, "users.operationRejected");
     expect(screen.queryByText("users.mutationUncertain")).toBeNull();
-    if (submit.isConnected) await act(async () => fireEvent.click(submit));
-    expect(mutations()).toHaveLength(1);
+    expect(mutations()).toEqual([originalEdit]);
     await closeEditor(form);
     expect(button("control.continueChange").disabled).toBe(true);
     const reads = await review();
     expect(reads.map(({ path }) => path)).toEqual([
       "/node",
-      "/proxy/owner",
-      `/targets/${CHILD}`,
+      "/proxy/policy",
+      targetPath,
     ]);
     expect(button("control.continueChange").disabled).toBe(false);
     expect(
@@ -860,14 +761,10 @@ describe("node mutations with an unavailable first result", () => {
 
   it("treats an exact destination 404 as currently not queryable, not proof the unknown write failed", async () => {
     mount();
-    const { form, submit } = await edit();
-    await unknown(submit);
-    await closeEditor(form);
+    await unknownEdit();
     onRead = (path) =>
-      path === `/targets/${CHILD}`
-        ? Promise.resolve(
-            jsonResponse({ error: { code: "resource_not_found" } }, 404),
-          )
+      path === targetPath
+        ? jsonResponse({ error: { code: "resource_not_found" } }, 404)
         : undefined;
     const start = requests.length;
     fireEvent.click(button("control.readChangeState"));
@@ -877,11 +774,7 @@ describe("node mutations with an unavailable first result", () => {
     );
     expect(
       requests.slice(start).map(({ path, method }) => [method, path]),
-    ).toEqual([
-      ["GET", "/node"],
-      ["GET", "/proxy/owner"],
-      ["GET", `/targets/${CHILD}`],
-    ]);
+    ).toEqual(targetReview);
     expect(
       screen.queryAllByText("users.mutationUncertain").length,
     ).toBeGreaterThan(0);
@@ -891,9 +784,9 @@ describe("node mutations with an unavailable first result", () => {
   it.each(["route", "session"] as const)(
     "retains an admitted write as unknown after %s cancellation and ignores its late success",
     async (boundary) => {
-      const late = deferred<Response>();
+      const late = Promise.withResolvers<Response>();
       onWrite = () => {
-        saved = { ...saved, origin: CHANGED_ORIGIN, revision: "4" };
+        saved = changed();
         return late.promise;
       };
       const view = mount();
@@ -904,23 +797,11 @@ describe("node mutations with an unavailable first result", () => {
       if (!signal) throw new Error("Expected the admitted write signal");
       expect(signal.aborted).toBe(false);
       try {
-        if (boundary === "route") {
-          await act(async () => {
-            await view.router.navigate("/users");
-          });
-          expect(screen.getByText("Other fixture page")).toBeTruthy();
-          await act(async () => {
-            await view.router.navigate("/nodes");
-          });
-        } else {
-          const check = checkSession;
-          if (!check)
-            throw new Error("Expected the real session-check fixture");
-          await act(async () => {
-            await check();
-          });
+        if (boundary === "route") await reopen(view.router);
+        else {
+          await act(() => checkSession());
+          await ready();
         }
-        await ready();
         expect(signal.aborted).toBe(true);
         await screen.findAllByText("users.mutationUncertain");
         await waitFor(() => expect(first.form.isConnected).toBe(false));
@@ -937,42 +818,21 @@ describe("node mutations with an unavailable first result", () => {
       expect(screen.queryByText("control.changePending")).toBeNull();
       expect(button("control.continueChange").disabled).toBe(true);
       expect(first.form.isConnected).toBe(false);
-      expect(mutations()).toEqual([
-        {
-          path: `/targets/${CHILD}`,
-          method: "PUT",
-          body: {
-            expected_revision: "3",
-            origin: CHANGED_ORIGIN,
-            active: true,
-            server_ip: null,
-          },
-        },
-      ]);
+      expect(mutations()).toEqual([originalEdit]);
     },
   );
 
   it("discards the previous exact observation when another review fails and never unlocks from a list refresh", async () => {
     mount();
-    const first = await edit();
-    await unknown(first.submit);
-    await closeEditor(first.form);
+    await unknownEdit();
     await review();
     expect(button("control.continueChange").disabled).toBe(false);
-    const failed = deferred<Response>();
-    onRead = (path) =>
-      path === `/targets/${CHILD}` ? failed.promise : undefined;
+    const failed = Promise.withResolvers<Response>();
+    onRead = (path) => (path === targetPath ? failed.promise : undefined);
     const start = requests.length;
     try {
       fireEvent.click(button("control.readChangeState"));
-      await waitFor(() =>
-        expect(
-          requests.filter(
-            ({ path, method }) =>
-              method === "GET" && path === `/targets/${CHILD}`,
-          ),
-        ).toHaveLength(2),
-      );
+      await waitFor(() => expect(readsAt(targetPath)).toHaveLength(2));
       expect(screen.queryByText("control.changeObservationHint")).toBeNull();
       expect(button("control.continueChange").disabled).toBe(true);
     } finally {
@@ -984,11 +844,7 @@ describe("node mutations with an unavailable first result", () => {
     await ready();
     expect(
       requests.slice(start).map(({ path, method }) => [method, path]),
-    ).toEqual([
-      ["GET", "/node"],
-      ["GET", "/proxy/owner"],
-      ["GET", `/targets/${CHILD}`],
-    ]);
+    ).toEqual(targetReview);
     expect(screen.queryByText("control.changeObservationHint")).toBeNull();
     expect(button("control.continueChange").disabled).toBe(true);
     fireEvent.click(button("nodes.refresh"));
@@ -998,11 +854,7 @@ describe("node mutations with an unavailable first result", () => {
     expect(
       screen.queryAllByText("users.mutationUncertain").length,
     ).toBeGreaterThan(0);
-    expect(
-      requests.filter(
-        ({ path, method }) => method === "GET" && path === `/targets/${CHILD}`,
-      ),
-    ).toHaveLength(2);
+    expect(readsAt(targetPath)).toHaveLength(2);
     expect(mutations()).toHaveLength(1);
   });
 });

@@ -1,8 +1,14 @@
 // @vitest-environment jsdom
 // @vitest-environment-options {"url":"https://manager.example/"}
 import {
+  nodeFixture,
+  targetFixture,
+  policyFixture,
+  jsonResponse,
+  sessionFixture,
+} from "../../api/client.fixtures";
+import {
   act,
-  cleanup,
   fireEvent,
   render,
   screen,
@@ -11,8 +17,7 @@ import {
 } from "@testing-library/react";
 import { ConfigProvider } from "antd";
 import { MemoryRouter, useLocation } from "react-router-dom";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { jsonResponse, sessionFixture } from "../../api/client.fixtures";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { HealthCheck, HealthSnapshot } from "../../api/health";
 import { ManagementProvider, useManagement } from "../../auth/context";
 import ManagementGate from "../../components/ManagementGate";
@@ -24,31 +29,7 @@ import ResourcesPage from "./index";
 
 // Only Umi's Router re-exports and caption formatting are fixture boundaries.
 // Health, Resources, Ant Design, session cancellation and API validation stay real.
-vi.mock("@umijs/max", async () => {
-  const router = await import("react-router-dom");
-  return {
-    Link: router.Link,
-    useLocation: router.useLocation,
-    useNavigate: router.useNavigate,
-  };
-});
-vi.mock("../../hooks/useMessages", async () => {
-  const captions = (await import("../../locales/en-US")).default;
-  return {
-    useMessages: () => ({
-      intl: { locale: "en-US" },
-      t: (
-        id: keyof typeof captions,
-        values?: Record<string, string | number>,
-      ) =>
-        Object.entries(values ?? {}).reduce<string>(
-          (caption, [key, value]) =>
-            caption.replaceAll(`{${key}}`, String(value)),
-          captions[id],
-        ),
-    }),
-  };
-});
+vi.mock("@umijs/max", () => import("../../test/umi"));
 
 const LOCAL = "A".repeat(22);
 const PEER = "AQEBAQEBAQEBAQEBAQEBAQ";
@@ -120,27 +101,14 @@ const unloaded = (): HealthSnapshot => ({
   entries: [],
   next_cursor: null,
 });
-const policy = () => ({
-  saved_revision: "9",
-  applied_revision: null,
-  durable_applied_revision: null,
-  proxy_running: false,
-  user_count: 0,
-  credential_count: 0,
-});
-const target = (id: string) => ({
-  node_id: id,
-  name: id === PEER ? "Child one" : "Child two",
-  origin: id === PEER ? "https://one.example:9443" : "https://two.example:9443",
-  server_ip: null,
-  active: true,
-  retired: false,
-  revision: "1",
-  observed_epoch: null,
-  observed_command: null,
-  observed_policy_revision: null,
-  rollback_detected: false,
-});
+const target = (id: string) =>
+  targetFixture({
+    node_id: id,
+    name: id === PEER ? "Child one" : "Child two",
+    origin:
+      id === PEER ? "https://one.example:9443" : "https://two.example:9443",
+    revision: "1",
+  });
 let authenticated: boolean;
 let requests: {
   path: string;
@@ -152,39 +120,16 @@ let onRead: (path: string) => Promise<Response> | undefined;
 let active: number;
 let maximumActive: number;
 
-function deferred<T>() {
-  let resolve!: (value: T) => void;
-  const promise = new Promise<T>((accept) => {
-    resolve = accept;
-  });
-  return { promise, resolve };
-}
 async function response(path: string): Promise<Response> {
   const intercepted = onRead(path);
   if (intercepted) return intercepted;
   if (path === "/api/v1/auth/session")
     return authenticated
-      ? jsonResponse({
-          ...sessionFixture(),
-          expires_at: Math.floor(Date.now() / 1000) + 3600,
-        })
+      ? jsonResponse(sessionFixture())
       : jsonResponse({ error: { code: "authentication_required" } }, 403);
-  if (path === "/api/v1/node")
-    return jsonResponse({
-      node_id: LOCAL,
-      name: "Local fixture",
-      version: "test",
-      os: "linux",
-      arch: "x86_64",
-      capabilities: ["local_administration"],
-    });
-  if (path === "/api/v1/proxy/policy") return jsonResponse(policy());
-  if (path === "/api/v1/proxy/owner")
-    return jsonResponse({
-      controller_node_id: null,
-      epoch: "1",
-      last_terminal_command: "0",
-    });
+  if (path === "/api/v1/node") return jsonResponse(nodeFixture(LOCAL));
+  if (path === "/api/v1/proxy/policy")
+    return jsonResponse(policyFixture(LOCAL, { saved_revision: "9" }));
   if (path === "/api/v1/proxy/health") return jsonResponse(loaded(localIp));
   if (path === "/api/v1/proxy/prefixes")
     return jsonResponse({ revision: "9", items: [], next_cursor: null });
@@ -196,14 +141,14 @@ async function response(path: string): Promise<Response> {
     });
   for (const id of [PEER, OTHER]) {
     if (path === `/api/v1/targets/${id}`) return jsonResponse(target(id));
-    if (path === `/api/v1/targets/${id}/command`) return jsonResponse(null);
-    if (path === `/api/v1/targets/${id}/policy`)
-      return jsonResponse({
-        ...policy(),
-        controller_node_id: LOCAL,
-        controller_epoch: "2",
-        last_terminal_command: "0",
-      });
+    if (path === `/api/v1/targets/${id}/proxy/policy`)
+      return jsonResponse(
+        policyFixture(id, {
+          saved_revision: "9",
+          controller_node_id: LOCAL,
+          controller_epoch: "2",
+        }),
+      );
     if (path === `/api/v1/targets/${id}/proxy/health`)
       return jsonResponse(loaded(id === PEER ? peerIp : otherIp));
     if (path === `/api/v1/targets/${id}/proxy/prefixes`)
@@ -218,33 +163,9 @@ beforeEach(() => {
   active = 0;
   maximumActive = 0;
   onRead = () => undefined;
-  vi.stubGlobal("__VPROXY_DEMO__", false);
-  // Platform shims only: no synthetic geometry is used as layout evidence.
-  vi.stubGlobal(
-    "ResizeObserver",
-    class {
-      observe() {}
-      unobserve() {}
-      disconnect() {}
-    },
-  );
-  vi.stubGlobal("matchMedia", (query: string) => ({
-    matches: false,
-    media: query,
-    onchange: null,
-    addListener() {},
-    removeListener() {},
-    addEventListener() {},
-    removeEventListener() {},
-    dispatchEvent: () => false,
-  }));
-  const computed = window.getComputedStyle.bind(window);
-  vi.spyOn(window, "getComputedStyle").mockImplementation((element) =>
-    computed(element),
-  );
   vi.stubGlobal(
     "fetch",
-    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = new URL(String(input), "https://manager.example");
       const method = init?.method ?? "GET";
       requests.push({
@@ -261,13 +182,8 @@ beforeEach(() => {
       } finally {
         active--;
       }
-    }),
+    },
   );
-});
-afterEach(() => {
-  cleanup();
-  vi.restoreAllMocks();
-  vi.unstubAllGlobals();
 });
 
 // Stable callbacks preserve the production component's effect dependencies.
@@ -288,18 +204,18 @@ function Harness({ wholePage }: { wholePage: boolean }) {
       <button onClick={() => selectScope(scopeHref("/resources", OTHER))}>
         test.other
       </button>
-      {wholePage ? (
-        <ResourcesPage />
-      ) : (
-        <ManagementGate>
+      <ManagementGate>
+        {wholePage ? (
+          <ResourcesPage />
+        ) : (
           <Health
             key={peer ?? "local"}
             peer={peer}
             onTarget={observeTarget}
             onBusy={observeBusy}
           />
-        </ManagementGate>
-      )}
+        )}
+      </ManagementGate>
     </>
   );
 }
@@ -324,27 +240,24 @@ const healthReads = (peer: string | null = null) =>
       (peer ? `/api/v1/targets/${peer}/proxy/health` : "/api/v1/proxy/health"),
   );
 function readLatest() {
-  const button = screen
-    .getByText(messages["resources.readLatestSnapshot"])
-    .closest("button");
-  expect(button).not.toBeNull();
-  expect((button as HTMLButtonElement).disabled).toBe(false);
-  fireEvent.click(button!);
+  const name = messages["resources.readLatestSnapshot"];
+  const refresh = screen.getByText(name).closest("button")!;
+  const button = within(refresh.parentElement!).getByRole("button", { name });
+  expect(button).toHaveProperty("disabled", false);
+  fireEvent.click(button);
 }
 function rowFor(caption: string) {
-  const row = screen.getByText(caption).closest("tr");
-  expect(row).not.toBeNull();
-  return row!;
+  return screen.getByText(caption).closest("tr")!;
 }
 function guidance(row: HTMLElement) {
-  const button = within(row)
-    .getByText(messages["resources.guidanceTitle"])
-    .closest<HTMLElement>('[role="button"]');
-  expect(button).not.toBeNull();
-  button!.focus();
-  fireEvent.keyDown(button!, { key: "Enter", code: "Enter", keyCode: 13 });
-  expect(button!.getAttribute("aria-expanded")).toBe("true");
-  return button!;
+  const button = within(row).getByRole("button", {
+    name: messages["resources.guidanceTitle"],
+    expanded: false,
+  });
+  button.focus();
+  fireEvent.keyDown(button, { key: "Enter", code: "Enter", keyCode: 13 });
+  expect(button.getAttribute("aria-expanded")).toBe("true");
+  return button;
 }
 async function openHealthTab(peer: string) {
   await waitFor(() =>
@@ -366,10 +279,9 @@ async function openHealthTab(peer: string) {
 describe("read-only scoped health guidance", () => {
   it("distinguishes bind, one TCP target and expired Unknown without probing when guidance opens", async () => {
     mount();
-    await screen.findByText(EXPIRED_TARGET);
-    const healthRow = rowFor(EXPIRED_TARGET);
-    expect(healthRow.closest(".management-data-table")).not.toBeNull();
-    expect(healthRow.querySelector("td")?.getAttribute("data-label")).toBe(
+    const expired = (await screen.findByText(EXPIRED_TARGET)).closest("tr")!;
+    expect(expired.closest(".management-data-table")).not.toBeNull();
+    expect(expired.querySelector("td")?.getAttribute("data-label")).toBe(
       messages["resources.ip"],
     );
     expect(
@@ -382,8 +294,6 @@ describe("read-only scoped health guidance", () => {
     ).toBe(true);
     expect(requests.map(({ path, query }) => path + query)).toEqual([
       "/api/v1/auth/session",
-      "/api/v1/proxy/policy",
-      "/api/v1/proxy/owner",
       "/api/v1/proxy/health?limit=10",
     ]);
     const originalRequests = requests.slice();
@@ -395,7 +305,6 @@ describe("read-only scoped health guidance", () => {
     expect(document.activeElement).toBe(pageSize);
     const bind = rowFor(messages["resources.bind"]);
     const tcp = rowFor(TCP_TARGET);
-    const expired = rowFor(EXPIRED_TARGET);
     const bindButton = guidance(bind);
     expect(
       within(bind).getByText(messages["resources.guidance.bindSuccess"]),
@@ -415,7 +324,7 @@ describe("read-only scoped health guidance", () => {
     await act(async () => {});
     expect(requests).toEqual(originalRequests);
     expect(mutations()).toHaveLength(0);
-    const next = deferred<Response>();
+    const next = Promise.withResolvers<Response>();
     onRead = (path) =>
       path === "/api/v1/proxy/health" ? next.promise : undefined;
     readLatest();
@@ -439,11 +348,7 @@ describe("read-only scoped health guidance", () => {
       requests
         .slice(originalRequests.length)
         .map(({ path, query }) => path + query),
-    ).toEqual([
-      "/api/v1/proxy/policy",
-      "/api/v1/proxy/owner",
-      "/api/v1/proxy/health?limit=10",
-    ]);
+    ).toEqual(["/api/v1/proxy/health?limit=10"]);
     expect(mutations()).toHaveLength(0);
   });
 
@@ -460,10 +365,7 @@ describe("read-only scoped health guidance", () => {
         ),
     ).toBe(true);
     const expected = [
-      "/api/v1/node",
       `/api/v1/targets/${PEER}`,
-      `/api/v1/targets/${PEER}/command`,
-      `/api/v1/targets/${PEER}/policy`,
       `/api/v1/targets/${PEER}/proxy/health?limit=10`,
     ];
     expect(requests.map(({ path, query }) => path + query)).toEqual([
@@ -491,15 +393,17 @@ describe("read-only scoped health guidance", () => {
     expect(
       screen.queryByText(messages["resources.guidance.tcpSuccess"]),
     ).toBeNull();
-    expect(requests.slice(6).map(({ path, query }) => path + query)).toEqual(
-      expected,
-    );
+    expect(requests.map(({ path, query }) => path + query)).toEqual([
+      "/api/v1/auth/session",
+      ...expected,
+      ...expected,
+    ]);
     expect(healthReads()).toHaveLength(0);
     expect(mutations()).toHaveLength(0);
   });
 
   it("uses the real Resources Router scope boundary to discard an abort-ignoring old peer observation", async () => {
-    const late = deferred<Response>();
+    const late = Promise.withResolvers<Response>();
     onRead = (path) =>
       path === `/api/v1/targets/${PEER}/proxy/health`
         ? late.promise
@@ -510,7 +414,7 @@ describe("read-only scoped health guidance", () => {
     const oldSignal = healthReads(PEER)[0].signal;
     // An external navigation can change scope while the in-page picker is
     // disabled; use the production adapter, Router and Resources keyed boundary.
-    fireEvent.click(screen.getByRole("button", { name: "test.other" }));
+    fireEvent.click(screen.getByText("test.other", { selector: "button" }));
     await openHealthTab(OTHER);
     await screen.findAllByText(otherIp);
     expect(oldSignal?.aborted).toBe(true);
@@ -535,7 +439,7 @@ describe("read-only scoped health guidance", () => {
     mount(PEER);
     await screen.findByText(TCP_TARGET);
     guidance(rowFor(TCP_TARGET));
-    const late = deferred<Response>();
+    const late = Promise.withResolvers<Response>();
     onRead = (path) =>
       path === `/api/v1/targets/${PEER}/proxy/health`
         ? late.promise
@@ -547,7 +451,7 @@ describe("read-only scoped health guidance", () => {
       screen.queryByText(messages["resources.guidance.tcpSuccess"]),
     ).toBeNull();
     authenticated = false;
-    fireEvent.click(screen.getByRole("button", { name: "test.session" }));
+    fireEvent.click(screen.getByText("test.session", { selector: "button" }));
     await waitFor(() =>
       expect(screen.getByTestId("session-phase").textContent).toBe("anonymous"),
     );

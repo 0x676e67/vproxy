@@ -1,82 +1,59 @@
 import { describe, expect, it, vi } from "vitest";
 import { ManagementClient } from "./client";
-import { jsonResponse } from "./client.fixtures";
+import { responseClient, jsonResponse } from "./client.fixtures";
 import { ApiError } from "./error";
-import {
-  endpointStatus,
-  listQuery,
-  page,
-  proxyUser,
-  userSearchCursor,
-  userSearchPage,
-  userSearchQuery,
-  type UserSearchOptions,
-} from "./proxy";
+import type { ProxyUser, UserSearchOptions } from "./proxy";
 
 const USER = "A".repeat(22);
 const PEER = "Q".repeat(22);
 const CURSOR = `us1_${"A".repeat(98)}`;
-const user = (id = USER) => ({
-  id,
+const user: ProxyUser = {
+  id: USER,
   name: "用户 + / %_",
   active: true,
   deleted: false,
   protocols: ["http"],
   concurrent_limit: 8,
   revision: "9",
-});
+};
 const input: UserSearchOptions = { mode: "name", q: "用户 + / %_", limit: 1 };
-const result = () => ({ revision: "9", items: [user()], next_cursor: CURSOR });
-const signal = () => new AbortController().signal;
+const result = { revision: "9", items: [user], next_cursor: CURSOR };
+const signal = new AbortController().signal;
 
 describe("bounded user search boundary", () => {
-  it("uses explicit modes and lossless literal query encoding without widening legacy pagination", () => {
-    const query = userSearchQuery({
-      ...input,
+  it("keeps name search cursors distinct from list cursors and exact ID queries", async () => {
+    const fetcher = vi.fn<typeof fetch>(async () =>
+      jsonResponse({ ...result, next_cursor: null }),
+    );
+    const client = new ManagementClient(fetcher, () => true);
+    await expect(
+      client.users(null, { after: CURSOR }, signal),
+    ).rejects.toMatchObject({ kind: "format" });
+    expect(fetcher).not.toHaveBeenCalled();
+    await client.userSearch(
+      null,
+      { ...input, after: CURSOR, include_deleted: true },
+      signal,
+    );
+    const url = new URL(String(fetcher.mock.calls[0][0]), "https://admin.test");
+    expect(url.pathname).toBe("/api/v1/proxy/users/search");
+    expect(Object.fromEntries(url.searchParams)).toEqual({
+      mode: "name",
+      q: input.q,
+      limit: "1",
       after: CURSOR,
-      include_deleted: true,
+      include_deleted: "true",
     });
-    const values = new URLSearchParams(query);
-    expect(values.get("q")).toBe(input.q);
-    expect(values.get("after")).toBe(CURSOR);
-    expect(endpointStatus(`/proxy/users/search${query}`, "GET")).toBe(200);
-    expect(endpointStatus(`/targets/${PEER}/users/search${query}`, "GET")).toBe(
-      200,
-    );
-    expect(userSearchQuery({ mode: "name", q: USER })).toContain("mode=name");
-    expect(userSearchQuery({ mode: "id", q: USER })).toContain("mode=id");
-    expect(() => listQuery({ after: CURSOR }, false)).toThrow(ApiError);
-    expect(() => page(result(), proxyUser)).toThrow(ApiError);
-    expect(() => endpointStatus("/proxy/users?q=name", "GET")).toThrow(
-      ApiError,
-    );
+    expect(
+      (await client.userSearch(null, { mode: "id", q: USER }, signal)).items[0]
+        .id,
+    ).toBe(USER);
+    await expect(
+      client.userSearch(null, { mode: "id", q: PEER }, signal),
+    ).rejects.toMatchObject({ kind: "format" });
   });
 
-  it("rejects invalid UTF-8 escapes, duplicate/unknown fields and malformed input before fetch", async () => {
-    for (const query of [
-      "mode=name&q=%FF",
-      "mode=name&q=%",
-      "mode=name&q=x&q=y",
-      "mode=name&q=x&mode=id",
-      "mode=name&q=x&extra=y",
-      "mode=name",
-      "q=x",
-      "mode=id&q=name",
-      "mode=name&q=%00",
-      "mode=name&q=+x",
-      "mode=name&q=x&after=" + USER,
-      "mode=name&q=x&limit=51",
-      "mode=name&q=x&include_deleted=1",
-    ])
-      expect(() =>
-        endpointStatus(`/proxy/users/search?${query}`, "GET"),
-      ).toThrow(ApiError);
-    expect(() =>
-      endpointStatus("/proxy/users/search?mode=name&q=x", "POST"),
-    ).toThrow(ApiError);
-    expect(() => endpointStatus("/proxy/users/search", "GET")).toThrow(
-      ApiError,
-    );
+  it("rejects invalid names, IDs and cursors before fetch", async () => {
     const fetcher = vi.fn();
     const client = new ManagementClient(fetcher, () => true);
     for (const options of [
@@ -88,76 +65,66 @@ describe("bounded user search boundary", () => {
       { ...input, after: CURSOR.slice(0, -1) + "B" },
     ])
       await expect(
-        client.userSearch(options as UserSearchOptions, signal()),
+        client.userSearch(null, options as UserSearchOptions, signal),
       ).rejects.toThrow(ApiError);
     expect(fetcher).not.toHaveBeenCalled();
-    expect(() =>
-      endpointStatus(
-        `/proxy/users/search?mode=name&q=${"%41".repeat(400)}`,
-        "GET",
-      ),
-    ).toThrow(ApiError);
   });
 
-  it("checks bounded opaque cursors, row order, snapshot revisions and deleted/ID projections", () => {
-    expect(userSearchCursor(CURSOR)).toBe(true);
-    expect(userSearchPage(result(), input)).toEqual(result());
-    expect(() => userSearchPage(result(), { ...input, after: CURSOR })).toThrow(
-      ApiError,
-    );
+  it("checks cursor progress, row order, snapshot revisions and deleted users", async () => {
+    const client = responseClient(result);
+    expect(await client.userSearch(null, input, signal)).toEqual(result);
+    await expect(
+      client.userSearch(null, { ...input, after: CURSOR }, signal),
+    ).rejects.toMatchObject({ kind: "format" });
+    const deleted = {
+      ...result,
+      items: [{ ...user, active: false, deleted: true }],
+    };
     for (const value of [
-      { ...result(), next_cursor: USER },
-      { ...result(), next_cursor: CURSOR + "A" },
-      { ...result(), items: [] },
-      { ...result(), items: [user(), user()] },
-      { ...result(), items: [{ ...user(), revision: "10" }] },
-      { ...result(), items: [{ ...user(), deleted: true }] },
-      { ...result(), items: [{ ...user(), verifier: "not-public" }] },
+      { ...result, next_cursor: USER },
+      { ...result, items: [] },
+      { ...result, items: [{ ...user, revision: "10" }] },
+      deleted,
     ])
-      expect(() => userSearchPage(value, input)).toThrow(ApiError);
-    expect(() =>
-      userSearchPage(
-        { ...result(), next_cursor: null },
-        { mode: "id", q: PEER },
+      await expect(
+        responseClient(value).userSearch(null, input, signal),
+      ).rejects.toMatchObject({ kind: "format" });
+    const duplicates = { ...result, items: [user, user] };
+    await expect(
+      responseClient(duplicates).userSearch(
+        null,
+        { ...input, limit: 2 },
+        signal,
       ),
-    ).toThrow(ApiError);
+    ).rejects.toMatchObject({ kind: "format" });
     expect(
-      userSearchPage(
-        { ...result(), next_cursor: null },
-        { mode: "id", q: USER },
-      ).items[0].id,
-    ).toBe(USER);
-    expect(
-      userSearchPage(
-        { ...result(), items: [{ ...user(), deleted: true }] },
+      await responseClient(deleted).userSearch(
+        null,
         { ...input, include_deleted: true },
-      ).items[0].deleted,
-    ).toBe(true);
+        signal,
+      ),
+    ).toEqual(deleted);
   });
 
-  it("uses only the selected local/remote read route and never falls back after an error", async () => {
+  it("uses only the selected remote route and never falls back after an error", async () => {
     const fetcher = vi.fn<typeof fetch>(async () =>
-      jsonResponse({ ...result(), next_cursor: null }),
+      jsonResponse({ ...result, next_cursor: null }),
     );
     const client = new ManagementClient(fetcher, () => true);
-    await client.userSearch(input, signal());
-    await client.targetUserSearch(PEER, input, signal());
-    expect(fetcher.mock.calls.map((call) => String(call[0]))).toEqual([
-      `/api/v1/proxy/users/search${userSearchQuery(input)}`,
-      `/api/v1/targets/${PEER}/users/search${userSearchQuery(input)}`,
-    ]);
+    await client.userSearch(PEER, input, signal);
+    expect(String(fetcher.mock.calls[0][0]).split("?")[0]).toBe(
+      `/api/v1/targets/${PEER}/proxy/users/search`,
+    );
     for (const [status, code] of [
-      [502, "user_search_unsupported"],
+      [502, "node_protocol_unsupported"],
       [403, "peer_not_authorized"],
       [409, "user_search_changed"],
     ] as const) {
-      fetcher.mockImplementationOnce(async () =>
-        jsonResponse({ error: { code } }, status),
-      );
+      fetcher.mockResolvedValueOnce(jsonResponse({ error: { code } }, status));
       await expect(
-        client.targetUserSearch(PEER, input, signal()),
+        client.userSearch(PEER, input, signal),
       ).rejects.toMatchObject({ status, code });
     }
-    expect(fetcher).toHaveBeenCalledTimes(5);
+    expect(fetcher).toHaveBeenCalledTimes(4);
   });
 });

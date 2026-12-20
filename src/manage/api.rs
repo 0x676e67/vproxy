@@ -4,36 +4,73 @@
 //! browser session without changing the durable node or administrator identity.
 
 mod acme;
-mod alerts;
-mod automation;
+pub(super) mod alerts;
+pub(super) mod automation;
+mod body;
+pub(super) mod catalog;
 mod certificates;
-mod endpoints;
 mod health;
-mod maintenance;
 mod notifications;
+pub(super) mod pagination;
 mod password;
-mod presets;
 mod remote_traffic;
-mod routing;
 mod runtime;
+mod scope;
+mod secrets;
 mod service;
 mod targets;
-mod traffic;
+pub(super) mod traffic;
 mod users;
 
+use super::{AdminId, NodeId};
+use crate::access::{Name, Revision};
+use utoipa_axum::{router::OpenApiRouter, routes};
+
+fn sessions() -> OpenApiRouter<Arc<AppState>> {
+    OpenApiRouter::new()
+        .routes(routes!(login))
+        .routes(routes!(current_session))
+        .routes(routes!(logout))
+        .routes(routes!(password::change_password))
+        .routes(routes!(local_node))
+}
+
+fn definition() -> OpenApiRouter<Arc<AppState>> {
+    users::definition()
+        .routes(routes!(certificates::tls_identity))
+        .routes(routes!(acme::acme_status))
+        .merge(targets::definition())
+        .merge(scope::definition())
+        .merge(service::definition())
+        .merge(alerts::definition())
+        .merge(notifications::definition())
+        .routes(routes!(traffic::traffic_totals))
+        .routes(routes!(traffic::traffic_buckets))
+        .routes(routes!(remote_traffic::remote_traffic_totals))
+        .routes(routes!(remote_traffic::remote_traffic_buckets))
+}
+
+// Components reached only through custom field schemas.
+#[derive(utoipa::OpenApi)]
+#[openapi(components(schemas(
+    crate::access::Protocol,
+    super::changes::Edit,
+    super::proxy::endpoints::SettingListener,
+    super::proxy::ListenerView,
+    super::node::control::presets::PresetOperation,
+)))]
+struct Contract;
+
 pub(super) fn contract() -> utoipa::openapi::OpenApi {
-    let mut contract = certificates::definition().into_openapi();
-    contract.merge(<routing::Contract as utoipa::OpenApi>::openapi());
-    contract.merge(<targets::Contract as utoipa::OpenApi>::openapi());
-    contract.merge(<super::views::Contract as utoipa::OpenApi>::openapi());
-    for path in contract.paths.paths.values_mut() {
-        if let Some(get) = &mut path.get {
-            get.parameters.get_or_insert_default();
-        }
-    }
+    let mut contract = sessions().merge(definition()).into_openapi();
+    contract.merge(<Contract as utoipa::OpenApi>::openapi());
+    contract.merge(<traffic::Contract as utoipa::OpenApi>::openapi());
+    contract.merge(<alerts::Contract as utoipa::OpenApi>::openapi());
     contract
 }
 
+use super::contract;
+pub(super) use body::json;
 use std::{
     collections::HashMap,
     io::{self, IsTerminal},
@@ -46,12 +83,10 @@ use std::{
 use argon2::{Argon2, PasswordHasher};
 use axum::{
     Extension, Json, Router,
-    body::to_bytes,
-    extract::{Request, State},
+    extract::{FromRequestParts, Request, State},
     http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header, uri::Authority},
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::{get, post},
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use hyper_util::{rt::TokioIo, rt::TokioTimer, service::TowerToHyperService};
@@ -68,6 +103,7 @@ use tokio_util::sync::CancellationToken;
 use tracing_subscriber::{EnvFilter, FmtSubscriber};
 use zeroize::Zeroizing;
 
+pub(super) const CACHE_POLICY: &str = "no-store";
 const COOKIE_NAME: &str = "__Host-vproxy-session";
 const SESSION_LIFETIME: Duration = Duration::from_secs(8 * 60 * 60);
 const MAX_SESSIONS: usize = 1024;
@@ -75,18 +111,28 @@ const MAX_RATE_ADDRESSES: usize = 1024;
 const RATE_WINDOW: Duration = Duration::from_secs(60);
 const IP_LOGIN_LIMIT: u16 = 10;
 const GLOBAL_LOGIN_LIMIT: u16 = 60;
-const MAX_JSON_BYTES: usize = 4096;
+pub(super) const MAX_JSON_BYTES: usize = 4096;
 const JSON_TIMEOUT: Duration = Duration::from_secs(5);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 const CONNECTION_TIMEOUT: Duration = Duration::from_secs(30);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+
+pub(super) fn limits() -> serde_json::Value {
+    serde_json::json!({
+        "default-json-body-bytes": MAX_JSON_BYTES,
+        "password-change-json-body-bytes": password::MAX_PASSWORD_JSON_BYTES,
+        "json-body-timeout-seconds": JSON_TIMEOUT.as_secs(),
+        "request-timeout-seconds": REQUEST_TIMEOUT.as_secs(),
+        "note": "Limits are wire-byte limits, including JSON escapes. A request deadline or cancelled HTTP waiter does not cancel a dispatched storage mutation."
+    })
+}
 
 /// HTTPS listener settings; a browser-visible origin is explicit, never inferred
 /// from untrusted forwarding headers. Initialization must have completed offline.
 #[derive(clap::Args)]
 #[group(id = "ManagementServe")]
 pub struct Args {
-    /// Persistent directory previously created with `manage init`
+    /// State directory from setup prepare, init, or a finalized recovery
     #[arg(long)]
     data_dir: Option<PathBuf>,
     /// Management HTTPS listener, independent of the proxy port
@@ -121,7 +167,7 @@ pub struct Args {
     /// Optional bounded numeric TCP probe configuration (default: bind-only)
     #[arg(long)]
     health_config: Option<PathBuf>,
-    /// Collect saved targets' own alerts in the background (requires schema22 and node mTLS)
+    /// Collect saved targets' own alerts in the background (requires node mTLS)
     #[arg(long)]
     observe_target_alerts: bool,
     /// Optional node-local egress backend; built-in preset values are not CLI settings.
@@ -154,7 +200,8 @@ pub(super) fn run(args: Args) -> io::Result<()> {
     // Recovery state is an offline startup gate, not a post-initialization
     // check. Retain author through all later runtime/proxy cleanup, before an
     // egress loader can attach programs or any listener can bind.
-    let (author, recovery_key) = startup(&directory)?;
+    let author = Arc::new(super::store::lock(&directory)?);
+    let (overview, recovery_key) = super::store::recovery::startup(&directory)?;
     let (tls, acme, certificate_source, service_tls) = match (
         args.acme
             .prepare(origin.value(), &directory, author.clone())?,
@@ -163,7 +210,7 @@ pub(super) fn run(args: Args) -> io::Result<()> {
     ) {
         (Some(prepared), None, None) => {
             let source = super::certificates::ManagementSource::Acme(prepared.tls());
-            let service_tls = Some(super::proxy::settings::Tls::Acme(prepared.tls()));
+            let service_tls = super::proxy::settings::Tls::Acme(prepared.tls());
             (
                 Acceptor::Acme(prepared.tls()),
                 Some(prepared),
@@ -177,7 +224,7 @@ pub(super) fn run(args: Args) -> io::Result<()> {
                 Acceptor::Manual(TlsAcceptor::from(config)),
                 None,
                 super::certificates::ManagementSource::Manual(identity),
-                Some(super::proxy::settings::Tls::Manual(proxy)),
+                super::proxy::settings::Tls::Manual(proxy),
             )
         }
         _ => {
@@ -218,7 +265,18 @@ pub(super) fn run(args: Args) -> io::Result<()> {
     )?;
     run_prepared(
         async move {
-            let state = initialize(directory, origin, author).await?;
+            let state = tokio::task::spawn_blocking(move || {
+                let policy = super::policy::Coordinator::new(directory.clone(), author)?;
+                Ok::<_, io::Error>(AppState::new(
+                    directory,
+                    origin,
+                    overview,
+                    policy,
+                    dummy_verifier()?,
+                ))
+            })
+            .await
+            .map_err(|_| io::Error::other("management initialization task failed"))??;
             Ok(Prepared {
                 state,
                 bind: args.bind,
@@ -230,7 +288,6 @@ pub(super) fn run(args: Args) -> io::Result<()> {
                 prepared_proxy,
                 profile_config,
                 health_config,
-                health_explicit: args.health_config.is_some(),
                 observe_target_alerts: args.observe_target_alerts,
             })
         },
@@ -242,17 +299,16 @@ pub(super) fn run(args: Args) -> io::Result<()> {
 /// supervisor. Construction alone neither binds a listener nor activates policy.
 /// Kernel attachment and privilege reduction must precede the runtime below.
 struct Prepared {
-    state: Arc<AppState>,
+    state: AppState,
     bind: SocketAddr,
     tls: Acceptor,
     acme: Option<super::acme::Prepared>,
     certificate_source: super::certificates::ManagementSource,
-    service_tls: Option<super::proxy::settings::Tls>,
+    service_tls: super::proxy::settings::Tls,
     node: Option<super::node::Config>,
     prepared_proxy: Option<super::proxy::Prepared>,
     profile_config: crate::ebpf::Config,
     health_config: super::health::Config,
-    health_explicit: bool,
     observe_target_alerts: bool,
 }
 
@@ -281,31 +337,20 @@ fn run_prepared(
         signals.spawn(stop);
         let Prepared {
             mut state, bind, tls, acme, certificate_source, service_tls, node, prepared_proxy,
-            profile_config, health_config, health_explicit, observe_target_alerts,
+            profile_config, health_config, observe_target_alerts,
         } = tokio::select! {
             prepared = prepare => prepared?,
             signal = signals.join_next() => return signal_result(signal),
         };
-        let directory = state.directory.clone();
-        let web_service=prepared_proxy.is_none() && service_tls.is_some() && state.schema_version>=27;
+        let policy = state.policy.clone();
         let node_listener = if let Some(config) = node {
-            if let Some(policy) = &state.policy {
-                policy.read(super::store::list_peers).await?;
-            } else {
-                let database = directory.clone();
-                tokio::task::spawn_blocking(move || super::store::list_peers(&database))
-                    .await
-                    .map_err(|_| io::Error::other("node database validation task failed"))??;
-            }
+            policy.read(super::store::list_peers).await?;
             let listener = TcpListener::bind(config.bind).await?;
             Some((listener, config))
         } else {
             None
         };
-        let node_directory = directory.clone();
-        Arc::get_mut(&mut state)
-            .ok_or_else(|| io::Error::other("management state was shared before initialization"))?
-            .acme = acme.as_ref().map(super::acme::Prepared::status);
+        state.acme = acme.as_ref().map(super::acme::Prepared::status);
         let certificates = super::certificates::Handle::new(
             state.node.node_id.clone(),
             certificate_source,
@@ -314,31 +359,18 @@ fn run_prepared(
             prepared_proxy.as_ref().map(super::proxy::Prepared::certificate_handle)
                 .unwrap_or_default(),
         )?;
-        Arc::get_mut(&mut state)
-            .ok_or_else(|| io::Error::other("management state was shared before initialization"))?
-            .certificates = Some(certificates);
-        if let Some(policy) = state.policy.as_ref() {
-            policy.configure_presets(profile_config.clone())?;
-            if let Some(prepared) = prepared_proxy.as_ref() {
-                policy.configure_endpoints(prepared.endpoints().to_vec())?;
-            }
-            if !web_service { policy.configure_endpoint_settings(&state.node.node_id).await?; }
+        policy.configure_presets(profile_config.clone())?;
+        if let Some(prepared) = prepared_proxy.as_ref() {
+            policy.configure_endpoints(&state.node.node_id, prepared.endpoints()).await?;
         }
-        let controller = match (state.policy.as_ref(), node_listener.as_ref()) {
-            (Some(policy), Some((_, config))) if state.schema_version >= 10 => {
-                let (controller, runner) = super::controller::Service::new(
-                    policy.clone(), config.client_tls.clone(), state.node.node_id.clone());
-                Arc::get_mut(&mut state)
-                    .ok_or_else(|| io::Error::other("management state was shared before initialization"))?
-                    .controller = Some(controller);
-                Some(runner)
-            }
-            _ => None,
-        };
+        if let Some((_, config)) = node_listener.as_ref() {
+            state.controller = Some(super::controller::Service::new(
+                policy.clone(), config.client_tls.clone(), state.node.node_id.clone()));
+        }
         let observations = if observe_target_alerts {
-            if state.schema_version < 22 || state.controller.is_none() {
+            if state.controller.is_none() {
                 return Err(io::Error::new(io::ErrorKind::InvalidInput,
-                    "background target alerts require schema22 and a configured node mTLS listener; migrate explicitly before enabling"));
+                    "background target alerts require a configured node mTLS listener"));
             }
             Some(super::observations::Handle::default())
         } else { None };
@@ -349,55 +381,29 @@ fn run_prepared(
                 None,
                 Some(true),
             ));
-        let health = if let Some(policy) = state.policy.as_ref() {
-            let (handle, runner) = super::health::new(policy.clone(), health_connector, health_config)?;
-            Arc::get_mut(&mut state)
-                .ok_or_else(|| io::Error::other("management state was shared before initialization"))?
-                .health = Some(handle);
-            Some(runner)
-        } else {
-            if health_explicit {
-                return Err(io::Error::new(io::ErrorKind::InvalidData,
-                    "health observation requires an explicit management schema migration"));
-            }
-            None
-        };
-        let traffic = if let Some(policy) = state.policy.as_ref() {
-            let (handle, runner) = super::traffic::new(policy.clone()).await?;
-            Arc::get_mut(&mut state)
-                .ok_or_else(|| io::Error::other("management state was shared before initialization"))?
-                .traffic = Some(handle);
-            Some(runner)
-        } else {
-            None
-        };
+        let (health_handle, health) = super::health::new(policy.clone(), health_connector, health_config)?;
+        let (traffic_handle, traffic) = super::traffic::new(policy.clone()).await?;
+        state.health = Some(health_handle);
+        state.traffic = Some(traffic_handle.clone());
         let listener = TcpListener::bind(bind).await?;
-        if web_service {
-            let policy=state.policy.clone().ok_or_else(||io::Error::other("managed service policy is missing"))?;
-            let traffic=state.traffic.clone().ok_or_else(||io::Error::other("managed service traffic is missing"))?;
-            let tls=service_tls.ok_or_else(||io::Error::other("managed service TLS is missing"))?;
+        if prepared_proxy.is_none() {
             let mut ports=vec![listener.local_addr()?.port()];
             if let Some((listener,_))=node_listener.as_ref() { ports.push(listener.local_addr()?.port()); }
             if let Some((bind,_))=acme.as_ref().and_then(super::acme::Prepared::http) { ports.push(bind.port()); }
-            let managed=super::proxy::service::Managed::new(policy.clone(),traffic,tls,profile_config,state.node.node_id.clone(),ports)?;
-            let owner=super::proxy::service::Service::managed(managed,state._author.clone().ok_or_else(||io::Error::other("management author guard is missing"))?)?;
+            let managed=super::proxy::service::Managed::new(policy.clone(),traffic_handle.clone(),service_tls,profile_config,state.node.node_id.clone(),ports);
+            let owner=super::proxy::service::Service::managed(managed,policy.author.clone())?;
             let control=owner.control();
             managed_proxy=Some(owner);
             policy.configure_service(state.node.node_id.clone(),control.clone())?;
-            state.certificates.as_ref().ok_or_else(||io::Error::other("certificate inventory is missing"))?.configure_service(control)?;
+            certificates.configure_service(control)?;
         }
-        let remote_traffic = state.policy.as_ref().zip(state.controller.as_ref()).map(|(policy, controller)| {
-            let runner = super::remote_traffic::Runner::new(policy.clone(), controller.clone());
-            match observations.as_ref() {
-                Some(observations) => runner.with_observations(observations.clone()),
-                None => runner,
-            }
+        state.certificates = Some(certificates);
+        let remote_traffic = state.controller.as_ref().map(|controller| {
+            super::remote_traffic::Runner::new(
+                policy.clone(), controller.clone(), observations.clone(),
+            )
         });
-        // Alert facts include versioned endpoint/outbox and traffic metadata.
-        // Old databases remain readable through their existing APIs; alerts do
-        // not implicitly migrate them or mislabel missing tables as incidents.
-        let alerts = if let Some(policy) = state.policy.as_ref().filter(|_| state.schema_version >= 17) {
-            let (handle, mut runner) = super::alerts::new(
+        let (alert_handle, mut alerts) = super::alerts::new(
                 policy.clone(),
                 state.node.node_id.clone(),
                 state.health.clone(),
@@ -407,19 +413,12 @@ fn run_prepared(
                 state.acme.clone(),
                 state.certificates.clone(),
             )?;
-            if state.schema_version >= 21 {
-                runner.enable_history();
-            }
-            if let Some(observations) = observations {
-                runner.enable_remote_observation(observations);
-            }
-            Arc::get_mut(&mut state)
-                .ok_or_else(|| io::Error::other("management state was shared before initialization"))?
-                .alerts = Some(handle);
-            Some(runner)
-        } else {
-            None
-        };
+        if let Some(observations) = observations {
+            alerts.enable_remote_observation(observations);
+        }
+        state.alerts = Some(alert_handle);
+        // Complete startup assembly before any listener shares API state.
+        let state = Arc::new(state);
         state_owner = Some(state.clone());
         // All validation listeners must be ready before the runner can ask the
         // CA to validate. Bind failure cannot leave a detached issuance task.
@@ -429,12 +428,8 @@ fn run_prepared(
             None
         };
         if let Some(prepared) = prepared_proxy {
-            let policy = state.policy.as_ref().ok_or_else(|| io::Error::new(
-                io::ErrorKind::InvalidData, "managed proxy requires an explicit management schema migration"))?;
-            let author = state._author.clone().ok_or_else(|| io::Error::other("management author guard is missing"))?;
-            state.traffic.as_ref().ok_or_else(|| io::Error::other("traffic collector is missing"))?
-                .begin().await?;
-            running_proxy = Some(super::proxy::start(prepared, policy.reader(), author)?);
+            traffic_handle.begin().await?;
+            running_proxy = Some(super::proxy::start(prepared, policy.reader(), policy.author.clone())?);
             if let Some(proxy) = running_proxy.as_mut() {
                 tokio::select! {
                     ready = timeout(Duration::from_secs(15), proxy.ready()) => ready
@@ -450,37 +445,21 @@ fn run_prepared(
                 ready=owner.ready()=>ready?,
                 signal=signals.join_next()=>return signal_result(signal),
             }
-            let control=owner.control();
-            tokio::select! {
-                ready=control.restore()=>{ ready?; },
-                signal=signals.join_next()=>return signal_result(signal),
-            }
         }
         tracing::info!(address = %listener.local_addr()?, "management HTTPS API listening");
         let shutdown = CancellationToken::new();
         let mut listeners = JoinSet::new();
-        if let Some(control)=state.policy.as_ref().and_then(|p|p.service()).cloned() {
+        if let Some(control)=policy.service().cloned() {
             let token=shutdown.clone();
             listeners.spawn(async move{control.monitor(token).await});
-        }
-        if let Some(controller) = controller {
-            listeners.spawn(controller.run(shutdown.clone()));
         }
         if let Some(remote_traffic) = remote_traffic {
             listeners.spawn(remote_traffic.run(shutdown.clone()));
         }
-        if let Some(health) = health {
-            listeners.spawn(health.run(shutdown.clone()));
-        }
-        if let Some(traffic) = traffic {
-            listeners.spawn(traffic.run(shutdown.clone()));
-        }
-        if let Some(alerts) = alerts {
-            listeners.spawn(alerts.run(shutdown.clone()));
-        }
-        if state.schema_version >= 23 && let Some(policy) = state.policy.as_ref() {
-            listeners.spawn(super::notifications::run(policy.clone(), shutdown.clone()));
-        }
+        listeners.spawn(health.run(shutdown.clone()));
+        listeners.spawn(traffic.run(shutdown.clone()));
+        listeners.spawn(alerts.run(shutdown.clone()));
+        listeners.spawn(super::notifications::run(policy.clone(), shutdown.clone()));
         if let Some((listener, http)) = acme_http {
             tracing::info!(address = %listener.local_addr()?, "ACME challenge-only HTTP listener ready");
             listeners.spawn(http.serve(listener, shutdown.clone()));
@@ -499,7 +478,7 @@ fn run_prepared(
             listeners.spawn(super::node::serve(
                 listener,
                 config,
-                node_directory,
+                state.directory.clone(),
                 shutdown.clone(),
                 state.policy.clone(),
                 state.health.clone(),
@@ -512,7 +491,7 @@ fn run_prepared(
             if let Some(proxy) = running_proxy.as_mut() {
                 let lifecycle = proxy.lifecycle();
                 supervise_proxy(
-                    proxy.finished(), signal, lifecycle, state.policy.as_ref(), &mut driver_error,
+                    proxy.finished(), signal, lifecycle, &policy, &mut driver_error,
                 ).await
             } else {
                 signal.await
@@ -601,6 +580,8 @@ pub(super) struct PublicOrigin {
 }
 
 impl PublicOrigin {
+    pub(super) const MAX_BYTES: usize = 300;
+
     pub(super) fn parse(value: &str) -> io::Result<Self> {
         let invalid = || {
             io::Error::new(
@@ -611,7 +592,7 @@ impl PublicOrigin {
         // Match the browser's WHATWG URL parser, rather than treating spellings
         // such as 127.1, hexadecimal IPv4 or Unicode DNS as canonical origins.
         let url = url::Url::parse(value).map_err(|_| invalid())?;
-        if value.len() > 300
+        if value.len() > Self::MAX_BYTES
             || url.scheme() != "https"
             || url.host().is_none()
             || url.port() == Some(0)
@@ -638,29 +619,52 @@ impl PublicOrigin {
 /// Shared API state contains no proxy connector and cannot forward user traffic.
 struct AppState {
     directory: PathBuf,
-    // Older schemas keep local policy/node services but cannot query the new
-    // target metadata column before an explicit, backed-up migration.
-    schema_version: u32,
     origin: PublicOrigin,
     node: NodeView,
     dummy_phc: String,
     password_work: Arc<Semaphore>,
     security: Mutex<SecurityState>,
-    policy: Option<Arc<super::policy::Coordinator>>,
+    policy: Arc<super::policy::Coordinator>,
     controller: Option<Arc<super::controller::Service>>,
     health: Option<super::health::Handle>,
     traffic: Option<super::traffic::Handle>,
     alerts: Option<super::alerts::Handle>,
     acme: Option<super::acme::Handle>,
     certificates: Option<super::certificates::Handle>,
-    // Normal initialization always holds an author guard. In-memory router
-    // fixtures intentionally omit filesystem ownership and the policy service.
-    _author: Option<Arc<super::store::Guard>>,
 }
 
 impl AppState {
-    /// A poisoned security lock is a failed request, never an unauthenticated
-    /// fallback or an excuse to discard existing rate/session state.
+    fn new(
+        directory: PathBuf,
+        origin: PublicOrigin,
+        overview: super::store::Overview,
+        policy: Arc<super::policy::Coordinator>,
+        dummy_phc: String,
+    ) -> Self {
+        Self {
+            directory,
+            origin,
+            node: NodeView {
+                node_id: overview.node_id,
+                name: overview.name,
+                version: env!("CARGO_PKG_VERSION"),
+                os: std::env::consts::OS,
+                arch: std::env::consts::ARCH,
+                capabilities: [Capability::LocalAdministration],
+            },
+            dummy_phc,
+            password_work: Arc::new(Semaphore::new(2)),
+            security: Mutex::new(SecurityState::new(Instant::now())),
+            policy,
+            controller: None,
+            health: None,
+            traffic: None,
+            alerts: None,
+            acme: None,
+            certificates: None,
+        }
+    }
+
     fn security(&self) -> Result<MutexGuard<'_, SecurityState>, ApiError> {
         self.security.lock().map_err(|_| ApiError::internal())
     }
@@ -671,21 +675,34 @@ impl AppState {
 #[derive(Clone, Copy)]
 struct PeerIp(IpAddr);
 
-/// Only facts available to this management process are advertised. CPU, proxy
-/// state, throughput and IP health remain absent until real collectors exist.
-#[derive(Serialize)]
-struct NodeView {
-    node_id: String,
-    name: String,
-    version: &'static str,
-    os: &'static str,
-    arch: &'static str,
-    capabilities: [&'static str; 1],
+#[derive(Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "snake_case")]
+enum Capability {
+    LocalAdministration,
 }
 
-#[derive(Clone, Serialize)]
+/// Only facts available to this management process are advertised. CPU, proxy
+/// state, throughput and IP health remain absent until real collectors exist.
+#[derive(Serialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
+struct NodeView {
+    node_id: NodeId,
+    name: Name,
+    #[schema(min_length = 1)]
+    version: &'static str,
+    #[schema(min_length = 1)]
+    os: &'static str,
+    #[schema(min_length = 1)]
+    arch: &'static str,
+    #[schema(min_items = 1, max_items = 1)]
+    capabilities: [Capability; 1],
+}
+
+#[derive(Clone, Serialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
 struct AdministratorView {
-    id: String,
+    id: AdminId,
+    #[schema(schema_with = contract::administrator)]
     username: String,
 }
 
@@ -698,10 +715,13 @@ struct Session {
     expires_at: u64,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
 struct SessionView {
     administrator: AdministratorView,
+    #[schema(pattern = "^[A-Za-z0-9_-]{43}$", min_length = 43, max_length = 43, read_only, extensions(("x-vproxy-sensitive" = json!(true))))]
     csrf_token: String,
+    #[schema(minimum = 0, maximum = 9_007_199_254_740_991u64)]
     expires_at: u64,
 }
 
@@ -871,16 +891,96 @@ impl ApiError {
     }
 }
 
+/// Both transports report the same business rejection. Authentication errors
+/// and failures of the controller's connection to a target stay at their boundary.
+pub(super) fn policy_error(error: io::Error) -> ApiError {
+    use super::{drain, policy, proxy, store, user_search};
+    use io::ErrorKind;
+
+    if let Some(cause) = error.get_ref() {
+        if let Some(secret) = cause.downcast_ref::<store::secrets::Error>() {
+            use store::secrets::Error;
+            let (status, code) = match secret {
+                Error::NotSaved => (StatusCode::CONFLICT, "credential_secret_not_saved"),
+                Error::Changed => (StatusCode::CONFLICT, "credential_secret_changed"),
+                Error::KeyUnavailable => (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "credential_secret_key_unavailable",
+                ),
+                Error::Invalid => (StatusCode::SERVICE_UNAVAILABLE, "credential_secret_invalid"),
+            };
+            return ApiError::new(status, code);
+        }
+        if let Some(search) = cause.downcast_ref::<user_search::Error>() {
+            let status = match search {
+                user_search::Error::Changed => StatusCode::CONFLICT,
+                _ => StatusCode::BAD_REQUEST,
+            };
+            return ApiError::new(status, search.code());
+        }
+        if let Some(endpoint) = cause.downcast_ref::<store::endpoints::Error>() {
+            let status = match endpoint {
+                store::endpoints::Error::InvalidEndpoint => StatusCode::BAD_REQUEST,
+                _ => StatusCode::CONFLICT,
+            };
+            return ApiError::new(status, endpoint.code());
+        }
+        if let Some(runtime) = cause.downcast_ref::<proxy::Error>() {
+            let code = match runtime {
+                proxy::Error::RuntimeChanged => "proxy_runtime_changed",
+                proxy::Error::AlreadyDraining => "proxy_already_draining",
+                proxy::Error::Stopping => "proxy_runtime_stopping",
+            };
+            return ApiError::new(StatusCode::CONFLICT, code);
+        }
+        if let Some(drain) = cause.downcast_ref::<drain::Error>() {
+            return ApiError::new(StatusCode::CONFLICT, drain.code());
+        }
+        if let Some(control) = cause.downcast_ref::<store::ControlError>() {
+            let status = match control {
+                store::ControlError::PeerNotAuthorized => StatusCode::FORBIDDEN,
+                _ => StatusCode::CONFLICT,
+            };
+            return ApiError::new(status, control.code());
+        }
+        if let Some(policy) = cause.downcast_ref::<policy::Error>() {
+            return ApiError::new(StatusCode::SERVICE_UNAVAILABLE, policy.code());
+        }
+    }
+    match error.kind() {
+        ErrorKind::InvalidInput => ApiError::new(StatusCode::BAD_REQUEST, "invalid_policy"),
+        ErrorKind::NotFound => ApiError::new(StatusCode::NOT_FOUND, "resource_not_found"),
+        ErrorKind::AlreadyExists => ApiError::new(StatusCode::CONFLICT, "policy_conflict"),
+        ErrorKind::PermissionDenied => ApiError::new(StatusCode::FORBIDDEN, "policy_denied"),
+        ErrorKind::WouldBlock => ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "policy_busy"),
+        _ => ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "policy_unavailable"),
+    }
+}
+
+#[derive(Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
+struct ErrorDetail<'a> {
+    #[schema(pattern = "^[a-z][a-z0-9_]*$")]
+    code: &'a str,
+}
+
+#[derive(Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
+#[schema(as = ApiError)]
+struct ErrorBody<'a> {
+    #[serde(borrow)]
+    #[schema(inline)]
+    error: ErrorDetail<'a>,
+}
+
+pub(super) fn error_code(bytes: &[u8]) -> Option<&str> {
+    serde_json::from_slice::<ErrorBody<'_>>(bytes)
+        .ok()
+        .map(|body| body.error.code)
+}
+
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        #[derive(Serialize)]
-        struct ErrorDetail {
-            code: &'static str,
-        }
-        #[derive(Serialize)]
-        struct ErrorBody {
-            error: ErrorDetail,
-        }
         let mut response = (
             self.status,
             Json(ErrorBody {
@@ -903,43 +1003,6 @@ impl IntoResponse for ApiError {
     }
 }
 
-/// Read existing metadata and create a fresh, same-cost unknown-user verifier
-/// before binding a socket. Neither startup nor login creates missing DB state.
-/// The caller supplies its already-held author; cancellation leaves any blocking
-/// initializer owning that guard until its actual work finishes.
-async fn initialize(
-    directory: PathBuf,
-    origin: PublicOrigin,
-    author: Arc<super::store::Guard>,
-) -> io::Result<Arc<AppState>> {
-    let database_directory = directory.clone();
-    let (overview, dummy_phc, author, policy) = tokio::task::spawn_blocking(move || {
-        author.ensure(&database_directory)?;
-        // Reusable initialization must not bypass the ordinary Source/recovery
-        // gate merely because the outer CLI already checked before binding.
-        super::store::recovery::startup(&database_directory)?;
-        let overview = super::store::inspect(&database_directory)?;
-        let policy = if overview.schema_version >= 9 {
-            Some(super::policy::Coordinator::new(
-                database_directory.clone(),
-                super::store::load_policy(&database_directory)?,
-                author.clone(),
-            )?)
-        } else {
-            None
-        };
-        let dummy_phc = dummy_verifier()?;
-        Ok::<_, io::Error>((overview, dummy_phc, author, policy))
-    })
-    .await
-    .map_err(|_| io::Error::other("management initialization task failed"))??;
-    Ok(initialized_state(
-        directory, origin, overview, dummy_phc, author, policy,
-    ))
-}
-
-/// Native and registered startup use the same fresh unknown-user verifier cost.
-/// Run only in owned startup blocking work; no plaintext survives this function.
 fn dummy_verifier() -> io::Result<String> {
     let mut secret = Zeroizing::new([0u8; 32]);
     getrandom::fill(&mut *secret).map_err(|_| io::Error::other("random source failed"))?;
@@ -949,72 +1012,82 @@ fn dummy_verifier() -> io::Result<String> {
         .map_err(|_| io::Error::other("failed to prepare password verifier"))
 }
 
-/// Construct only process-local state from already-checked metadata and owners.
-/// Neither this helper nor a verifier grants Source startup/activation authority.
-fn initialized_state(
-    directory: PathBuf,
-    origin: PublicOrigin,
-    overview: super::store::Overview,
-    dummy_phc: String,
-    author: Arc<super::store::Guard>,
-    policy: Option<Arc<super::policy::Coordinator>>,
-) -> Arc<AppState> {
-    Arc::new(AppState {
-        directory,
-        schema_version: overview.schema_version,
-        origin,
-        node: NodeView {
-            node_id: overview.node_id,
-            name: overview.name,
-            version: env!("CARGO_PKG_VERSION"),
-            os: std::env::consts::OS,
-            arch: std::env::consts::ARCH,
-            capabilities: ["local_administration"],
-        },
-        dummy_phc,
-        password_work: Arc::new(Semaphore::new(2)),
-        security: Mutex::new(SecurityState::new(Instant::now())),
-        policy,
-        controller: None,
-        health: None,
-        traffic: None,
-        alerts: None,
-        acme: None,
-        certificates: None,
-        _author: Some(author),
-    })
+/// All protected management routes pass through this layer before the
+/// nested proxy router strips its prefix. Bearer grants require the full URI.
+async fn authenticated(
+    State(state): State<Arc<AppState>>,
+    mut request: Request,
+    next: Next,
+) -> Result<Response, ApiError> {
+    if let Some(key) = automation::credential(request.headers())? {
+        // The route guard limits machine keys to local resources. Only a
+        // verified browser session below supplies the administrator extension.
+        request.extensions_mut().insert(key);
+        return Ok(next.run(request).await);
+    }
+    let accepts_bearer = automation::enabled(request.method(), request.uri());
+    let challenge = |error| {
+        if accepts_bearer {
+            automation::authentication_required()
+        } else {
+            error
+        }
+    };
+    let token = session_cookie(request.headers())
+        .map_err(challenge)?
+        .ok_or_else(|| challenge(ApiError::authentication_required()))?;
+    let administrator = {
+        let mut security = state.security()?;
+        let session = security.session(token, Instant::now()).map_err(challenge)?;
+        if !matches!(*request.method(), Method::GET | Method::HEAD) {
+            let csrf = single_header(
+                request.headers(),
+                header::HeaderName::from_static("x-csrf-token"),
+            )?
+            .ok_or_else(|| ApiError::new(StatusCode::FORBIDDEN, "invalid_csrf"))?;
+            if !bool::from(session.csrf_token.as_bytes().ct_eq(csrf.as_bytes())) {
+                return Err(ApiError::new(StatusCode::FORBIDDEN, "invalid_csrf"));
+            }
+        }
+        session.administrator.id.clone()
+    };
+    request.extensions_mut().insert(administrator);
+    Ok(next.run(request).await)
 }
 
-/// Acquire the process lifetime gate before inspecting recovery readiness.
-/// No egress program, TLS identity, runtime or listener is created on rejection.
-fn startup(directory: &Path) -> io::Result<(Arc<super::store::Guard>, Option<[u8; 32]>)> {
-    let author = Arc::new(super::store::lock(directory)?);
-    let key = super::store::recovery::startup(directory)?;
-    Ok((author, key))
+struct ResourcePath<T>(T);
+
+impl<S: Send + Sync, T: DeserializeOwned + Send> FromRequestParts<S> for ResourcePath<T> {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(
+        parts: &mut http::request::Parts,
+        state: &S,
+    ) -> Result<Self, ApiError> {
+        let axum::extract::Path(id) = axum::extract::Path::<T>::from_request_parts(parts, state)
+            .await
+            .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "invalid_resource_id"))?;
+        Ok(Self(id))
+    }
+}
+
+pub(super) struct NoQuery;
+
+impl<S: Sync> FromRequestParts<S> for NoQuery {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut http::request::Parts, _: &S) -> Result<Self, ApiError> {
+        no_query(&parts.uri)?;
+        Ok(Self)
+    }
 }
 
 fn router(state: Arc<AppState>) -> Router {
-    Router::new()
-        .route("/api/v1/auth/login", post(login))
-        .route("/api/v1/auth/session", get(current_session))
-        .route("/api/v1/auth/logout", post(logout))
-        .route("/api/v1/auth/password", post(password::change))
-        .route("/api/v1/node", get(node))
-        .merge(alerts::routes(state.clone()))
-        .merge(notifications::routes(state.clone()))
-        .merge(acme::routes(state.clone()))
-        .merge(certificates::routes(state.clone()))
-        .merge(maintenance::routes(state.clone()))
-        .merge(runtime::routes(state.clone()))
-        .merge(service::routes(state.clone()))
-        .merge(users::routes(state.clone()))
-        .merge(endpoints::routes(state.clone()))
-        .merge(routing::routes(state.clone()))
-        .merge(presets::routes(state.clone()))
-        .merge(health::routes(state.clone()))
-        .merge(traffic::routes(state.clone()))
-        .merge(remote_traffic::routes(state.clone()))
-        .merge(targets::routes(state.clone()))
+    let protected =
+        definition().route_layer(middleware::from_fn_with_state(state.clone(), authenticated));
+
+    Router::from(sessions())
+        .merge(protected)
         .fallback(not_found)
         .method_not_allowed_fallback(|| async {
             ApiError::new(StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed")
@@ -1049,7 +1122,7 @@ fn validate_request(
 ) -> Result<(), ApiError> {
     validate_target(headers, uri, origin)?;
     automation::validate_request(headers, method, uri)?;
-    let bearer = headers.contains_key(header::AUTHORIZATION) && automation::enabled(method, uri);
+    let bearer = headers.contains_key(header::AUTHORIZATION);
     let mutation = !matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS);
     let supplied_origin = if bearer || mutation {
         single_header(headers, header::ORIGIN)?
@@ -1063,15 +1136,26 @@ fn validate_request(
         if !bearer && supplied_origin != Some(origin.value()) {
             return Err(ApiError::new(StatusCode::FORBIDDEN, "invalid_origin"));
         }
-        let content_type =
-            single_header(headers, header::CONTENT_TYPE)?.and_then(|value| value.split(';').next());
-        if !content_type.is_some_and(|value| value.trim().eq_ignore_ascii_case("application/json"))
-        {
-            return Err(ApiError::new(
-                StatusCode::UNSUPPORTED_MEDIA_TYPE,
-                "json_required",
-            ));
-        }
+        require_json(headers)?;
+    }
+    Ok(())
+}
+
+pub(super) fn require_json(headers: &HeaderMap) -> Result<(), ApiError> {
+    let content_type =
+        single_header(headers, header::CONTENT_TYPE)?.and_then(|value| value.split(';').next());
+    if !content_type.is_some_and(|value| value.trim().eq_ignore_ascii_case("application/json")) {
+        return Err(ApiError::new(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "json_required",
+        ));
+    }
+    Ok(())
+}
+
+fn no_query(uri: &Uri) -> Result<(), ApiError> {
+    if uri.query().is_some() {
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, "invalid_query"));
     }
     Ok(())
 }
@@ -1151,7 +1235,7 @@ async fn guard(State(state): State<Arc<AppState>>, request: Request, next: Next)
         },
     };
     for (name, value) in [
-        (header::CACHE_CONTROL, "no-store"),
+        (header::CACHE_CONTROL, CACHE_POLICY),
         (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
         (header::X_FRAME_OPTIONS, "DENY"),
         (header::REFERRER_POLICY, "no-referrer"),
@@ -1168,45 +1252,27 @@ async fn guard(State(state): State<Arc<AppState>>, request: Request, next: Next)
     response
 }
 
-/// Consume a bounded JSON object within a body deadline. Body I/O failures are
-/// distinct from size and syntax errors; no rejection exposes parser internals.
-pub(super) async fn json<T: DeserializeOwned>(request: Request) -> Result<T, ApiError> {
-    json_with_limit(request, MAX_JSON_BYTES).await
-}
-
-/// A route may allow a larger bounded wire representation without changing the
-/// decoded field limits or widening every management mutation's body allowance.
-async fn json_with_limit<T: DeserializeOwned>(
-    request: Request,
-    limit: usize,
-) -> Result<T, ApiError> {
-    use std::error::Error as _;
-    let bytes = timeout(JSON_TIMEOUT, to_bytes(request.into_body(), limit))
-        .await
-        .map_err(|_| ApiError::new(StatusCode::REQUEST_TIMEOUT, "body_timeout"))?
-        .map_err(|error| {
-            if error
-                .source()
-                .is_some_and(|source| source.is::<http_body_util::LengthLimitError>())
-            {
-                ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, "body_too_large")
-            } else {
-                ApiError::new(StatusCode::BAD_REQUEST, "invalid_body")
-            }
-        })?;
-    serde_json::from_slice(&bytes)
-        .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "invalid_json"))
-}
-
 /// Input has no Debug/Serialize implementation: passwords must not enter traces
 /// through generic request logging or an accidental response echo.
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 struct LoginInput {
+    #[schema(schema_with = contract::administrator)]
     username: String,
+    #[schema(schema_with = contract::password_input)]
     password: String,
 }
 
+#[utoipa::path(
+    post, path = "/api/v1/auth/login", tag = "Session",
+    summary = "Start an administrator session",
+    description = "Requires an existing local administrator. A valid login replaces the supplied old session if any; no bootstrap or default account exists. Password verification is bounded and rate limited. Session lifetime is eight hours and restart invalidates all sessions. Do not send Authorization or Proxy-Authorization. Store Cookie and csrf_token privately; neither is a proxy credential.",
+    security(),
+    request_body = LoginInput,
+    responses(
+        (status = 200, description = "Authenticated session", body = SessionView, headers(("Set-Cookie" = String, description = "__Host-vproxy-session; Secure; HttpOnly; SameSite=Strict; Path=/; Max-Age=28800"))),
+    )
+)]
 async fn login(
     State(state): State<Arc<AppState>>,
     Extension(PeerIp(address)): Extension<PeerIp>,
@@ -1231,13 +1297,7 @@ async fn login(
     let old_token = session_cookie(request.headers())?.map(str::to_owned);
     let LoginInput { username, password } = json(request).await?;
     let password = Zeroizing::new(password);
-    if username.is_empty()
-        || username.len() > 64
-        || !username
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
-        || password.len() > super::MAX_PASSWORD_BYTES
-        || password.chars().any(char::is_control)
+    if super::validate_administrator(&username).is_err() || !super::valid_password_input(&password)
     {
         return Err(ApiError::new(
             StatusCode::BAD_REQUEST,
@@ -1341,6 +1401,14 @@ fn authenticated_session(headers: &HeaderMap, state: &AppState) -> Result<Sessio
         .map(Session::view)
 }
 
+#[utoipa::path(
+    get, path = "/api/v1/auth/session", tag = "Session",
+    summary = "Read the current administrator session",
+    description = "The cookie must belong to this running process. Missing or expired browser sessions produce 403, not a Basic or Bearer challenge.",
+    responses(
+        (status = 200, description = "Current session", body = SessionView),
+    )
+)]
 async fn current_session(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -1348,7 +1416,15 @@ async fn current_session(
     authenticated_session(&headers, &state).map(Json)
 }
 
-async fn node(
+#[utoipa::path(
+    get, path = "/api/v1/node", tag = "Node",
+    summary = "Read this management process's node identity",
+    description = "The response does not claim a public server IP, egress IP, proxy readiness or current IP health.",
+    responses(
+        (status = 200, description = "Local node metadata", body = NodeView),
+    )
+)]
+async fn local_node(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
@@ -1356,10 +1432,19 @@ async fn node(
     Ok(Json(&state.node).into_response())
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
+#[schema(as = Empty)]
 struct EmptyInput {}
 
+#[utoipa::path(
+    post, path = "/api/v1/auth/logout", tag = "Session",
+    summary = "End the current session",
+    request_body = EmptyInput,
+    responses(
+        (status = 204, description = "Session removed; no response body", headers(("Set-Cookie" = String, description = "Expires this session cookie with Max-Age=0"))),
+    )
+)]
 async fn logout(
     State(state): State<Arc<AppState>>,
     request: Request,
@@ -1463,7 +1548,7 @@ async fn supervise(
     shutdown: CancellationToken,
     signal: impl std::future::Future<Output = io::Result<()>>,
     proxy: Option<crate::server::Handle>,
-    policy: Option<Arc<super::policy::Coordinator>>,
+    policy: Arc<super::policy::Coordinator>,
 ) -> io::Result<()> {
     let stop = Shutdown {
         management: shutdown,
@@ -1510,7 +1595,7 @@ async fn supervise_proxy(
     completion: impl std::future::Future<Output = io::Result<()>>,
     signal: impl std::future::Future<Output = io::Result<()>>,
     lifecycle: super::proxy::Lifecycle,
-    policy: Option<&Arc<super::policy::Coordinator>>,
+    policy: &super::policy::Coordinator,
     driver_error: &mut Option<io::Error>,
 ) -> io::Result<()> {
     tokio::pin!(signal);
@@ -1519,9 +1604,7 @@ async fn supervise_proxy(
         result = signal.as_mut() => return result,
         result = completion => result,
     };
-    if let Some(policy) = policy {
-        policy.deactivate();
-    }
+    policy.deactivate();
     let planned = match lifecycle.complete(&result) {
         Ok(planned) => planned,
         Err(error) => {
@@ -1545,16 +1628,14 @@ async fn supervise_proxy(
 struct Shutdown {
     management: CancellationToken,
     proxy: Option<crate::server::Handle>,
-    policy: Option<Arc<super::policy::Coordinator>>,
+    policy: Arc<super::policy::Coordinator>,
 }
 
 impl Shutdown {
     fn cancel(&self) {
-        if let Some(policy) = &self.policy {
-            policy.deactivate();
-            if let Some(service) = policy.service() {
-                service.shutdown();
-            }
+        self.policy.deactivate();
+        if let Some(service) = self.policy.service() {
+            service.shutdown();
         }
         if let Some(proxy) = &self.proxy {
             proxy.request_graceful_shutdown();
@@ -1592,35 +1673,24 @@ pub(super) fn retryable_accept_error(error: &io::Error) -> bool {
     ) {
         return true;
     }
-    let Some(code) = error.raw_os_error() else {
-        return false;
-    };
-    #[cfg(unix)]
-    if [libc::EMFILE, libc::ENFILE, libc::ENOBUFS, libc::ENOMEM].contains(&code) {
-        return true;
+    match error.raw_os_error() {
+        #[cfg(unix)]
+        Some(libc::EMFILE | libc::ENFILE | libc::ENOBUFS | libc::ENOMEM) => true,
+        #[cfg(target_os = "linux")]
+        Some(
+            libc::ENETDOWN
+            | libc::EPROTO
+            | libc::ENOPROTOOPT
+            | libc::EHOSTDOWN
+            | libc::ENONET
+            | libc::EHOSTUNREACH
+            | libc::EOPNOTSUPP
+            | libc::ENETUNREACH,
+        ) => true,
+        #[cfg(windows)]
+        Some(10024 | 10050 | 10051 | 10052 | 10055 | 10064 | 10065) => true,
+        _ => false,
     }
-    #[cfg(target_os = "linux")]
-    if [
-        libc::ENETDOWN,
-        libc::EPROTO,
-        libc::ENOPROTOOPT,
-        libc::EHOSTDOWN,
-        libc::ENONET,
-        libc::EHOSTUNREACH,
-        libc::EOPNOTSUPP,
-        libc::ENETUNREACH,
-    ]
-    .contains(&code)
-    {
-        return true;
-    }
-    #[cfg(windows)]
-    if [10024, 10050, 10051, 10052, 10055, 10064, 10065].contains(&code) {
-        return true;
-    }
-    #[cfg(not(any(unix, windows)))]
-    let _ = code;
-    false
 }
 
 /// Both modes produce the same authenticated HTTP transport. A challenge-only
@@ -1701,37 +1771,10 @@ mod tests {
     use http_body_util::BodyExt as _;
     use hyper::service::Service as _;
 
-    pub(super) fn state() -> Arc<AppState> {
-        Arc::new(AppState {
-            schema_version: 10,
-            controller: None,
-            health: None,
-            traffic: None,
-            alerts: None,
-            acme: None,
-            certificates: None,
-            directory: PathBuf::new(),
-            origin: PublicOrigin::parse("https://localhost:8443").unwrap(),
-            node: NodeView {
-                node_id: "node-fixture".into(),
-                name: "Local".into(),
-                version: "test",
-                os: "test",
-                arch: "test",
-                capabilities: ["local_administration"],
-            },
-            dummy_phc: String::new(),
-            password_work: Arc::new(Semaphore::new(2)),
-            security: Mutex::new(SecurityState::new(Instant::now())),
-            policy: None,
-            _author: None,
-        })
-    }
-
     pub(super) fn fixture_session(now: Instant) -> Session {
         Session {
             administrator: AdministratorView {
-                id: "admin-fixture".into(),
+                id: AdminId::from_bytes([1; 16]),
                 username: "admin".into(),
             },
             csrf_token: "c".repeat(43),
@@ -1751,48 +1794,52 @@ mod tests {
             .unwrap()
     }
 
-    pub(super) async fn call(state: Arc<AppState>, request: Request) -> Response {
-        let app = router(state).layer(Extension(PeerIp(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST))));
-        TowerToHyperService::new(app).call(request).await.unwrap()
+    pub(super) struct TestApp {
+        pub(super) state: Arc<AppState>,
+        pub(super) cookie: String,
+        service: TowerToHyperService<Router>,
+        _directory: TestDirectory,
+    }
+
+    impl TestApp {
+        pub(super) async fn call(&self, request: Request) -> Response {
+            self.service.call(request).await.unwrap()
+        }
+    }
+
+    async fn assert_error(response: Response, status: StatusCode, code: &str) {
+        assert_eq!(response.status(), status);
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(error_code(&bytes), Some(code));
     }
 
     #[tokio::test]
     async fn absolute_form_uses_target_authority_without_forwarding_or_trusting_host() {
-        let state = state();
+        let app = managed_app();
         for host in ["other.example:443", "OTHER.example", ""] {
             let mut req = request(Method::GET, "https://localhost:8443/api/v1/node", "");
             req.headers_mut()
                 .insert(header::HOST, host.parse().unwrap());
-            let response = call(state.clone(), req).await;
-            assert_eq!(response.status(), StatusCode::FORBIDDEN);
-            let bytes = response.into_body().collect().await.unwrap().to_bytes();
-            assert_eq!(
-                serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["error"]["code"],
-                "authentication_required"
-            );
+            let response = app.call(req).await;
+            assert_error(response, StatusCode::FORBIDDEN, "authentication_required").await;
         }
         for target in [
             "https://other.example/api/v1/auth/login",
             "http://localhost:8443/api/v1/auth/login",
         ] {
-            let response = call(state.clone(), request(Method::POST, target, "{}")).await;
-            assert_eq!(response.status(), StatusCode::MISDIRECTED_REQUEST);
-            let bytes = response.into_body().collect().await.unwrap().to_bytes();
-            assert_eq!(
-                serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["error"]["code"],
-                "misdirected_request"
-            );
+            let response = app.call(request(Method::POST, target, "{}")).await;
+            assert_error(
+                response,
+                StatusCode::MISDIRECTED_REQUEST,
+                "misdirected_request",
+            )
+            .await;
         }
-        assert!(state.security().unwrap().address_rates.is_empty());
+        assert!(app.state.security().unwrap().address_rates.is_empty());
         let mut req = request(Method::GET, "/api/v1/node", "");
         req.headers_mut().insert(header::HOST, "".parse().unwrap());
-        let response = call(state, req).await;
-        assert_eq!(response.status(), StatusCode::FORBIDDEN);
-        let bytes = response.into_body().collect().await.unwrap().to_bytes();
-        assert_eq!(
-            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["error"]["code"],
-            "invalid_host"
-        );
+        let response = app.call(req).await;
+        assert_error(response, StatusCode::FORBIDDEN, "invalid_host").await;
     }
 
     #[test]
@@ -1814,76 +1861,78 @@ mod tests {
 
     #[tokio::test]
     async fn protected_routes_logout_and_csrf_use_server_session_state() {
-        let (_directory, state, cookie) = managed_state();
+        let app = managed_app();
         for path in [
             "/api/v1/node",
-            "/api/v1/tls/acme",
-            "/api/v1/tls/status",
             "/api/v1/proxy/addresses",
-            "/api/v1/targets",
-            "/api/v1/targets/AAAAAAAAAAAAAAAAAAAAAA/egress-alerts",
-            "/api/v1/targets/AAAAAAAAAAAAAAAAAAAAAA/operations-alerts",
-            "/api/v1/targets/AAAAAAAAAAAAAAAAAAAAAA/commands/history",
             "/api/v1/targets/AAAAAAAAAAAAAAAAAAAAAA/proxy/runtime",
-            "/api/v1/targets/AAAAAAAAAAAAAAAAAAAAAA/proxy/health",
         ] {
             assert_eq!(
-                call(state.clone(), request(Method::GET, path, ""))
-                    .await
-                    .status(),
+                app.call(request(Method::GET, path, "")).await.status(),
                 StatusCode::FORBIDDEN,
                 "{path}",
             );
         }
         for path in [
-            "/api/v1/proxy/users",
             "/api/v1/proxy/user-operations",
-            "/api/v1/proxy/addresses",
-            "/api/v1/targets",
-            "/api/v1/targets/AAAAAAAAAAAAAAAAAAAAAA/commands",
-            "/api/v1/targets/AAAAAAAAAAAAAAAAAAAAAA/routing/commands",
-            "/api/v1/targets/AAAAAAAAAAAAAAAAAAAAAA/command/user-result",
-            "/api/v1/targets/AAAAAAAAAAAAAAAAAAAAAA/proxy/runtime/drain",
+            "/api/v1/targets/AAAAAAAAAAAAAAAAAAAAAA/proxy/changes",
         ] {
             let mut input = request(Method::POST, path, "{}");
             input
                 .headers_mut()
-                .insert(header::COOKIE, cookie.parse().unwrap());
+                .insert(header::COOKIE, app.cookie.parse().unwrap());
             assert_eq!(
-                call(state.clone(), input).await.status(),
+                app.call(input).await.status(),
                 StatusCode::FORBIDDEN,
                 "{path}"
             );
         }
         let mut req = request(Method::GET, "/api/v1/node", "");
         req.headers_mut()
-            .insert(header::COOKIE, cookie.parse().unwrap());
-        let response = call(state.clone(), req).await;
+            .insert(header::COOKIE, app.cookie.parse().unwrap());
+        let response = app.call(req).await;
         assert_eq!(response.status(), StatusCode::OK);
         let body = response.into_body().collect().await.unwrap().to_bytes();
         let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(body["node_id"], "node-fixture");
-        assert!(body.get("cpu").is_none());
-        assert!(body.get("traffic").is_none());
+        assert_eq!(body["node_id"], app.state.node.node_id.as_str());
         for csrf in [None, Some("wrong")] {
             let mut req = request(Method::POST, "/api/v1/auth/logout", "{}");
             req.headers_mut()
-                .insert(header::COOKIE, cookie.parse().unwrap());
+                .insert(header::COOKIE, app.cookie.parse().unwrap());
             if let Some(csrf) = csrf {
                 req.headers_mut()
                     .insert("x-csrf-token", csrf.parse().unwrap());
             }
-            assert_eq!(
-                call(state.clone(), req).await.status(),
-                StatusCode::FORBIDDEN
-            );
+            assert_eq!(app.call(req).await.status(), StatusCode::FORBIDDEN);
         }
-        let mut req = request(Method::POST, "/api/v1/auth/logout", "{}");
-        req.headers_mut()
-            .insert(header::COOKIE, cookie.parse().unwrap());
-        req.headers_mut()
-            .insert("x-csrf-token", "c".repeat(43).parse().unwrap());
-        let response = call(state.clone(), req).await;
+        let authorized = |path: &str, body: &str| {
+            let mut req = request(Method::POST, path, body);
+            req.headers_mut()
+                .insert(header::COOKIE, app.cookie.parse().unwrap());
+            req.headers_mut()
+                .insert("x-csrf-token", "c".repeat(43).parse().unwrap());
+            req
+        };
+        let node = &app.state.node.node_id;
+        let endpoint = |data: serde_json::Value| {
+            serde_json::json!({
+                "expected_node_id": node, "expected_epoch": "1", "expected_revision": "1",
+                "change": {"kind": "endpoint", "data": data}
+            })
+        };
+        let generation = "a".repeat(64);
+        for body in [
+            serde_json::json!([node, "1", "1", {"kind":"admission","data":{"accepting":false}}]),
+            endpoint(serde_json::json!([generation, node, {"mode":"hidden"}])),
+            endpoint(serde_json::json!({
+                "listener_id":node, "generation":generation,
+                "selection":{"mode":"inherit","public_address":"example.com:443"}
+            })),
+        ] {
+            let req = authorized("/api/v1/proxy/changes", &body.to_string());
+            assert_error(app.call(req).await, StatusCode::BAD_REQUEST, "invalid_json").await;
+        }
+        let response = app.call(authorized("/api/v1/auth/logout", "{}")).await;
         assert_eq!(response.status(), StatusCode::NO_CONTENT);
         assert!(
             response.headers()[header::SET_COOKIE]
@@ -1893,12 +1942,12 @@ mod tests {
         );
         let mut req = request(Method::GET, "/api/v1/auth/session", "");
         req.headers_mut()
-            .insert(header::COOKIE, cookie.parse().unwrap());
-        assert_eq!(call(state, req).await.status(), StatusCode::FORBIDDEN);
+            .insert(header::COOKIE, app.cookie.parse().unwrap());
+        assert_eq!(app.call(req).await.status(), StatusCode::FORBIDDEN);
     }
 
     /// Own exactly the randomly named fixture directory created by initialize.
-    pub(super) struct TestDirectory(PathBuf);
+    struct TestDirectory(PathBuf);
 
     impl Drop for TestDirectory {
         fn drop(&mut self) {
@@ -1906,44 +1955,31 @@ mod tests {
         }
     }
 
-    fn initialized_state() -> (TestDirectory, Arc<AppState>) {
-        let path =
-            std::env::temp_dir().join(format!("vproxy-api-test-{}", random_token().unwrap()));
-        let directory = TestDirectory(path);
+    pub(super) fn managed_app() -> TestApp {
+        let directory = TestDirectory(
+            std::env::temp_dir().join(format!("vproxy-api-test-{}", random_token().unwrap())),
+        );
         let phc = Argon2::default()
             .hash_password(b"fixture-password")
             .unwrap()
             .to_string();
-        super::super::store::initialize(&directory.0, "Fixture", "admin", &phc).unwrap();
-        let mut state = state();
-        let mutable = Arc::get_mut(&mut state).unwrap();
-        mutable.directory = directory.0.clone();
-        mutable.dummy_phc = phc;
-        mutable.schema_version = super::super::store::inspect(&directory.0)
-            .unwrap()
-            .schema_version;
-        (directory, state)
-    }
-
-    /// A real policy author with a session bound to its stored administrator.
-    pub(super) fn managed_state() -> (TestDirectory, Arc<AppState>, String) {
-        let (directory, mut state) = initialized_state();
-        let administrator: String =
-            rusqlite::Connection::open(directory.0.join("management.sqlite3"))
-                .unwrap()
-                .query_row("SELECT id FROM administrators", [], |row| row.get(0))
-                .unwrap();
+        let overview = super::super::store::initialize(
+            &directory.0,
+            &"Fixture".parse().unwrap(),
+            "admin",
+            &phc,
+        )
+        .unwrap();
+        let administrator = super::super::store::fixture_administrator(&directory.0).unwrap();
         let author = Arc::new(super::super::store::lock(&directory.0).unwrap());
-        let mutable = Arc::get_mut(&mut state).unwrap();
-        mutable.policy = Some(
-            super::super::policy::Coordinator::new(
-                directory.0.clone(),
-                super::super::store::load_policy(&directory.0).unwrap(),
-                author.clone(),
-            )
-            .unwrap(),
-        );
-        mutable._author = Some(author);
+        let policy = super::super::policy::Coordinator::new(directory.0.clone(), author).unwrap();
+        let state = Arc::new(AppState::new(
+            directory.0.clone(),
+            PublicOrigin::parse("https://localhost:8443").unwrap(),
+            overview,
+            policy,
+            phc,
+        ));
         let token = "t".repeat(43);
         let mut session = fixture_session(Instant::now());
         session.administrator.id = administrator;
@@ -1952,6 +1988,13 @@ mod tests {
             .unwrap()
             .insert_session(None, token.clone(), session)
             .unwrap();
-        (directory, state, format!("{COOKIE_NAME}={token}"))
+        let app = router(state.clone())
+            .layer(Extension(PeerIp(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST))));
+        TestApp {
+            state,
+            cookie: format!("{COOKIE_NAME}={token}"),
+            service: TowerToHyperService::new(app),
+            _directory: directory,
+        }
     }
 }

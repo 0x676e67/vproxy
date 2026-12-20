@@ -1154,7 +1154,7 @@ mod security_tests {
             .send().await.unwrap();
         assert_eq!(busy.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert!(!busy.headers().contains_key(header::PROXY_AUTHENTICATE));
-        reader.publish({ let mut data = policy(2, 1); data.users[0].active = false; data }).unwrap();
+        reader.publish(crate::access::compile({ let mut data = policy(2, 1); data.users[0].active = false; data }).unwrap()).unwrap();
         let denied = client.get(&target).header(header::PROXY_AUTHORIZATION, format!("Basic {token}"))
             .send().await.unwrap();
         assert_eq!(denied.status(), StatusCode::FORBIDDEN);
@@ -1164,7 +1164,7 @@ mod security_tests {
         release.cancel();
         assert_eq!(response.text().await.unwrap(), "finished");
         origin_task.await.unwrap();
-        reader.publish(policy(3, 1)).unwrap();
+        reader.publish(crate::access::compile(policy(3, 1)).unwrap()).unwrap();
         assert!(reader.authenticate(LOGIN, &secret(), Protocol::Http).is_ok());
         reader.fail_closed();
         let unavailable = client.get(&target).header(header::PROXY_AUTHORIZATION, format!("Basic {token}"))
@@ -1226,7 +1226,7 @@ mod security_tests {
         let mut echoed = [0; 4];
         client.read_exact(&mut echoed).await.unwrap();
         assert_eq!(&echoed, b"live");
-        reader.publish(policy(2, 1)).unwrap();
+        reader.publish(crate::access::compile(policy(2, 1)).unwrap()).unwrap();
         assert!(matches!(reader.authenticate(LOGIN, &secret(), Protocol::Http), Err(crate::access::Error::Capacity)));
         client.shutdown().await.unwrap();
         drop(client);

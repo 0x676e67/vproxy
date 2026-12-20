@@ -2,30 +2,17 @@
 //! loads a file, probes a listener, starts issuance or changes certificate state.
 
 use super::*;
-use crate::manage::contract;
 use crate::manage::{
+    ListenerId,
     certificates::{Role, Snapshot, Source, State as IdentityState},
     proxy::Protocol,
 };
-use utoipa_axum::{router::OpenApiRouter, routes};
-
-pub(super) fn routes(state: Arc<AppState>) -> Router<Arc<AppState>> {
-    definition()
-        .split_for_parts()
-        .0
-        .route_layer(middleware::from_fn_with_state(state, users::authenticated))
-}
-
-pub(super) fn definition() -> OpenApiRouter<Arc<AppState>> {
-    OpenApiRouter::new().routes(routes!(status))
-}
 
 #[derive(Serialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 #[schema(as = TlsIdentityStatus)]
-struct View {
-    #[schema(schema_with = contract::id)]
-    node_id: String,
+pub(super) struct View {
+    node_id: NodeId,
     #[schema(required)]
     observed_at_unix_s: Option<UnixSeconds>,
     #[schema(min_items = 2, max_items = 18)]
@@ -40,8 +27,8 @@ struct Entry {
     role: Role,
     #[schema(inline)]
     source: Source,
-    #[schema(schema_with = contract::nullable_id, required)]
-    id: Option<String>,
+    #[schema(required)]
+    id: Option<ListenerId>,
     #[schema(inline, required)]
     protocol: Option<Protocol>,
     #[schema(schema_with = identity_states)]
@@ -116,31 +103,27 @@ impl From<Snapshot> for View {
 }
 
 #[utoipa::path(
-    get, path = "/api/v1/tls/status",
-    operation_id = "browserTlsIdentityStatus", tag = "TLS",
+    get, path = "/api/v1/tls/status", tag = "TLS",
     summary = "Read this process's actual loaded TLS identity metadata",
     description = "Session only. No query, including an empty query. Reads the installed manual management identity or current ACME normal publication, node mTLS identity, and up to sixteen managed listeners. No file, certificate cache or challenge identity is inspected; no issuance, reload, probe or remote operation is started. Snapshot readiness is separate from listener health. Times include both validity endpoints (RFC 5280 section 4.1.2.5); valid_now says nothing about trust, names, revocation or reachability. Unknown time or metadata is never healthy. No names, subjects, issuers, paths, keys, PEM/DER bytes, accounts or raw errors are returned. Existing /tls/acme remains unchanged. Timestamps are canonical signed i64 decimal seconds, not JavaScript numbers.",
-    security(("Session" = [])),
-    params(),
     extensions(("x-vproxy-max-query-bytes" = json!(0)), ("x-vproxy-max-response-bytes" = json!(16384))),
     responses(
-        (status = 200, description = "One local snapshot; each entry uses the same observation time. Management first, node second, then unique configured proxy endpoints. Disabled node means no node listener; disabled proxies are plaintext HTTP/SOCKS5. Pending is only management ACME before normal publication; unavailable means metadata could not be read, not a TLS failure.", body = View, headers(("Cache-Control" = inline(contract::NoStore)))),
-        (status = 400, description = "invalid_query: no query accepted.", body = ref("#/components/schemas/ApiError")),
-        (status = 503, description = "tls_status_unavailable: source missing or complete proxy bind publication unavailable. No partial healthy inventory is returned; outer deadline can instead return request_timeout.", body = ref("#/components/schemas/ApiError")),
-        (status = "default", response = contract::Error),
+        (status = 200, description = "One local snapshot; each entry uses the same observation time. Management first, node second, then unique configured proxy endpoints. Disabled node means no node listener; disabled proxies are plaintext HTTP/SOCKS5. Pending is only management ACME before normal publication; unavailable means metadata could not be read, not a TLS failure.", body = View),
+        (status = 400, description = "invalid_query: no query accepted.", body = ErrorBody),
+        (status = 503, description = "tls_status_unavailable: source missing or complete proxy bind publication unavailable. No partial healthy inventory is returned; outer deadline can instead return request_timeout.", body = ErrorBody),
     )
 )]
-async fn status(State(state): State<Arc<AppState>>, uri: Uri) -> Result<Response, ApiError> {
-    if uri.query().is_some() {
-        return Err(ApiError::new(StatusCode::BAD_REQUEST, "invalid_query"));
-    }
+pub(super) async fn tls_identity(
+    State(state): State<Arc<AppState>>,
+    _: NoQuery,
+) -> Result<Json<View>, ApiError> {
     let snapshot = state
         .certificates
         .as_ref()
         .ok_or_else(unavailable)?
         .snapshot()
         .map_err(|_| unavailable())?;
-    Ok(Json(View::from(snapshot)).into_response())
+    Ok(Json(View::from(snapshot)))
 }
 
 fn unavailable() -> ApiError {

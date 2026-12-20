@@ -848,32 +848,13 @@ impl Args {
     }
 }
 
-/// Actual startup backend state, not a guess based on flags, privileges or the
-/// node identity endpoint. Ready only means this process owns a loaded engine;
-/// it does not assert interface reachability or every route's MSS/WS readiness.
-#[cfg(feature = "management")]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum BackendState {
-    Ready,
-    NotConfigured,
-    FeatureDisabled,
-    PlatformUnsupported,
-}
-
-#[cfg(feature = "management")]
-pub(crate) struct Catalog {
-    pub(crate) state: BackendState,
-    /// Never advertise executable presets without an actually active engine.
-    pub(crate) available_presets: &'static [Profile],
-}
-
 /// Built-in synthetic platform baseline selected by the authentication
 /// extension.
 ///
 /// These variants name stable vproxy presets, not promises that every release
 /// or configuration of the named operating system emits the same SYN.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[cfg_attr(feature = "management", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "management", derive(serde::Serialize, serde::Deserialize, utoipa::ToSchema), schema(as = PresetProfile))]
 pub enum Profile {
     /// Windows 10/11-style baseline derived from the pinned upstream presets.
     #[cfg_attr(feature = "management", serde(rename = "windows"))]
@@ -1219,6 +1200,15 @@ const IOS_PROFILE: ProfileSettings = ProfileSettings {
 };
 
 impl Profile {
+    #[cfg(feature = "management")]
+    pub(crate) const ALL: [Self; 5] = [
+        Self::Windows,
+        Self::Linux,
+        Self::Android,
+        Self::MacOs,
+        Self::Ios,
+    ];
+
     /// Resolves the public selector to its immutable, audited wire settings.
     /// Keeping this mapping exhaustive prevents a newly added selector from
     /// silently falling back to another platform family.
@@ -1330,35 +1320,6 @@ impl Config {
         #[cfg(not(all(target_os = "linux", feature = "ebpf")))]
         {
             false
-        }
-    }
-
-    /// Return the immutable vocabulary and actual runtime availability. Startup
-    /// errors fail initialization; they are never disguised as a ready catalog.
-    #[cfg(feature = "management")]
-    pub(crate) fn catalog(&self) -> Catalog {
-        let state = if self.is_active() {
-            BackendState::Ready
-        } else if !cfg!(target_os = "linux") {
-            BackendState::PlatformUnsupported
-        } else if !cfg!(feature = "ebpf") {
-            BackendState::FeatureDisabled
-        } else {
-            BackendState::NotConfigured
-        };
-        Catalog {
-            state,
-            available_presets: if state == BackendState::Ready {
-                &[
-                    Profile::Windows,
-                    Profile::Linux,
-                    Profile::Android,
-                    Profile::MacOs,
-                    Profile::Ios,
-                ]
-            } else {
-                &[]
-            },
         }
     }
 

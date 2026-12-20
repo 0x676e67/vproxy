@@ -72,17 +72,21 @@ cd ..
 cargo build --release --no-default-features --features web-ui
 ```
 
-The binary is in `target/release/`. Install it on your `PATH` before following the
-management guides. The Web bundle is embedded; the running server needs neither
-Node.js nor a separate frontend directory. Cargo checks that the bundle matches
-its sources and rejects demo output.
+Install the binary from the `release/` subdirectory of Cargo's target directory
+on your `PATH`. Cargo defaults to `target/release/` when you have no override.
+The Web build checks the bundle against its sources and rejects demo output.
+The running server needs neither Node.js nor a separate frontend directory.
+
+Management requires [schema 31](backup-recovery.md#management-data-format).
+Keep older state and backups separate when setting up a new node.
 
 ## Docker
 
 The repository image contains the proxy build:
 
 ```sh
-docker run --rm -it -p 127.0.0.1:8100:8100   ghcr.io/0x676e67/vproxy:latest run http
+docker run --rm -it -p 127.0.0.1:8100:8100 \
+  ghcr.io/0x676e67/vproxy:latest run --bind 0.0.0.0:8100 http
 ```
 
 Use the source builds above when you need management. Keep private state and keys

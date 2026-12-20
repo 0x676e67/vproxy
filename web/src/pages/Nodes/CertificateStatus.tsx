@@ -8,17 +8,17 @@ import {
   Tag,
   Typography,
 } from "antd";
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import {
   certificateCondition,
   certificateDate,
   type CertificateEntry,
   type CertificateStatus as Status,
 } from "../../api/certificates";
-import { apiError, type ApiError } from "../../api/client";
 import { errorMessage } from "../../api/messages";
 import { useManagement } from "../../auth/context";
 import { useMessages } from "../../hooks/useMessages";
+import { useSessionRead } from "../../hooks/useSessionRead";
 import AcmeStatus from "./AcmeStatus";
 
 function StatusView({ value }: { value: Status }) {
@@ -120,97 +120,23 @@ export default function CertificateStatus({
   disabled: boolean;
   nodeId: string;
 }) {
-  const { controller, state } = useManagement();
+  const { controller } = useManagement();
   const { t } = useMessages();
   const epoch = controller.generation();
   const [intent, setIntent] = useState<Intent | null>(null);
   const open = intent?.epoch === epoch && intent.nodeId === nodeId;
-  const issued = useRef<Intent | null>(null);
-  const serial = useRef(0);
-  const currentNode = useRef(nodeId);
-  currentNode.current = nodeId;
-  const [view, setView] = useState<{
-    epoch: number;
-    nodeId: string;
-    value: Status | null;
-    error: ApiError | null;
-    signal: AbortSignal;
-    loading: boolean;
-  } | null>(null);
-  const current = view?.epoch === epoch && view.nodeId === nodeId ? view : null;
-  const loading = current?.loading && !current.signal.aborted;
-  const interrupted = current?.loading && current.signal.aborted;
+  const current = useSessionRead(
+    useCallback(
+      (client, signal) => client.certificateStatus(nodeId, signal),
+      [nodeId],
+    ),
+    { enabled: open },
+  );
+  // Unlocking the node must not automatically repeat an interrupted read.
   useEffect(() => {
-    const session = state.session;
-    if (
-      !open ||
-      !intent ||
-      issued.current === intent ||
-      !session ||
-      state.busy ||
-      disabled
-    )
-      return;
-    issued.current = intent;
-    const request = new AbortController();
-    const id = ++serial.current;
-    const belongs = () =>
-      !request.signal.aborted &&
-      id === serial.current &&
-      epoch === controller.generation() &&
-      currentNode.current === nodeId &&
-      controller.snapshot().session === session;
-    setView({
-      epoch,
-      nodeId,
-      value: null,
-      error: null,
-      signal: request.signal,
-      loading: true,
-    });
-    void controller
-      .resource(
-        session,
-        (client, _csrf, signal) => client.certificateStatus(nodeId, signal),
-        request.signal,
-      )
-      .then((value) => {
-        if (belongs())
-          setView({
-            epoch,
-            nodeId,
-            value,
-            error: null,
-            signal: request.signal,
-            loading: false,
-          });
-      })
-      .catch((error) => {
-        if (belongs())
-          setView({
-            epoch,
-            nodeId,
-            value: null,
-            error: apiError(error),
-            signal: request.signal,
-            loading: false,
-          });
-      });
-    return () => {
-      serial.current++;
-      request.abort();
-    };
-  }, [
-    open,
-    intent,
-    controller,
-    state.session,
-    state.busy,
-    disabled,
-    epoch,
-    nodeId,
-  ]);
-  const management = current?.value?.entries.find(
+    if (disabled) current.cancel();
+  }, [disabled, current.cancel]);
+  const management = current.value?.entries.find(
     (entry) => entry.role === "management",
   );
   return (
@@ -237,14 +163,14 @@ export default function CertificateStatus({
               />
               <Button
                 aria-label={t("certificates.refresh")}
-                aria-busy={!!loading}
-                loading={!!loading}
-                disabled={!!loading || state.busy || disabled}
-                onClick={() => setIntent({ epoch, nodeId })}
+                aria-busy={current.loading}
+                loading={current.loading}
+                disabled={current.loading || current.blocked || disabled}
+                onClick={current.refresh}
               >
                 {t("certificates.refresh")}
               </Button>
-              {current?.error && (
+              {current.error && (
                 <Alert
                   type="error"
                   showIcon
@@ -255,14 +181,14 @@ export default function CertificateStatus({
                   )}
                 />
               )}
-              {interrupted && (
+              {current.cancelled && (
                 <Alert
                   type="warning"
                   showIcon
                   title={t("certificates.interrupted")}
                 />
               )}
-              {current?.value && <StatusView value={current.value} />}
+              {current.value && <StatusView value={current.value} />}
               {management?.source === "acme" && (
                 <AcmeStatus disabled={disabled} />
               )}

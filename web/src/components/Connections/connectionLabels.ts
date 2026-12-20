@@ -24,13 +24,9 @@ export async function readConnectionLabels(
   };
   for (const kind of ["addresses", "pools"] as const) {
     const allowed =
-      kind === "addresses"
-        ? permission.permission.exits
-        : permission.permission.pools;
+      kind === "addresses" ? permission.item.exits : permission.item.pools;
     if (!allowed.length) continue;
-    const page = await (peer === null
-      ? client.routingCatalog(kind, { limit: 50 }, signal)
-      : client.targetRoutingCatalog(peer, kind, { limit: 50 }, signal));
+    const page = await client.routingCatalog(peer, kind, { limit: 50 }, signal);
     // A late, abort-ignoring response must not start the next remote read.
     if (signal.aborted) throw new DOMException("Aborted", "AbortError");
     if (page.revision !== permission.revision)

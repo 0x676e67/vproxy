@@ -1,15 +1,8 @@
+import type { Schema } from "./contract";
 import { ApiError } from "./error";
-import { canonicalId, shape } from "./proxy";
 
-export const certificateRoles = ["management", "node", "proxy"] as const;
-export const certificateStates = [
-  "disabled",
-  "pending",
-  "unavailable",
-  "loaded",
-] as const;
-export type CertificateRole = (typeof certificateRoles)[number];
-export type CertificateState = (typeof certificateStates)[number];
+export type CertificateRole = CertificateEntry["role"];
+export type CertificateState = CertificateEntry["state"];
 export type CertificateCondition =
   | CertificateState
   | "time_unknown"
@@ -17,129 +10,69 @@ export type CertificateCondition =
   | "expired"
   | "expiring"
   | "within_validity";
-export type CertificateProtocol =
-  "http" | "https" | "socks5" | "masque" | "auto";
-export interface Certificate {
-  sha256: string;
-  not_before_unix_s: string;
-  not_after_unix_s: string;
-}
-export interface CertificateEntry {
-  role: CertificateRole;
-  source: "manual" | "acme";
-  id: string | null;
-  protocol: CertificateProtocol | null;
-  state: CertificateState;
-  certificate: Certificate | null;
-  valid_now: boolean | null;
-}
-export interface CertificateStatus {
-  node_id: string;
-  observed_at_unix_s: string | null;
-  entries: CertificateEntry[];
-}
+export type CertificateProtocol = NonNullable<CertificateEntry["protocol"]>;
+export type Certificate = Schema<"TlsLeafMetadata">;
+export type CertificateEntry = Schema<"TlsIdentityEntry">;
+export type CertificateStatus = Schema<"TlsIdentityStatus">;
 
-/** Signed i64 seconds preserve pre-epoch certificates without float narrowing. */
-export function certificateSeconds(value: unknown): value is string {
+/** The server reports validity at the observation time, inclusive at both ends. */
+export function validAt(
+  certificate: Pick<Certificate, "not_before_unix_s" | "not_after_unix_s">,
+  observed: string | null,
+): boolean | null {
+  if (observed === null) return null;
+  const now = BigInt(observed);
   return (
-    typeof value === "string" &&
-    /^(?:0|-?[1-9][0-9]{0,18})$/.test(value) &&
-    BigInt(value) >= -9223372036854775808n &&
-    BigInt(value) <= 9223372036854775807n
+    BigInt(certificate.not_before_unix_s) <= now &&
+    now <= BigInt(certificate.not_after_unix_s)
   );
 }
 
-/** One local, bounded, actual-loaded identity snapshot, not a TLS probe. */
-export function certificateStatus(value: unknown): CertificateStatus {
-  shape(value, ["node_id", "observed_at_unix_s", "entries"]);
-  if (
-    !canonicalId(value.node_id) ||
-    !(
-      value.observed_at_unix_s === null ||
-      certificateSeconds(value.observed_at_unix_s)
-    ) ||
-    !Array.isArray(value.entries) ||
-    value.entries.length < 2 ||
-    value.entries.length > 18
-  )
-    throw new ApiError("format");
-  const now =
-    value.observed_at_unix_s === null ? null : BigInt(value.observed_at_unix_s);
+export function certificateStatus(
+  status: CertificateStatus,
+): CertificateStatus {
+  const observed = status.observed_at_unix_s;
   const ids = new Set<string>();
-  value.entries.forEach((entry, index) => {
-    shape(entry, [
-      "role",
-      "source",
-      "id",
-      "protocol",
-      "state",
-      "certificate",
-      "valid_now",
-    ]);
-    if (
-      entry.role !==
-        (index === 0 ? "management" : index === 1 ? "node" : "proxy") ||
-      !["manual", "acme"].includes(entry.source as string) ||
-      !certificateStates.includes(entry.state as CertificateState) ||
-      (entry.role === "proxy"
-        ? !canonicalId(entry.id) ||
-          ids.has(entry.id) ||
-          !["http", "https", "socks5", "masque", "auto"].includes(
-            entry.protocol as string,
-          ) ||
-          entry.state === "pending"
-        : entry.id !== null || entry.protocol !== null) ||
-      (entry.role === "node" && entry.source !== "manual") ||
-      (entry.role === "proxy" &&
-        ["http", "socks5"].includes(entry.protocol as string) &&
-        entry.source !== "manual") ||
-      (entry.role === "management" &&
-        (entry.state === "disabled" ||
-          (entry.state === "pending" && entry.source !== "acme"))) ||
-      (entry.role === "node" && entry.state === "pending") ||
-      (entry.role === "proxy" &&
-        ["http", "socks5"].includes(entry.protocol as string) !==
-          (entry.state === "disabled"))
-    )
+  for (const [index, entry] of status.entries.entries()) {
+    const { role, id, protocol, state, source, certificate } = entry;
+    if (role !== (index === 0 ? "management" : index === 1 ? "node" : "proxy"))
       throw new ApiError("format");
-    if (entry.role === "proxy") ids.add(entry.id as string);
-    if (entry.state !== "loaded") {
-      if (entry.certificate !== null || entry.valid_now !== null)
+    if (role === "proxy") {
+      const plaintext = protocol === "http" || protocol === "socks5";
+      if (
+        id === null ||
+        protocol === null ||
+        ids.has(id) ||
+        plaintext !== (state === "disabled") ||
+        (plaintext && source !== "manual")
+      )
         throw new ApiError("format");
-      return;
-    }
-    shape(entry.certificate, [
-      "sha256",
-      "not_before_unix_s",
-      "not_after_unix_s",
-    ]);
-    const leaf = entry.certificate;
-    if (
-      typeof leaf.sha256 !== "string" ||
-      !/^[0-9a-f]{64}$/.test(leaf.sha256) ||
-      !certificateSeconds(leaf.not_before_unix_s) ||
-      !certificateSeconds(leaf.not_after_unix_s) ||
-      BigInt(leaf.not_before_unix_s) > BigInt(leaf.not_after_unix_s) ||
-      entry.valid_now !==
-        (now === null
-          ? null
-          : BigInt(leaf.not_before_unix_s) <= now &&
-            now <= BigInt(leaf.not_after_unix_s))
+      ids.add(id);
+    } else if (
+      id !== null ||
+      protocol !== null ||
+      (role === "node" && source !== "manual") ||
+      (role === "management" && state === "disabled")
     )
       throw new ApiError("format");
-  });
-  return value as unknown as CertificateStatus;
+    if (
+      (state === "pending" && (role !== "management" || source !== "acme")) ||
+      (state === "loaded") !== (certificate !== null) ||
+      (certificate === null
+        ? entry.valid_now !== null
+        : BigInt(certificate.not_before_unix_s) >
+            BigInt(certificate.not_after_unix_s) ||
+          entry.valid_now !== validAt(certificate, observed))
+    )
+      throw new ApiError("format");
+  }
+  return status;
 }
 
-/** Rendering may be unavailable even when the exact signed timestamp is valid. */
+/** TLS and ACME wire timestamps can exceed the browser's date range. */
 export function certificateDate(value: string): Date | null {
-  if (
-    !certificateSeconds(value) ||
-    BigInt(value) < -8640000000000n ||
-    BigInt(value) > 8640000000000n
-  )
-    return null;
-  return new Date(Number(value) * 1000);
+  const date = new Date(Number(value) * 1000);
+  return Number.isNaN(date.getTime()) ? null : date;
 }
 
 export function certificateCondition(

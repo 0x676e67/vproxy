@@ -17,7 +17,7 @@ const observation = () => ({
   resource_id: null,
   check: null,
   target: null,
-  code: "policy_not_applied",
+  code: "policy_not_applied" as const,
   first_observed_at_unix_ms: "1780000000000",
   last_observed_at_unix_ms: "1780000001000",
   evidence_sequence: "2",
@@ -39,11 +39,21 @@ export const episodeFixture = (acknowledged = false): AlertEpisode => ({
   status: "active",
   ended_at_unix_ms: null,
   latest_transition_sequence: "1",
-  acknowledged_transition_sequence: acknowledged ? "1" : null,
-  acknowledged_by: acknowledged ? EVENT_ACTOR : null,
-  acknowledged_at_unix_ms: acknowledged ? "1780000002000" : null,
-  acknowledgement_event_sequence: acknowledged ? "2" : null,
-  is_acknowledged: acknowledged,
+  ...(acknowledged
+    ? {
+        acknowledged_transition_sequence: "1",
+        acknowledged_by: EVENT_ACTOR,
+        acknowledged_at_unix_ms: "1780000002000",
+        acknowledgement_event_sequence: "2",
+        is_acknowledged: true,
+      }
+    : {
+        acknowledged_transition_sequence: null,
+        acknowledged_by: null,
+        acknowledged_at_unix_ms: null,
+        acknowledgement_event_sequence: null,
+        is_acknowledged: false,
+      }),
 });
 export const eventPageFixture = (): AlertEventPage => ({
   node_id: EVENT_NODE,

@@ -2,6 +2,7 @@
 //! process. All optional choices must be present as null or a selected value.
 //! Paths are local inputs during capture and fixed relative references on disk.
 
+use crate::manage::NodeId;
 use std::{collections::HashSet, io, net::SocketAddr, num::NonZeroU32, path::PathBuf};
 
 use clap::ValueEnum;
@@ -15,7 +16,7 @@ use super::invalid;
 #[serde(deny_unknown_fields)]
 pub(in crate::manage) struct Configuration {
     pub(in crate::manage) format_version: u8,
-    pub(in crate::manage) expected_node_id: String,
+    pub(in crate::manage) expected_node_id: NodeId,
     pub(in crate::manage) management: Management,
     pub(in crate::manage) node: Node,
     #[serde(deserialize_with = "Option::deserialize")]
@@ -25,19 +26,6 @@ pub(in crate::manage) struct Configuration {
     pub(in crate::manage) observe_target_alerts: bool,
     #[serde(deserialize_with = "Option::deserialize")]
     pub(in crate::manage) egress: Option<Egress>,
-    /// Only format 2 selects witnessed export. Older Native descriptions omit
-    /// this field. A retained binding is rejected after source runtime retirement.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(in crate::manage) source: Option<Source>,
-}
-
-/// Explicit original witness origin and immutable enrollment, not a runtime
-/// enable flag, new peer registration or infrastructure-fencing declaration.
-#[derive(Clone, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub(in crate::manage) struct Source {
-    pub(in crate::manage) endpoint: String,
-    pub(in crate::manage) enrollment: crate::manage::witness::Enrollment,
 }
 
 /// Browser/API endpoint choices; the selected surface is only declared intent.
@@ -102,42 +90,23 @@ impl Configuration {
     /// referenced-file validation happen on the captured private copy, not on
     /// a different read of the source. No port or kernel availability is implied.
     pub(in crate::manage) fn validate(&self) -> io::Result<()> {
-        if !matches!(
-            (self.format_version, self.source.is_some()),
-            (1, false) | (2, true)
-        ) || !crate::manage::store::valid_id(&self.expected_node_id)
-        {
-            return Err(invalid(
-                "invalid snapshot configuration identity or version",
-            ));
-        }
-        if let Some(source) = &self.source {
-            source.enrollment.validate()?;
-            let origin = crate::manage::api::PublicOrigin::parse(&source.endpoint)?;
-            if source.enrollment.peer_node_id != self.expected_node_id
-                || origin.value() != source.endpoint
-            {
-                return Err(invalid(
-                    "snapshot source enrollment or canonical witness origin differs",
-                ));
-            }
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "witnessed source snapshots are no longer supported",
-            ));
+        if self.format_version != 1 {
+            return Err(invalid("invalid snapshot configuration version"));
         }
         crate::manage::api::PublicOrigin::parse(&self.management.origin)?;
         crate::manage::api::PublicOrigin::parse(&self.node.origin)?;
+        let acme = match &self.management.tls {
+            Tls::Manual { .. } => None,
+            Tls::Acme { options } => Some(options),
+        };
         if self.management.origin == self.node.origin
-            || self.management.bind.port() == 0
-            || self.node.bind.port() == 0
-            || self.management.bind == self.node.bind
+            || !crate::manage::setup::valid_binds(self.management.bind, self.node.bind, acme)
         {
             return Err(invalid(
                 "snapshot requires separate non-zero management and node endpoints",
             ));
         }
-        if let Tls::Acme { options } = &self.management.tls {
+        if let Some(options) = acme {
             options.arguments(&self.management.origin)?;
         }
         if let Some(egress) = &self.egress {

@@ -4,6 +4,7 @@
 //! permit, cross-process update gate and process author through commit,
 //! publication and receipt, even when their requesting transport disappears.
 
+use crate::manage::{AdminId, BindingId, DrainRequestId, NodeId, OperationId, RuntimeId};
 use std::{
     io,
     path::{Path, PathBuf},
@@ -15,22 +16,48 @@ use std::{
 };
 
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
-use zeroize::Zeroizing;
 
 use super::{
-    drain, maintenance, proxy,
+    changes::{self, Edit, Saved, Updated},
+    drain, proxy,
     store::{
-        self, CredentialView, PolicyChange, UserView, admission,
+        self, PolicyEdit, Writer, admission,
         operations::{self, Caller, Input, Operation, Outcome},
     },
+    views,
     witness::{Record, Transition},
 };
-use crate::access::{PolicyData, Reader};
+use crate::access::{CredentialId, Reader, Revision};
 
-const MAX_PENDING_WRITERS: usize = 8;
-const WRITER_WAIT: Duration = Duration::from_millis(250);
-const MAX_PENDING_READERS: usize = 4;
-const INTERNAL_READ_WAIT: Duration = Duration::from_millis(250);
+const ADMISSION_WAIT: Duration = Duration::from_millis(250);
+
+/// The waiting slot belongs to the caller. Only the worker permit moves into
+/// blocking work, so cancelling a queued request never starts an operation.
+struct Workers {
+    active: Arc<Semaphore>,
+    waiting: Semaphore,
+}
+
+impl Workers {
+    fn new(active: usize, waiting: usize) -> Self {
+        Self {
+            active: Arc::new(Semaphore::new(active)),
+            waiting: Semaphore::new(waiting),
+        }
+    }
+
+    async fn acquire(&self) -> io::Result<OwnedSemaphorePermit> {
+        let _place = self.waiting.try_acquire().map_err(|_| busy())?;
+        self.wait_for_worker().await
+    }
+
+    async fn wait_for_worker(&self) -> io::Result<OwnedSemaphorePermit> {
+        tokio::time::timeout(ADMISSION_WAIT, self.active.clone().acquire_owned())
+            .await
+            .map_err(|_| busy())?
+            .map_err(|_| busy())
+    }
+}
 
 /// Internal checkpoint diagnostics, not transport error codes. In particular,
 /// `Store` can mean SQLite contention or a fenced collector, not just a busy DB.
@@ -66,15 +93,6 @@ pub(super) struct ReadFailure {
     pub(super) error: io::Error,
 }
 
-/// Admission policy for one blocking read, not a lease across network work.
-/// Ordinary requests fail fast. Already-admitted deliveries and single-flight
-/// collectors may briefly reserve a place in the same two-worker FIFO queue.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum ReadAdmission {
-    Immediate,
-    Internal,
-}
-
 /// Typed non-HTTP failures preserve stable wire codes without leaking storage
 /// diagnostics or forcing this service to depend on a transport's status codes.
 #[derive(Debug, thiserror::Error)]
@@ -94,49 +112,6 @@ impl Error {
     }
 }
 
-/// Public response material only; the full verifier policy moves into `Reader`.
-pub(super) struct Change {
-    pub(super) revision: u64,
-    /// Actual runner flag when this candidate finished publication, not proof
-    /// that the process remains running by the time a response is received.
-    pub(super) running: bool,
-    pub(super) user: Option<UserView>,
-    pub(super) credential: Option<CredentialView>,
-    pub(super) secret: Option<Zeroizing<String>>,
-    pub(super) routing: Option<crate::access::routing::RoutingEntity>,
-    pub(super) presets: Option<crate::access::presets::PresetEntity>,
-}
-
-/// DB and runtime observations ordered with this service's publication queue.
-pub(super) struct Observation<T> {
-    pub(super) value: T,
-    pub(super) applied_revision: Option<u64>,
-    pub(super) running: bool,
-}
-
-pub(super) struct Status {
-    pub(super) saved_revision: u64,
-    pub(super) applied_revision: Option<u64>,
-    pub(super) durable_applied_revision: Option<u64>,
-    pub(super) running: bool,
-    pub(super) user_count: u32,
-    pub(super) credential_count: u32,
-}
-
-/// Only first acceptance can carry entities and a one-time target-issued secret.
-/// Replayed and rejected receipts are metadata, never reconstructed secrets.
-pub(super) struct CommandResult {
-    pub(super) receipt: store::Receipt,
-    pub(super) user: Option<UserView>,
-    pub(super) credential: Option<CredentialView>,
-    pub(super) secret: Option<Zeroizing<String>>,
-    /// Only first acceptance carries the exact routing entity from that commit.
-    /// Replay recovers its durable reference, never a reconstructed live entity.
-    pub(super) routing: Option<crate::access::routing::RoutingEntity>,
-    pub(super) presets: Option<crate::access::presets::PresetEntity>,
-    pub(super) replayed: bool,
-}
-
 /// The same coordinator is given to both identity domains; neither transport
 /// constructs a second reader, writer queue or live/applied state.
 pub(super) struct Coordinator {
@@ -148,23 +123,15 @@ pub(super) struct Coordinator {
     preset_config: OnceLock<crate::ebpf::Config>,
     /// Restart-owned public endpoint claims; these never enter policy revisions
     /// or select a route, TLS identity or network request destination.
-    endpoints: OnceLock<Vec<super::proxy::ListenerView>>,
     endpoint_inventory: OnceLock<store::endpoints::Inventory>,
     /// A cold, process-local control handle, installed only after actual socket
     /// readiness. It never owns the forwarding runtime or its author guard.
     runtime: OnceLock<super::proxy::Lifecycle>,
-    service: OnceLock<(String, super::proxy::service::Control)>,
-    write_work: Arc<Semaphore>,
-    /// Bound queued observations and mutations separately from the one worker.
-    /// Pending callers own this permit until admission, timeout or cancellation.
-    write_pending: Arc<Semaphore>,
-    read_work: Arc<Semaphore>,
-    /// Two admitted deliveries, one traffic checkpoint and one alert collector
-    /// are the only internal wait owners. This bounds queued futures, not workers;
-    /// adding another owner requires reviewing this budget and its lifecycle.
-    read_pending: Arc<Semaphore>,
+    service: OnceLock<(NodeId, super::proxy::service::Control)>,
+    writers: Workers,
+    readers: Workers,
     running: AtomicBool,
-    _author: Arc<store::Guard>,
+    pub(super) author: Arc<store::Guard>,
 }
 
 /// Drop precedes the update gate and writer permit because it is constructed
@@ -198,84 +165,27 @@ impl Publication<'_> {
     }
 }
 
-enum Authority {
-    Local(String),
-    Remote(store::RemoteAuthorization),
-}
-
-impl Authority {
-    fn snapshot(
-        &self,
-        directory: &Path,
-        assertion: Option<&admission::Assertion>,
-    ) -> io::Result<admission::Snapshot> {
-        match self {
-            Self::Local(administrator) => {
-                admission::local_runtime_snapshot(directory, administrator, assertion)
-            }
-            Self::Remote(authorization) => {
-                let saved = admission::remote_snapshot(directory, authorization)?;
-                if let Some(assertion) = assertion {
-                    if saved.node_id != assertion.node_id {
-                        return Err(io::Error::new(
-                            io::ErrorKind::AlreadyExists,
-                            store::ControlError::TargetMismatch,
-                        ));
-                    }
-                    if saved.ownership.epoch != assertion.epoch {
-                        return Err(io::Error::new(
-                            io::ErrorKind::AlreadyExists,
-                            store::ControlError::EpochConflict,
-                        ));
-                    }
-                }
-                Ok(saved)
-            }
-        }
-    }
-}
-
 impl Coordinator {
-    pub(super) fn new(
-        directory: PathBuf,
-        policy: PolicyData,
-        author: Arc<store::Guard>,
-    ) -> io::Result<Arc<Self>> {
-        let restored = store::traffic::restore(&directory)?;
-        let traffic = crate::access::traffic::Registry::with_pools(
-            restored.credential_seeds,
-            restored.pool_seeds,
-        )?;
-        Ok(Arc::new(Self::from_reader(
-            directory,
-            Reader::with_traffic(policy, traffic)?,
-            restored.status,
-            author,
-        )))
-    }
-
-    fn from_reader(
-        directory: PathBuf,
-        reader: Reader,
-        traffic_restoration: store::traffic::Status,
-        author: Arc<store::Guard>,
-    ) -> Self {
-        Self {
+    pub(super) fn new(directory: PathBuf, author: Arc<store::Guard>) -> io::Result<Arc<Self>> {
+        author.ensure(&directory)?;
+        let (policy, restored) = store::load_runtime(&directory)?;
+        let traffic =
+            crate::access::traffic::Registry::new(restored.credential_seeds, restored.pool_seeds)?;
+        let reader = Reader::with_traffic(policy, traffic)?;
+        Ok(Arc::new(Self {
             directory,
             reader,
-            traffic_restoration,
+            traffic_restoration: restored.status,
             preset_config: OnceLock::new(),
-            endpoints: OnceLock::new(),
             endpoint_inventory: OnceLock::new(),
             runtime: OnceLock::new(),
             service: OnceLock::new(),
-            write_work: Arc::new(Semaphore::new(1)),
-            write_pending: Arc::new(Semaphore::new(MAX_PENDING_WRITERS)),
-            read_work: Arc::new(Semaphore::new(2)),
-            read_pending: Arc::new(Semaphore::new(MAX_PENDING_READERS)),
+            writers: Workers::new(1, 8),
+            // The page, target list and alert badge can read concurrently.
+            readers: Workers::new(2, 4),
             running: AtomicBool::new(false),
-            _author: author,
-        }
+            author,
+        }))
     }
 
     pub(super) fn reader(&self) -> Reader {
@@ -300,56 +210,19 @@ impl Coordinator {
         self.preset_config.get()
     }
 
-    /// Install validated startup metadata once, before listener readiness. A
-    /// later policy update cannot replace the process's immutable endpoints.
-    pub(super) fn configure_endpoints(
-        &self,
-        listeners: Vec<super::proxy::ListenerView>,
-    ) -> io::Result<()> {
-        self.endpoints.set(listeners).map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                "proxy endpoints already configured",
-            )
-        })
-    }
-
-    /// Configuration is not reachability: only activation after socket readiness
-    /// sets running, and shutdown clears it without discarding the configuration.
-    pub(super) fn endpoints(&self, node_id: &str) -> io::Result<super::proxy::EndpointCatalog> {
-        if let Some((configured_node, control)) = self.service.get() {
-            if configured_node != node_id {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "service endpoint node mismatch",
-                ));
-            }
-            let view = control.snapshot()?;
-            return Ok(super::proxy::EndpointCatalog {
-                node_id: node_id.to_owned(),
-                proxy_running: self.running.load(Ordering::Acquire)
-                    && view.phase == super::proxy::service::Phase::Running,
-                listeners: view.endpoints,
-            });
-        }
-        Ok(super::proxy::EndpointCatalog {
-            node_id: node_id.to_owned(),
-            proxy_running: self.running.load(Ordering::Acquire),
-            listeners: self.endpoints.get().cloned().unwrap_or_default(),
-        })
-    }
-
-    /// Synchronize only descriptive startup metadata before exposing APIs. Old
-    /// schemas retain their v1 read-only directory until an explicit migration.
-    pub(super) async fn configure_endpoint_settings(
+    /// Publish the immutable startup inventory after its digest is durable.
+    pub(super) async fn configure_endpoints(
         self: &Arc<Self>,
-        node_id: &str,
+        node_id: &NodeId,
+        listeners: &[proxy::ListenerView],
     ) -> io::Result<()> {
-        let inventory = store::endpoints::Inventory::from_views(
-            node_id,
-            self.endpoints.get().map(Vec::as_slice).unwrap_or_default(),
-        )?;
-        self.sync_endpoint_inventory(inventory.clone()).await?;
+        let inventory = store::endpoints::Inventory::from_views(node_id, listeners)?;
+        let inventory = self
+            .store_write(move |gate| {
+                store::endpoints::configure(gate, &inventory)?;
+                Ok(inventory)
+            })
+            .await?;
         self.endpoint_inventory.set(inventory).map_err(|_| {
             io::Error::new(
                 io::ErrorKind::AlreadyExists,
@@ -358,27 +231,23 @@ impl Coordinator {
         })
     }
 
-    /// Persist the supplied startup digest before publishing it in RAM.
-    /// An unchanged digest is read-only.
-    async fn sync_endpoint_inventory(
-        self: &Arc<Self>,
-        inventory: store::endpoints::Inventory,
-    ) -> io::Result<()> {
-        let permit = self.writer().await?;
-        let coordinator = self.clone();
-        tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            if store::inspect(&coordinator.directory)?.schema_version >= 15 {
-                let gate = store::update_lock(&coordinator.directory)?;
-                store::endpoints::configure(&coordinator.directory, &gate, &inventory)?;
-            }
-            Ok::<_, io::Error>(())
-        })
-        .await
-        .map_err(|_| worker_unavailable())?
+    /// Service status shows the startup configuration, before public address overrides.
+    pub(super) fn startup_listeners(&self) -> Vec<proxy::ListenerView> {
+        let Some(inventory) = self.endpoint_inventory.get() else {
+            return Vec::new();
+        };
+        inventory
+            .listeners
+            .iter()
+            .map(|listener| proxy::ListenerView {
+                protocol: listener.protocol,
+                bind: listener.bind,
+                public_address: listener.configured_public_address.clone(),
+            })
+            .collect()
     }
 
-    pub(super) fn endpoint_inventory(&self) -> io::Result<store::endpoints::Inventory> {
+    fn endpoint_inventory(&self) -> io::Result<store::endpoints::Inventory> {
         if let Some((node, control)) = self.service.get() {
             let view = control.snapshot()?;
             return store::endpoints::Inventory::from_views(node, &view.endpoints);
@@ -393,89 +262,17 @@ impl Coordinator {
 
     pub(super) async fn endpoint_settings(
         self: &Arc<Self>,
-        node_id: &str,
-    ) -> io::Result<super::proxy::SettingsCatalog> {
+        node_id: &NodeId,
+        authorization: Option<store::RemoteAuthorization>,
+    ) -> io::Result<proxy::SettingsCatalog> {
         let inventory = self.endpoint_inventory()?;
-        let state = self.read(store::endpoints::read).await?;
-        super::proxy::SettingsCatalog::new(
-            node_id,
-            self.running.load(Ordering::Acquire),
-            &inventory,
-            state,
-        )
-    }
-
-    pub(super) async fn effective_endpoints(
-        self: &Arc<Self>,
-        node_id: &str,
-    ) -> io::Result<super::proxy::EndpointCatalog> {
-        if self.endpoint_inventory.get().is_none() && self.service.get().is_none() {
-            return self.endpoints(node_id);
-        }
-        match self.endpoint_settings(node_id).await {
-            Ok(settings) => Ok(settings.legacy()),
-            Err(error)
-                if error
-                    .get_ref()
-                    .and_then(|e| e.downcast_ref::<store::endpoints::Error>())
-                    .is_some_and(|e| matches!(e, store::endpoints::Error::UpgradeRequired)) =>
-            {
-                self.endpoints(node_id)
-            }
-            Err(error) => Err(error),
-        }
-    }
-
-    /// Metadata work owns the ordinary writer/author/update gates through commit
-    /// even if HTTP is cancelled. It does not publish another policy revision.
-    pub(super) async fn endpoint_change(
-        self: &Arc<Self>,
-        administrator: String,
-        expected_revision: u64,
-        generation: String,
-        change: store::endpoints::Change,
-    ) -> io::Result<store::endpoints::State> {
-        let inventory = self.endpoint_inventory()?;
-        let permit = self.writer().await?;
-        let coordinator = self.clone();
-        tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            let gate = store::update_lock(&coordinator.directory)?;
-            store::endpoints::change_local(
-                &coordinator.directory,
-                &gate,
-                &administrator,
-                expected_revision,
-                &generation,
-                &inventory,
-                &change,
-            )
-        })
-        .await
-        .map_err(|_| worker_unavailable())?
-    }
-
-    pub(super) async fn endpoint_command(
-        self: &Arc<Self>,
-        authorization: store::RemoteAuthorization,
-        command: store::endpoint_control::Command,
-    ) -> io::Result<store::endpoint_control::Outcome> {
-        let inventory = self.endpoint_inventory()?;
-        let permit = self.writer().await?;
-        let coordinator = self.clone();
-        tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            let gate = store::update_lock(&coordinator.directory)?;
-            store::endpoint_control::apply(
-                &coordinator.directory,
-                &gate,
-                &authorization,
-                &inventory,
-                command,
-            )
-        })
-        .await
-        .map_err(|_| worker_unavailable())?
+        let state = self
+            .read(move |directory| match authorization {
+                Some(peer) => store::remote_endpoints(directory, &peer),
+                None => store::endpoints::read(directory),
+            })
+            .await?;
+        proxy::SettingsCatalog::new(node_id, self.is_running(), &inventory, state)
     }
 
     /// The metadata read in the same restoration transaction as the live seed.
@@ -484,31 +281,11 @@ impl Coordinator {
         self.traffic_restoration.clone()
     }
 
-    /// Admit at most eight waiters in the existing writer semaphore's FIFO order.
-    /// A full queue or 250 ms wait returns the ordinary busy error before any
-    /// worker is spawned. Dropping this future cancels its queue position; once
-    /// admitted, the returned permit belongs to the worker through publication.
-    /// This deadline bounds admission only; it does not interrupt an admitted
-    /// worker or limit the duration of its transaction.
-    async fn writer(&self) -> io::Result<OwnedSemaphorePermit> {
-        let pending = self
-            .write_pending
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| busy())?;
-        let permit = tokio::time::timeout(WRITER_WAIT, self.write_work.clone().acquire_owned())
-            .await
-            .map_err(|_| busy())?
-            .map_err(|_| busy())?;
-        drop(pending);
-        Ok(permit)
-    }
-
     /// Run accepted metadata work under the writer permit and update guard.
     /// The blocking worker owns both guards if its async waiter is cancelled.
     pub(in crate::manage) async fn store_write<T: Send + 'static>(
         self: &Arc<Self>,
-        operation: impl FnOnce(&Path, &store::UpdateGuard) -> io::Result<T> + Send + 'static,
+        operation: impl FnOnce(&store::UpdateGuard) -> io::Result<T> + Send + 'static,
     ) -> io::Result<T> {
         self.store_write_staged(operation)
             .await
@@ -519,22 +296,9 @@ impl Coordinator {
     /// alone cannot mark this process as running. Startup uses the writer/gate
     /// ordering too, so live peer revocation cannot race its receipt window.
     pub(super) async fn activate(self: &Arc<Self>) -> io::Result<()> {
-        let permit = self.writer().await?;
         let coordinator = self.clone();
-        tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            let _gate = store::update_lock(&coordinator.directory)?;
-            let mut publication = Publication {
-                reader: &coordinator.reader,
-                uncertain: true,
-            };
-            store::record_applied(&coordinator.directory, coordinator.reader.revision()?)?;
-            coordinator.running.store(true, Ordering::Release);
-            publication.uncertain = false;
-            Ok(())
-        })
-        .await
-        .map_err(|_| worker_unavailable())?
+        self.store_write(move |gate| coordinator.activate_locked(gate))
+            .await
     }
 
     pub(super) fn deactivate(&self) {
@@ -543,31 +307,9 @@ impl Coordinator {
 
     /// Observe process-local admission without acquiring the policy writer.
     /// This is not a coherent DB/live revision sample; callers needing one use
-    /// `observe`, while cold-path alerts can retain uncertainty across changes.
+    /// `status`, while cold-path alerts can retain uncertainty across changes.
     pub(super) fn is_running(&self) -> bool {
         self.running.load(Ordering::Acquire)
-    }
-
-    /// Stable DB/live sampling; the closure's blocking work owns the permit.
-    pub(super) async fn observe<T: Send + 'static>(
-        self: &Arc<Self>,
-        operation: impl FnOnce(&Path) -> io::Result<T> + Send + 'static,
-    ) -> io::Result<Observation<T>> {
-        let coordinator = self.clone();
-        self.metadata_write(move |directory| {
-            let value = operation(directory)?;
-            let running = coordinator.running.load(Ordering::Acquire);
-            Ok(Observation {
-                value,
-                running,
-                applied_revision: if running {
-                    coordinator.reader.revision().ok()
-                } else {
-                    None
-                },
-            })
-        })
-        .await
     }
 
     /// Serialize non-policy store mutations with policy/checkpoint writers.
@@ -581,7 +323,7 @@ impl Coordinator {
         self: &Arc<Self>,
         operation: impl FnOnce(&Path) -> io::Result<T> + Send + 'static,
     ) -> io::Result<T> {
-        let permit = self.writer().await?;
+        let permit = self.writers.acquire().await?;
         let coordinator = self.clone();
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
@@ -591,105 +333,73 @@ impl Coordinator {
         .map_err(|_| worker_unavailable())?
     }
 
-    pub(super) async fn status(self: &Arc<Self>) -> io::Result<Status> {
-        let observed = self.observe(store::policy_status).await?;
-        Ok(Status {
-            saved_revision: observed.value.revision,
-            applied_revision: observed.applied_revision,
-            durable_applied_revision: observed.value.applied_revision,
-            running: observed.running,
-            user_count: observed.value.user_count,
-            credential_count: observed.value.credential_count,
+    /// Sample the live revision in writer order with the saved policy and owner.
+    pub(super) async fn status(
+        self: &Arc<Self>,
+        authorization: Option<store::RemoteAuthorization>,
+    ) -> io::Result<views::Policy> {
+        let coordinator = self.clone();
+        self.metadata_write(move |directory| {
+            let saved = store::policy_status(directory, authorization.as_ref())?;
+            let proxy_running = coordinator.is_running();
+            let applied_revision = if proxy_running {
+                coordinator.reader.revision().ok()
+            } else {
+                None
+            };
+            Ok(views::Policy {
+                node_id: saved.node_id,
+                controller_node_id: saved.ownership.controller_node_id,
+                controller_epoch: saved.ownership.epoch,
+                saved_revision: saved.revision,
+                applied_revision,
+                durable_applied_revision: saved.applied_revision,
+                proxy_running,
+                user_count: saved.user_count,
+                credential_count: saved.credential_count,
+            })
         })
+        .await
     }
 
-    /// Bounded blocking store work. Policy mutations must use the writer
-    /// methods, which retain the update gate through publication and receipts.
-    /// Target metadata/outbox mutations use `targets_write`, even when they
-    /// originate from a remote GET. Otherwise their update gate bypasses the
-    /// writer FIFO and can spuriously reject an already-admitted policy edit.
+    /// A burst of page reads can wait briefly for either blocking reader.
+    /// Store mutations, including target observations, use the writer instead.
     pub(super) async fn read<T: Send + 'static>(
         self: &Arc<Self>,
         operation: impl FnOnce(&Path) -> io::Result<T> + Send + 'static,
     ) -> io::Result<T> {
-        self.read_staged(operation)
+        let permit = self.readers.acquire().await?;
+        self.read_with_permit(permit, operation)
             .await
             .map_err(|failure| failure.error)
     }
 
-    /// The same fail-fast read budget, with a local failure stage. No extra
-    /// worker or queue is created; callers must not expose the inner message.
-    pub(super) async fn read_staged<T: Send + 'static>(
+    /// Only callers already bounded by the controller's network permit or a
+    /// single-flight collector can wait independently of page requests. Each
+    /// read releases its worker before any subsequent network round trip.
+    pub(super) async fn read_admitted<T: Send + 'static>(
         self: &Arc<Self>,
-        operation: impl FnOnce(&Path) -> io::Result<T> + Send + 'static,
-    ) -> Result<T, ReadFailure> {
-        self.read_with_admission_staged(ReadAdmission::Immediate, operation)
-            .await
-    }
-
-    /// Select admission explicitly for one local operation. Internal callers
-    /// may wait at most 250 ms for a slot; this does not extend their enclosing
-    /// deadlines or interrupt a worker that has already started. The original
-    /// operation error and its typed source are returned unchanged.
-    pub(super) async fn read_with_admission<T: Send + 'static>(
-        self: &Arc<Self>,
-        admission: ReadAdmission,
         operation: impl FnOnce(&Path) -> io::Result<T> + Send + 'static,
     ) -> io::Result<T> {
-        self.read_with_admission_staged(admission, operation)
+        self.read_admitted_staged(operation)
             .await
             .map_err(|failure| failure.error)
     }
 
-    /// The selected admission policy with local failure diagnostics. Waiting
-    /// cancellation releases its queue budget and FIFO position without spawning
-    /// work. Once admitted, the blocking worker owns its slot and process author.
-    pub(super) async fn read_with_admission_staged<T: Send + 'static>(
+    /// Keep admission and database errors distinct in collector diagnostics.
+    pub(super) async fn read_admitted_staged<T: Send + 'static>(
         self: &Arc<Self>,
-        admission: ReadAdmission,
         operation: impl FnOnce(&Path) -> io::Result<T> + Send + 'static,
     ) -> Result<T, ReadFailure> {
         let permit = self
-            .read_permit(admission)
+            .readers
+            .wait_for_worker()
             .await
             .map_err(|error| ReadFailure {
                 stage: ReadStage::Admission,
                 error,
             })?;
         self.read_with_permit(permit, operation).await
-    }
-
-    async fn read_permit(&self, admission: ReadAdmission) -> io::Result<OwnedSemaphorePermit> {
-        if admission == ReadAdmission::Immediate {
-            return self
-                .read_work
-                .clone()
-                .try_acquire_owned()
-                .map_err(|_| busy());
-        }
-        let pending = self
-            .read_pending
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| busy())?;
-        let permit =
-            tokio::time::timeout(INTERNAL_READ_WAIT, self.read_work.clone().acquire_owned())
-                .await
-                .map_err(|_| busy())?
-                .map_err(|_| busy())?;
-        drop(pending);
-        Ok(permit)
-    }
-
-    /// The single-flight checkpoint shares internal admission with deliveries
-    /// and the alert collector, rather than opening another wait queue. Its
-    /// original 250 ms admission deadline and two-worker limit are unchanged.
-    pub(super) async fn traffic_sample<T: Send + 'static>(
-        self: &Arc<Self>,
-        operation: impl FnOnce() -> io::Result<T> + Send + 'static,
-    ) -> io::Result<T> {
-        self.read_with_admission(ReadAdmission::Internal, move |_| operation())
-            .await
     }
 
     /// An admitted worker keeps its slot and process author even if the caller
@@ -715,240 +425,129 @@ impl Coordinator {
         })
     }
 
-    /// Offline/browser writes and remote writes share the exact same reader
-    /// publication and receipt queue; no HTTP identity enters the store here.
+    /// Local and delegated edits share one writer. Only a verified peer can
+    /// supply remote authority. Its administrator is recorded for attribution.
     pub(super) async fn change(
         self: &Arc<Self>,
-        administrator: String,
-        expected_revision: u64,
-        change: PolicyChange,
-    ) -> io::Result<Change> {
-        self.change_asserted(administrator, expected_revision, change, None)
-            .await
-    }
-
-    async fn change_asserted(
-        self: &Arc<Self>,
-        administrator: String,
-        expected_revision: u64,
-        change: PolicyChange,
-        assertion: Option<store::admission::Assertion>,
-    ) -> io::Result<Change> {
-        let permit = self.writer().await?;
+        administrator: AdminId,
+        peer: Option<store::RemoteAuthorization>,
+        input: changes::Input,
+    ) -> io::Result<Saved> {
+        let writer = Writer {
+            administrator,
+            peer,
+            target: admission::Assertion {
+                node_id: input.expected_node_id,
+                epoch: input.expected_epoch,
+            },
+        };
+        let expected = input.expected_revision;
         let coordinator = self.clone();
-        tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            let gate = store::update_lock(&coordinator.directory)?;
-            if matches!(&change, PolicyChange::SetAdmission { accepting: true })
-                && !coordinator.runtime_can_resume()?
-            {
-                store::admission::local_runtime_snapshot(
-                    &coordinator.directory,
-                    &administrator,
-                    assertion.as_ref(),
-                )?;
-                return Err(super::drain::Error::RestartRequired.error());
+        self.store_write(move |gate| match input.change {
+            Edit::User(edit) => coordinator.apply_change(gate, &writer, expected, edit, |user| {
+                Updated::Identity(user.into())
+            }),
+            Edit::Credential(edit) => {
+                coordinator.apply_change(gate, &writer, expected, edit, |issued| {
+                    Updated::Identity(issued.into())
+                })
             }
-            let mut publication = Publication {
-                reader: &coordinator.reader,
-                uncertain: true,
-            };
-            let result = match assertion {
-                Some(assertion) => store::apply_policy_asserted(
-                    &coordinator.directory,
-                    &administrator,
-                    expected_revision,
-                    change,
-                    &gate,
-                    &assertion,
-                ),
-                None => store::apply_policy(
-                    &coordinator.directory,
-                    &administrator,
-                    expected_revision,
-                    change,
-                    &gate,
-                ),
-            };
-            let store::ChangeResult {
-                policy,
-                user,
-                credential,
-                secret,
-                routing,
-                presets,
-            } = match result {
-                Ok(result) => result,
-                Err(error) => {
-                    publication.reject(&error);
-                    return Err(error);
-                }
-            };
-            let revision = policy.revision;
-            coordinator
-                .reader
-                .publish(policy)
-                .map_err(|_| io::Error::other(Error::PublicationFailed))?;
-            let running = coordinator.running.load(Ordering::Acquire);
-            if running {
-                store::record_applied(&coordinator.directory, revision)?;
+            Edit::Routing(edit) => {
+                coordinator.apply_change(gate, &writer, expected, edit, Updated::Routing)
             }
-            publication.uncertain = false;
-            Ok(Change {
-                revision,
-                running,
-                user,
-                credential,
-                secret,
-                routing,
-                presets,
-            })
+            Edit::UserPresets(edit) => {
+                coordinator.apply_change(gate, &writer, expected, edit, Updated::UserPresets)
+            }
+            Edit::PoolPreset(edit) => {
+                coordinator.apply_change(gate, &writer, expected, edit, Updated::PoolPreset)
+            }
+            Edit::Admission { accepting } => {
+                // A resume depends on the actual listener lifecycle under the writer gate.
+                let edit = admission::SetAdmission {
+                    accepting,
+                    can_resume: !accepting || coordinator.admission_runtime()?.1,
+                };
+                coordinator.apply_change(gate, &writer, expected, edit, |accepting| {
+                    Updated::Admission { accepting }
+                })
+            }
+            Edit::Endpoint(edit) => {
+                // Listener metadata has its own revision and never publishes policy.
+                let inventory = coordinator.endpoint_inventory()?;
+                let revision =
+                    store::endpoints::change(gate, &writer, expected, &inventory, &edit)?;
+                Ok(Saved {
+                    controller_epoch: writer.target.epoch,
+                    revision,
+                    applied: None,
+                    result: Updated::Endpoint {
+                        listener_id: edit.listener_id,
+                    },
+                })
+            }
         })
         .await
-        .map_err(|_| worker_unavailable())?
     }
 
-    pub(super) async fn ownership(self: &Arc<Self>) -> io::Result<store::Ownership> {
-        Ok(self.observe(store::ownership).await?.value)
+    fn apply_change<E: PolicyEdit>(
+        &self,
+        gate: &store::UpdateGuard,
+        writer: &Writer,
+        expected_revision: Revision,
+        change: E,
+        project: impl FnOnce(E::Output) -> Updated,
+    ) -> io::Result<Saved> {
+        let mut publication = Publication {
+            reader: &self.reader,
+            uncertain: true,
+        };
+        let store::Committed { policy, value } =
+            store::apply_policy(gate, writer, expected_revision, change)
+                .inspect_err(|error| publication.reject(error))?;
+        let (revision, running) = self.publish(gate, policy)?;
+        publication.uncertain = false;
+        Ok(Saved {
+            controller_epoch: writer.target.epoch,
+            revision,
+            applied: Some(running),
+            result: project(value),
+        })
+    }
+
+    /// Publish a committed candidate while the caller retains its writer,
+    /// update gate and Publication guard through any subsequent receipt write.
+    fn publish(
+        &self,
+        gate: &store::UpdateGuard,
+        policy: crate::access::Policy,
+    ) -> io::Result<(Revision, bool)> {
+        let revision = policy.revision();
+        self.reader
+            .publish(policy)
+            .map_err(|_| io::Error::other(Error::PublicationFailed))?;
+        let running = self.running.load(Ordering::Acquire);
+        if running {
+            // The edit has already committed. A checkpoint failure must never
+            // look like a retryable pre-commit conflict to a caller.
+            store::record_applied(gate, revision)
+                .map_err(|_| io::Error::other(Error::PublicationFailed))?;
+        }
+        Ok((revision, running))
     }
 
     /// An explicit local administrator may change the owner, not silently edit
-    /// a remotely managed resource. Epoch CAS and actor checks belong to SQL.
+    /// a remotely managed resource. This metadata write does not replace the
+    /// proxy policy; an unknown owner result is returned without fencing it.
     pub(super) async fn set_owner(
         self: &Arc<Self>,
-        administrator: String,
-        expected_epoch: u64,
-        controller: Option<String>,
+        administrator: AdminId,
+        expected_epoch: Revision,
+        controller: Option<NodeId>,
     ) -> io::Result<store::Ownership> {
-        let permit = self.writer().await?;
-        let coordinator = self.clone();
-        tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            let gate = store::update_lock(&coordinator.directory)?;
-            let mut publication = Publication {
-                reader: &coordinator.reader,
-                uncertain: true,
-            };
-            match store::set_owner(
-                &coordinator.directory,
-                &gate,
-                &administrator,
-                expected_epoch,
-                controller.as_deref(),
-            ) {
-                Ok(owner) => {
-                    publication.uncertain = false;
-                    Ok(owner)
-                }
-                Err(error) => {
-                    publication.reject(&error);
-                    Err(error)
-                }
-            }
+        self.store_write(move |gate| {
+            store::set_owner(gate, &administrator, expected_epoch, controller.as_ref())
         })
         .await
-        .map_err(|_| worker_unavailable())?
-    }
-
-    /// The TLS identity is supplied by the node transport; JSON cannot create
-    /// it. SQL checks that identity, owner/epoch, sequence, digest and CAS in its
-    /// single immediate transaction while this worker retains the update gate.
-    pub(super) async fn command(
-        self: &Arc<Self>,
-        authorization: store::RemoteAuthorization,
-        command: store::Command,
-    ) -> io::Result<CommandResult> {
-        let permit = self.writer().await?;
-        let coordinator = self.clone();
-        tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            let gate = store::update_lock(&coordinator.directory)?;
-            let can_resume = coordinator.runtime_can_resume()?;
-            let mut publication = Publication {
-                reader: &coordinator.reader,
-                uncertain: true,
-            };
-            let outcome = match store::apply_command_with_admission(
-                &coordinator.directory,
-                &gate,
-                &authorization,
-                command,
-                can_resume,
-            ) {
-                Ok(outcome) => outcome,
-                Err(error) => {
-                    publication.reject(&error);
-                    return Err(error);
-                }
-            };
-            match outcome {
-                store::CommandOutcome::Accepted {
-                    change,
-                    mut receipt,
-                } => {
-                    let store::ChangeResult {
-                        policy,
-                        user,
-                        credential,
-                        secret,
-                        routing,
-                        presets,
-                    } = *change;
-                    let revision = policy.revision;
-                    coordinator
-                        .reader
-                        .publish(policy)
-                        .map_err(|_| io::Error::other(Error::PublicationFailed))?;
-                    if coordinator.running.load(Ordering::Acquire) {
-                        store::record_applied(&coordinator.directory, revision)?;
-                        store::mark_command_applied(
-                            &coordinator.directory,
-                            &gate,
-                            receipt.epoch,
-                            receipt.command_id,
-                            revision,
-                        )?;
-                        receipt.status = store::ReceiptStatus::Applied;
-                    }
-                    publication.uncertain = false;
-                    Ok(CommandResult {
-                        receipt,
-                        user,
-                        credential,
-                        secret,
-                        routing,
-                        presets,
-                        replayed: false,
-                    })
-                }
-                store::CommandOutcome::Replayed(receipt) => {
-                    publication.uncertain = false;
-                    Ok(CommandResult {
-                        receipt,
-                        user: None,
-                        credential: None,
-                        secret: None,
-                        routing: None,
-                        presets: None,
-                        replayed: true,
-                    })
-                }
-                store::CommandOutcome::Rejected(receipt) => {
-                    publication.uncertain = false;
-                    Ok(CommandResult {
-                        receipt,
-                        user: None,
-                        credential: None,
-                        secret: None,
-                        routing: None,
-                        presets: None,
-                        replayed: false,
-                    })
-                }
-            }
-        })
-        .await
-        .map_err(|_| worker_unavailable())?
     }
 
     /// Install only the actual ready runtime, once. The synchronous runner keeps
@@ -968,192 +567,133 @@ impl Coordinator {
         })
     }
 
-    /// A stopped listener cannot be resumed by publishing accepting=true. An
-    /// API-only node can still save the policy for its next explicit startup.
-    fn runtime_can_resume(&self) -> io::Result<bool> {
-        if let Some(service) = self.service() {
-            let view = service.snapshot()?;
-            if view.phase != proxy::service::Phase::Running {
-                return Ok(false);
+    /// Read the service generation once. A managed service needs a running
+    /// listener to resume. An API-only node may save admission for next startup.
+    fn current_runtime(&self) -> io::Result<(Option<proxy::Lifecycle>, bool)> {
+        match self.service() {
+            Some(service) => {
+                let view = service.snapshot()?;
+                Ok((view.runtime, view.phase == proxy::service::Phase::Running))
             }
+            None => Ok((self.runtime.get().cloned(), true)),
         }
-        self.current_runtime()?
-            .as_ref()
-            .map(|runtime| {
-                runtime
-                    .snapshot()
-                    .map(|view| view.phase == proxy::Phase::Serving)
-            })
-            .unwrap_or(Ok(true))
     }
 
-    /// Cold local collection only: inspect the installed runtime without SQL,
-    /// queue admission or network work. A poisoned snapshot remains an error,
-    /// distinct from a node that has no configured forwarding runtime.
-    pub(in crate::manage) fn runtime_observation(&self) -> io::Result<Option<proxy::View>> {
-        self.current_runtime()?
+    fn admission_runtime(&self) -> io::Result<(Option<proxy::View>, bool)> {
+        let (runtime, available) = self.current_runtime()?;
+        let view = runtime
             .as_ref()
             .map(proxy::Lifecycle::snapshot)
-            .transpose()
+            .transpose()?;
+        let can_resume = available
+            && view
+                .as_ref()
+                .is_none_or(|v| v.phase == proxy::Phase::Serving);
+        Ok((view, can_resume))
     }
 
-    fn current_runtime(&self) -> io::Result<Option<proxy::Lifecycle>> {
-        match self.service() {
-            Some(service) => Ok(service.snapshot()?.runtime),
-            None => Ok(self.runtime.get().cloned()),
-        }
+    /// Collect process facts without SQL or network work.
+    pub(in crate::manage) fn runtime_observation(&self) -> io::Result<Option<proxy::View>> {
+        self.admission_runtime().map(|(view, _)| view)
     }
 
-    fn runtime_view(&self, saved: admission::Snapshot) -> io::Result<drain::Status> {
-        let view = self.runtime_observation()?;
-        let active = view
-            .as_ref()
-            .and_then(|_| self.reader.admission().ok())
+    fn live_operations(&self, saved: &admission::Snapshot) -> Option<u64> {
+        self.reader
+            .admission()
+            .ok()
             .filter(|live| {
                 live.revision == saved.saved_revision && live.accepting == saved.accepting
             })
-            .map(|live| live.active_operations);
-        let value = drain::Status::new(saved, view, active);
-        value.validate(&value.node_id)?;
-        Ok(value)
+            .map(|live| live.active_operations)
+    }
+
+    /// Resolve one explicitly selected generation in the authorized snapshot.
+    pub(super) async fn credential_secret(
+        self: &Arc<Self>,
+        authority: admission::Authority,
+        credential: CredentialId,
+        input: views::SecretRequest,
+    ) -> io::Result<views::CredentialSecret> {
+        self.read(move |directory| {
+            let target = admission::Assertion {
+                node_id: input.expected_node_id,
+                epoch: input.controller_epoch,
+            };
+            store::secrets::reveal(
+                directory,
+                &authority,
+                &target,
+                &input.user_id,
+                &credential,
+                input.verifier_revision,
+            )
+            .map(Into::into)
+        })
+        .await
     }
 
     /// Observe current non-secret facts, or only the exact retained request.
     /// Replaced runtime/operation identities are never silently rebound.
     pub(in crate::manage) async fn runtime_status(
         self: &Arc<Self>,
-        administrator: String,
-        exact: Option<(String, String)>,
+        authority: admission::Authority,
+        exact: Option<(RuntimeId, DrainRequestId)>,
     ) -> io::Result<drain::Status> {
-        self.runtime_status_as(Authority::Local(administrator), exact)
-            .await
-    }
-
-    /// A verified peer must still be the current owner for every observation,
-    /// including exact requests originally issued before a permission change.
-    pub(in crate::manage) async fn remote_runtime_status(
-        self: &Arc<Self>,
-        authorization: store::RemoteAuthorization,
-        exact: Option<(String, String)>,
-    ) -> io::Result<drain::Status> {
-        self.runtime_status_as(Authority::Remote(authorization), exact)
-            .await
-    }
-
-    async fn runtime_status_as(
-        self: &Arc<Self>,
-        authority: Authority,
-        exact: Option<(String, String)>,
-    ) -> io::Result<drain::Status> {
-        if exact.as_ref().is_some_and(|(runtime, request)| {
-            !store::valid_id(runtime) || !store::valid_id(request)
-        }) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "invalid proxy runtime identity",
-            ));
-        }
-        let permit = self.writer().await?;
         let coordinator = self.clone();
-        tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            let saved = authority.snapshot(&coordinator.directory, None)?;
-            let value = coordinator.runtime_view(saved)?;
-            if let Some((runtime_id, request_id)) = exact {
-                let matches = value.runtime.as_ref().is_some_and(|runtime| {
-                    runtime.runtime_id == runtime_id
-                        && runtime
-                            .request
-                            .as_ref()
-                            .is_some_and(|request| request.request_id == request_id)
-                });
-                if !matches {
-                    return Err(io::Error::new(
-                        io::ErrorKind::NotFound,
-                        "proxy drain request not found in this runtime",
-                    ));
-                }
+        self.metadata_write(move |directory| {
+            let saved = authority.snapshot(directory, None)?;
+            let (view, can_resume) = coordinator.admission_runtime()?;
+            let active = view
+                .as_ref()
+                .and_then(|_| coordinator.live_operations(&saved));
+            // Deactivation can race the sample. Report the count during drain
+            // but advertise live admission only if the listener still runs.
+            let value =
+                drain::Status::new(saved, view, active, coordinator.is_running(), can_resume);
+            if let Some((runtime_id, request_id)) = exact
+                && !value.matches(&runtime_id, &request_id)
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "proxy drain request not found in this runtime",
+                ));
             }
             Ok(value)
         })
         .await
-        .map_err(|_| worker_unavailable())?
     }
 
-    /// Accept one already-paused local request. Cancellation of the HTTP wait
-    /// does not interrupt this worker or the forwarding supervisor afterwards.
+    /// A remote administrator is attribution by the verified controller.
+    /// Only the controller's TLS identity can authorize a delegated drain.
     pub(in crate::manage) async fn request_drain(
         self: &Arc<Self>,
-        administrator: String,
+        administrator: AdminId,
+        peer: Option<store::RemoteAuthorization>,
         request: drain::Request,
     ) -> io::Result<drain::Status> {
-        let actor = proxy::DrainActor::Local {
-            administrator_id: administrator.clone(),
+        let authority = match peer {
+            Some(peer) => admission::Authority::Remote(peer),
+            None => admission::Authority::Local(administrator.clone()),
         };
-        self.request_drain_as(Authority::Local(administrator), actor, request)
-            .await
-    }
-
-    /// The foreign administrator is an audit claim by the already verified
-    /// owner. It is never treated as a local administrator or control grant.
-    pub(in crate::manage) async fn request_remote_drain(
-        self: &Arc<Self>,
-        authorization: store::RemoteAuthorization,
-        source_administrator: String,
-        request: drain::Request,
-    ) -> io::Result<drain::Status> {
-        if !store::valid_id(&source_administrator) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "invalid proxy runtime actor",
-            ));
-        }
-        let actor = proxy::DrainActor::Remote {
-            controller_node_id: authorization.node_id.clone(),
-            administrator_id: source_administrator,
-        };
-        self.request_drain_as(Authority::Remote(authorization), actor, request)
-            .await
-    }
-
-    async fn request_drain_as(
-        self: &Arc<Self>,
-        authority: Authority,
-        actor: proxy::DrainActor,
-        request: drain::Request,
-    ) -> io::Result<drain::Status> {
-        let (epoch, revision) = request.numbers()?;
-        let permit = self.writer().await?;
         let coordinator = self.clone();
-        tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            let _gate = store::update_lock(&coordinator.directory)?;
+        self.store_write(move |gate| {
             let saved = authority.snapshot(
-                &coordinator.directory,
+                gate.directory(),
                 Some(&admission::Assertion {
                     node_id: request.expected_node_id.clone(),
-                    epoch,
+                    epoch: request.expected_epoch,
                 }),
             )?;
-            let runtime = coordinator
-                .current_runtime()?
-                .ok_or_else(|| drain::Error::Unavailable.error())?;
-            let current = runtime.snapshot()?;
+            let (runtime, _) = coordinator.current_runtime()?;
+            let runtime = runtime.ok_or_else(|| drain::Error::Unavailable.error())?;
             let intent = proxy::DrainIntent {
-                node_id: request.expected_node_id,
-                request_id: request.request_id,
-                epoch,
-                revision,
-                actor,
+                request,
+                controller_node_id: saved.ownership.controller_node_id.clone(),
+                administrator_id: administrator,
             };
-            if current.intent.is_none() {
-                if current.runtime_id != request.runtime_id {
-                    return Err(io::Error::new(
-                        io::ErrorKind::AlreadyExists,
-                        proxy::Error::RuntimeChanged,
-                    ));
-                }
-                if saved.saved_revision != revision {
+            let active = coordinator.live_operations(&saved);
+            let accepted = runtime.request(intent, |request| {
+                if saved.saved_revision != request.expected_revision {
                     return Err(io::Error::new(
                         io::ErrorKind::AlreadyExists,
                         "proxy policy revision changed",
@@ -1162,39 +702,30 @@ impl Coordinator {
                 if saved.accepting {
                     return Err(drain::Error::AdmissionNotPaused.error());
                 }
-                let live = coordinator
-                    .reader
-                    .admission()
-                    .map_err(|_| drain::Error::PolicyUnavailable.error())?;
-                if !coordinator.running.load(Ordering::Acquire)
-                    || live.revision != revision
-                    || live.accepting
-                {
+                if !coordinator.is_running() || active.is_none() {
                     return Err(drain::Error::PolicyUnavailable.error());
                 }
-            }
-            runtime.request(&request.runtime_id, intent)?;
-            // Listener acceptance is no longer advertised as live. The Reader
-            // still owns paused policy and the traffic runner keeps sampling.
+                Ok(())
+            })?;
+            // Existing operations keep their leases while the listeners drain.
             coordinator.deactivate();
-            coordinator.runtime_view(saved)
+            Ok(drain::Status::new(
+                saved,
+                Some(accepted),
+                active,
+                false,
+                false,
+            ))
         })
         .await
-        .map_err(|_| worker_unavailable())?
     }
 
     pub(in crate::manage) fn configure_service(
         &self,
-        node_id: String,
+        node_id: NodeId,
         control: proxy::service::Control,
     ) -> io::Result<()> {
-        if !store::valid_id(&node_id) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "invalid service node",
-            ));
-        }
-        if self.runtime.get().is_some() || self.endpoints.get().is_some() {
+        if self.runtime.get().is_some() || self.endpoint_inventory.get().is_some() {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
                 "startup-file proxy is already configured",
@@ -1220,90 +751,22 @@ impl Coordinator {
     pub(in crate::manage) async fn service_writer(
         self: &Arc<Self>,
     ) -> io::Result<OwnedSemaphorePermit> {
-        self.writer().await
+        self.writers.acquire().await
     }
 
     /// Caller owns the writer permit and directory-bound update guard,
     /// and has already observed actual bind readiness. On uncertain publication
     /// the Reader fails closed, as in ordinary startup activation.
-    pub(in crate::manage) fn service_activate(&self, gate: &store::UpdateGuard) -> io::Result<()> {
-        self._author.ensure(&self.directory)?;
+    pub(in crate::manage) fn activate_locked(&self, gate: &store::UpdateGuard) -> io::Result<()> {
+        self.author.ensure(gate.directory())?;
         let mut publication = Publication {
             reader: &self.reader,
             uncertain: true,
         };
-        store::proxy_service::record_applied(&self.directory, gate, self.reader.revision()?)?;
+        store::record_applied(gate, self.reader.revision()?)?;
         self.running.store(true, Ordering::Release);
         publication.uncertain = false;
         Ok(())
-    }
-
-    /// Sample saved identity/ownership and the live admission view in writer
-    /// order. An unreadable live count is unknown, not zero. This does not wait
-    /// for existing operations, flush protocol buffers, or change admission.
-    pub(in crate::manage) async fn maintenance(
-        self: &Arc<Self>,
-        authorization: Option<store::RemoteAuthorization>,
-    ) -> io::Result<maintenance::Status> {
-        let permit = self.writer().await?;
-        let coordinator = self.clone();
-        tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            let saved = match authorization {
-                Some(authorization) => {
-                    admission::remote_snapshot(&coordinator.directory, &authorization)?
-                }
-                None => admission::snapshot(&coordinator.directory)?,
-            };
-            let running = coordinator.running.load(Ordering::Acquire);
-            let mut live = running
-                .then(|| coordinator.reader.admission().ok())
-                .flatten()
-                .filter(|live| {
-                    live.revision == saved.saved_revision && live.accepting == saved.accepting
-                });
-            // Deactivation does not take the writer permit. Recheck after the
-            // Reader sample so a stopped runtime cannot retain a live count.
-            // Activation does take this permit, so it cannot race false->true.
-            let running = running && coordinator.running.load(Ordering::Acquire);
-            if !running {
-                live = None;
-            }
-            Ok(maintenance::Status {
-                node_id: saved.node_id,
-                ownership: saved.ownership.into(),
-                saved_revision: saved.saved_revision.to_string(),
-                durable_applied_revision: saved
-                    .durable_applied_revision
-                    .map(|value| value.to_string()),
-                running,
-                saved_accepting: saved.accepting,
-                applied_revision: live.as_ref().map(|value| value.revision.to_string()),
-                runtime_accepting: live.as_ref().map(|value| value.accepting),
-                active_operations: live.map(|value| value.active_operations.to_string()),
-            })
-        })
-        .await
-        .map_err(|_| worker_unavailable())?
-    }
-
-    /// Apply one administrator-confirmed local intent. Node identity and owner
-    /// epoch are asserted in the same transaction as policy CAS and audit. A
-    /// cancelled HTTP waiter does not cancel the worker or repeat the mutation.
-    pub(in crate::manage) async fn change_admission(
-        self: &Arc<Self>,
-        administrator: String,
-        expected_revision: u64,
-        assertion: admission::Assertion,
-        accepting: bool,
-    ) -> io::Result<Change> {
-        self.change_asserted(
-            administrator,
-            expected_revision,
-            PolicyChange::SetAdmission { accepting },
-            Some(assertion),
-        )
-        .await
     }
 
     /// Persist a server-issued identity before executing a non-secret user edit.
@@ -1314,22 +777,8 @@ impl Coordinator {
         caller: Caller,
         input: Input,
     ) -> io::Result<Operation> {
-        let permit = self.writer().await?;
-        let coordinator = self.clone();
-        tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            let gate = store::update_lock(&coordinator.directory)?;
-            match &caller {
-                Caller::Administrator(id) => {
-                    operations::reserve(&coordinator.directory, &gate, id, &input)
-                }
-                Caller::Automation(_) => {
-                    operations::reserve_as(&coordinator.directory, &gate, &caller, &input)
-                }
-            }
-        })
-        .await
-        .map_err(|_| worker_unavailable())?
+        self.store_write(move |gate| operations::reserve(gate, &caller, &input))
+            .await
     }
 
     /// Execute an existing, bound operation at most once. Only the first saved
@@ -1339,14 +788,11 @@ impl Coordinator {
     pub(in crate::manage) async fn execute_user_operation(
         self: &Arc<Self>,
         caller: Caller,
-        id: String,
+        id: OperationId,
         input: Input,
     ) -> io::Result<Operation> {
-        let permit = self.writer().await?;
         let coordinator = self.clone();
-        tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            let gate = store::update_lock(&coordinator.directory)?;
+        self.store_write(move |gate| {
             // An unwind or uncertain commit must fail closed even if the HTTP
             // future was dropped. Known metadata/pre-commit failures clear this
             // guard explicitly and do not invalidate the unchanged Reader.
@@ -1354,14 +800,7 @@ impl Coordinator {
                 reader: &coordinator.reader,
                 uncertain: true,
             };
-            let executed = match &caller {
-                Caller::Administrator(administrator) => {
-                    operations::execute(&coordinator.directory, &gate, administrator, &id, input)
-                }
-                Caller::Automation(_) => {
-                    operations::execute_as(&coordinator.directory, &gate, &caller, &id, input)
-                }
-            };
+            let executed = operations::execute(gate, &caller, &id, input);
             let outcome = match executed {
                 Ok(outcome) => outcome,
                 Err(error) => {
@@ -1370,15 +809,8 @@ impl Coordinator {
                 }
             };
             let operation = match outcome {
-                Outcome::Accepted { change, operation } => {
-                    let revision = change.policy.revision;
-                    coordinator
-                        .reader
-                        .publish(change.policy)
-                        .map_err(|_| io::Error::other(Error::PublicationFailed))?;
-                    if coordinator.running.load(Ordering::Acquire) {
-                        store::record_applied(&coordinator.directory, revision)?;
-                    }
+                Outcome::Accepted { policy, operation } => {
+                    coordinator.publish(gate, *policy)?;
                     operation
                 }
                 Outcome::Replayed(operation) | Outcome::Rejected(operation) => operation,
@@ -1387,60 +819,22 @@ impl Coordinator {
             Ok(operation)
         })
         .await
-        .map_err(|_| worker_unavailable())?
-    }
-
-    pub(in crate::manage) async fn targets_write<T: Send + 'static>(
-        self: &Arc<Self>,
-        operation: impl FnOnce(&Path) -> io::Result<T> + Send + 'static,
-    ) -> io::Result<T> {
-        self.targets_write_guarded((), operation).await
-    }
-
-    /// An accepted operation owns its external peer/delivery guard through the
-    /// actual writer, not its cancellable waiter or short SQL callback.
-    /// Each store keeps its commit boundary; no network delivery belongs here.
-    pub(in crate::manage) async fn targets_write_guarded<G: Send + 'static, T: Send + 'static>(
-        self: &Arc<Self>,
-        guard: G,
-        operation: impl FnOnce(&Path) -> io::Result<T> + Send + 'static,
-    ) -> io::Result<T> {
-        let permit = self.writer().await?;
-        let coordinator = self.clone();
-        tokio::task::spawn_blocking(move || {
-            let (_permit, _guard) = (permit, guard);
-            operation(&coordinator.directory)
-        })
-        .await
-        .map_err(|_| worker_unavailable())?
-    }
-
-    /// Accepted work retains writer admission through commit and RAM
-    /// publication. A cancelled waiter cannot skip the continuation; it runs
-    /// with no borrowed SQL or network work.
-    pub(in crate::manage) async fn history_write_then<T: Send + 'static, R: Send + 'static>(
-        self: &Arc<Self>,
-        operation: impl FnOnce(&Path, &store::UpdateGuard) -> io::Result<T> + Send + 'static,
-        finish: impl FnOnce(T) -> io::Result<R> + Send + 'static,
-    ) -> io::Result<R> {
-        self.store_write_staged(move |dir, gate| {
-            let value = operation(dir, gate)?;
-            finish(value)
-        })
-        .await
-        .map_err(|failure| failure.error)
     }
 
     /// Report admission, update-lock and store failures separately. The worker
     /// owns the permit through commit; cancellation cannot interrupt that work.
     pub(in crate::manage) async fn store_write_staged<T: Send + 'static>(
         self: &Arc<Self>,
-        operation: impl FnOnce(&Path, &store::UpdateGuard) -> io::Result<T> + Send + 'static,
+        operation: impl FnOnce(&store::UpdateGuard) -> io::Result<T> + Send + 'static,
     ) -> Result<T, TrafficWriteFailure> {
-        let permit = self.writer().await.map_err(|error| TrafficWriteFailure {
-            stage: TrafficWriteStage::Admission,
-            error,
-        })?;
+        let permit = self
+            .writers
+            .acquire()
+            .await
+            .map_err(|error| TrafficWriteFailure {
+                stage: TrafficWriteStage::Admission,
+                error,
+            })?;
         let coordinator = self.clone();
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
@@ -1450,7 +844,7 @@ impl Coordinator {
                     error,
                 }
             })?;
-            operation(&coordinator.directory, &gate).map_err(|error| TrafficWriteFailure {
+            operation(&gate).map_err(|error| TrafficWriteFailure {
                 stage: TrafficWriteStage::Store,
                 error,
             })
@@ -1466,7 +860,7 @@ impl Coordinator {
     pub(in crate::manage) async fn witness_inspect(
         self: &Arc<Self>,
         authorization: store::RemoteAuthorization,
-        binding: String,
+        binding: BindingId,
     ) -> io::Result<Record> {
         self.read(move |dir| store::witness::remote_inspect(dir, &authorization, &binding))
             .await
@@ -1481,21 +875,10 @@ impl Coordinator {
         input: Transition,
         confirm: bool,
     ) -> io::Result<Record> {
-        let permit = self.writer().await?;
-        let coordinator = self.clone();
-        tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            let gate = store::update_lock(&coordinator.directory)?;
-            store::witness::transition(
-                &coordinator.directory,
-                &gate,
-                &authorization,
-                &input,
-                confirm,
-            )
+        self.store_write(move |gate| {
+            store::witness::transition(gate, &authorization, &input, confirm)
         })
         .await
-        .map_err(|_| worker_unavailable())?
     }
 }
 

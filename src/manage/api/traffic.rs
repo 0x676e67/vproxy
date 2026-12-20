@@ -3,115 +3,94 @@
 
 use super::*;
 use crate::{
-    access::traffic::{PROTOCOL_COUNT, PoolSnapshot, Protocol, SeriesSnapshot, protocol_index},
+    access::traffic::{PROTOCOL_COUNT, PROTOCOLS, Protocol, protocol_index},
+    access::{
+        Id,
+        revision::{Counter, Sequence},
+    },
     manage::{
-        store::traffic::{self as durable, Resolution, Scope},
+        MeterId, RunId, contract,
+        store::traffic::{self as durable, BucketRequest, Resolution, Scope},
         traffic as collector,
     },
     traffic::Snapshot,
 };
 
-const DEFINITION: &str = "accepted_effective_payload_v1";
+#[derive(utoipa::OpenApi)]
+#[openapi(components(schemas(TotalView, BucketTotal, Bucket)))]
+pub(super) struct Contract;
 
-pub(super) fn routes(state: Arc<AppState>) -> Router<Arc<AppState>> {
-    Router::new()
-        .route("/api/v1/proxy/traffic", get(totals))
-        .route("/api/v1/proxy/traffic/buckets", get(buckets))
-        .route_layer(middleware::from_fn_with_state(state, users::authenticated))
+pub(in crate::manage) const DEFINITION: &str = "accepted_effective_payload_v1";
+pub(super) const MAX_RESPONSE_BYTES: usize = 64 * 1024;
+
+fn scope_schema(kinds: &[&str]) -> utoipa::openapi::schema::ObjectBuilder {
+    utoipa::openapi::schema::ObjectBuilder::new()
+        .schema_type(utoipa::openapi::schema::Type::String)
+        .enum_values(Some(kinds.iter().copied()))
+        .default(Some(Scope::NODE.into()))
 }
 
-pub(super) struct Query {
-    /// Explicit opt-in; existing v1 callers retain the HTTP-family projection.
-    pub(super) split: bool,
-    pub(super) scope: Scope,
-    pub(super) protocol: Option<Protocol>,
-    pub(super) resolution: Resolution,
-    pub(super) after: Option<u64>,
-    pub(super) limit: u32,
+fn totals_scope() -> utoipa::openapi::schema::ObjectBuilder {
+    scope_schema(&Scope::KINDS)
 }
 
-pub(super) fn query(uri: &Uri, history: bool) -> Result<Query, ApiError> {
-    let raw = uri.query().unwrap_or_default();
-    if raw.len() > 1024 {
-        return Err(invalid());
-    }
-    let mut seen = std::collections::HashSet::new();
-    let (mut scope, mut id, mut protocol, mut resolution, mut after, mut limit) =
-        (None, None, None, None, None, None);
-    let mut split = false;
-    for (key, value) in url::form_urlencoded::parse(raw.as_bytes()) {
-        if !seen.insert(key.clone()) {
-            return Err(invalid());
-        }
-        match key.as_ref() {
-            "scope" => scope = Some(value.into_owned()),
-            "id" => {
-                let mut decoded = [0; 16];
-                if value.len() != 22
-                    || !matches!(
-                        URL_SAFE_NO_PAD.decode_slice(value.as_bytes(), &mut decoded),
-                        Ok(16)
-                    )
-                    || URL_SAFE_NO_PAD.encode(decoded) != value
-                {
-                    return Err(invalid());
-                }
-                id = Some(value.into_owned());
-            }
-            "protocol" => {
-                protocol = Some(match value.as_ref() {
-                    "http" => Protocol::Http,
-                    "https" => Protocol::Https,
-                    "http_legacy" => Protocol::HttpLegacy,
-                    "socks5" => Protocol::Socks5,
-                    "masque" => Protocol::Masque,
-                    _ => return Err(invalid()),
-                })
-            }
-            "protocol_format" if value == "split" => split = true,
-            "resolution" if history => {
-                resolution = Some(match value.as_ref() {
-                    "minute" => Resolution::Minute,
-                    "hour" => Resolution::Hour,
-                    "day" => Resolution::Day,
-                    _ => return Err(invalid()),
-                })
-            }
-            "after" if history => after = Some(decimal(&value)?),
-            "limit" if history => {
-                let size = decimal(&value)?;
-                if !(1..=50).contains(&size) {
-                    return Err(invalid());
-                }
-                limit = Some(u32::try_from(size).map_err(|_| invalid())?);
-            }
-            _ => return Err(invalid()),
-        }
-    }
-    let scope = match (scope.as_deref().unwrap_or("node"), id) {
-        ("node", None) => Scope::Node,
-        ("user", Some(id)) => Scope::User(id),
-        ("credential", Some(id)) if !history => Scope::Credential(id),
-        ("pool", Some(id)) => Scope::Pool(id),
-        _ => return Err(invalid()),
-    };
-    if !split && matches!(protocol, Some(Protocol::Https | Protocol::HttpLegacy)) {
-        return Err(invalid());
-    }
-    Ok(Query {
-        split,
+fn buckets_scope() -> utoipa::openapi::schema::ObjectBuilder {
+    scope_schema(&BucketRequest::KINDS)
+}
+
+// A query can put id before scope. Scope::parse selects the ID type once
+// both fields are available, before any local read or node request.
+#[derive(Deserialize, utoipa::IntoParams)]
+#[serde(deny_unknown_fields)]
+#[into_params(parameter_in = Query)]
+pub(super) struct TotalsQuery {
+    #[param(schema_with = totals_scope)]
+    scope: Option<String>,
+    #[param(schema_with = contract::reference::<Id<Scope>>)]
+    id: Option<String>,
+    protocol: Option<Protocol>,
+}
+
+#[derive(Deserialize, utoipa::IntoParams)]
+#[serde(deny_unknown_fields)]
+#[into_params(parameter_in = Query)]
+pub(super) struct BucketsQuery {
+    #[param(schema_with = buckets_scope)]
+    scope: Option<String>,
+    #[param(schema_with = contract::reference::<Id<Scope>>)]
+    id: Option<String>,
+    protocol: Option<Protocol>,
+    #[param(default = "hour")]
+    resolution: Option<Resolution>,
+    #[param(schema_with = contract::traffic_cursor)]
+    after: Option<Counter>,
+    #[param(schema_with = pagination::limit_schema::<{ pagination::DEFAULT_LIMIT }, { durable::MAX_PAGE }>)]
+    limit: Option<Counter>,
+}
+
+pub(in crate::manage) fn totals_query(uri: &Uri) -> Result<(Scope, Option<Protocol>), ApiError> {
+    let input: TotalsQuery =
+        pagination::parameters(uri, pagination::MAX_QUERY_BYTES).ok_or_else(invalid)?;
+    let scope = Scope::parse(input.scope.as_deref(), input.id.as_deref()).ok_or_else(invalid)?;
+    Ok((scope, input.protocol))
+}
+
+pub(in crate::manage) fn buckets_query(
+    uri: &Uri,
+) -> Result<(BucketRequest, Option<Protocol>), ApiError> {
+    let input: BucketsQuery =
+        pagination::parameters(uri, pagination::MAX_QUERY_BYTES).ok_or_else(invalid)?;
+    let scope = Scope::parse(input.scope.as_deref(), input.id.as_deref()).ok_or_else(invalid)?;
+    let request = BucketRequest::new(
         scope,
-        protocol,
-        resolution: resolution.unwrap_or(Resolution::Hour),
-        after,
-        limit: limit.unwrap_or(25),
-    })
-}
-
-fn decimal(value: &str) -> Result<u64, ApiError> {
-    crate::manage::views::number(value)
-        .filter(|value| *value <= 9_007_199_254_740_991)
-        .ok_or_else(invalid)
+        input.resolution.unwrap_or(Resolution::Hour),
+        input.after.map(Counter::get),
+        input
+            .limit
+            .map_or(u64::from(pagination::DEFAULT_LIMIT), Counter::get),
+    )
+    .ok_or_else(invalid)?;
+    Ok((request, input.protocol))
 }
 
 fn invalid() -> ApiError {
@@ -135,58 +114,43 @@ fn handle(state: &AppState) -> Result<&collector::Handle, ApiError> {
         .ok_or_else(|| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "traffic_unavailable"))
 }
 
-#[derive(Serialize)]
-struct ScopeView<'a> {
-    kind: &'static str,
-    id: Option<&'a str>,
+fn history_scope() -> utoipa::openapi::Ref {
+    utoipa::openapi::Ref::from_schema_name("TrafficHistoryScope")
 }
 
-fn scope_view(scope: &Scope) -> ScopeView<'_> {
-    match scope {
-        Scope::Node => ScopeView {
-            kind: "node",
-            id: None,
-        },
-        Scope::User(id) => ScopeView {
-            kind: "user",
-            id: Some(id),
-        },
-        Scope::Credential(id) => ScopeView {
-            kind: "credential",
-            id: Some(id),
-        },
-        Scope::Pool(id) => ScopeView {
-            kind: "pool",
-            id: Some(id),
-        },
-    }
+fn definition_schema() -> utoipa::openapi::schema::ObjectBuilder {
+    utoipa::openapi::schema::ObjectBuilder::new()
+        .schema_type(utoipa::openapi::schema::Type::String)
+        .enum_values(Some([DEFINITION]))
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
+#[schema(as = TrafficMetadata)]
 struct Metadata<'a> {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    http_split: Option<bool>,
+    #[schema(schema_with = definition_schema)]
     definition: &'static str,
-    origin_node_id: &'a str,
-    meter_epoch: &'a str,
+    origin_node_id: &'a NodeId,
+    meter_epoch: &'a MeterId,
+    #[schema(schema_with = contract::observation_time, required)]
     meter_started_at_unix_ms: Option<u64>,
-    checkpoint_cursor: String,
+    checkpoint_cursor: Sequence,
+    #[schema(schema_with = contract::observation_time, required)]
     last_checkpoint_at_unix_ms: Option<u64>,
     last_run_clean: bool,
     loss_possible: bool,
     history_gap: bool,
     time_uncertain: bool,
+    #[schema(schema_with = contract::observation_time, required)]
     observed_at_unix_ms: Option<u64>,
 }
 
-fn metadata(status: &durable::Status, split: bool) -> Metadata<'_> {
+fn metadata(status: &durable::Status) -> Metadata<'_> {
     Metadata {
-        http_split: split.then_some(status.http_split),
         definition: DEFINITION,
         origin_node_id: &status.node_id,
         meter_epoch: &status.meter_epoch,
         meter_started_at_unix_ms: status.meter_started_at,
-        checkpoint_cursor: status.cursor.to_string(),
+        checkpoint_cursor: status.cursor,
         last_checkpoint_at_unix_ms: status.last_checkpoint_at,
         last_run_clean: status.clean,
         loss_possible: status.loss_possible,
@@ -196,264 +160,268 @@ fn metadata(status: &durable::Status, split: bool) -> Metadata<'_> {
     }
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
+#[schema(as = TrafficTotal)]
 struct TotalView {
     protocol: Protocol,
-    durable_upload_bytes: String,
-    durable_download_bytes: String,
+    durable_upload_bytes: Counter,
+    durable_download_bytes: Counter,
     durable_saturated: bool,
-    live_upload_bytes: Option<String>,
-    live_download_bytes: Option<String>,
+    #[schema(required)]
+    live_upload_bytes: Option<Counter>,
+    #[schema(required)]
+    live_download_bytes: Option<Counter>,
+    #[schema(required)]
     live_saturated: Option<bool>,
 }
 
-fn index(protocol: Protocol) -> usize {
-    protocol_index(protocol)
-}
-
-fn sum(total: &mut Snapshot, value: Snapshot) {
-    *total = total.sum(value);
-}
-
-/// Preserve old API shapes without treating a family total as plain HTTP in the
-/// new format. Older remote sources omit unknown split rows instead of zeros.
-fn project(
-    items: Vec<durable::ProtocolTotal>,
-    split: bool,
-    supported: bool,
-) -> Vec<durable::ProtocolTotal> {
-    if split {
-        return items
-            .into_iter()
-            .filter(|row| supported || !matches!(row.protocol, Protocol::Http | Protocol::Https))
-            .collect();
-    }
-    let mut values = [None; PROTOCOL_COUNT];
-    for row in items {
-        let protocol = if matches!(
-            row.protocol,
-            Protocol::HttpLegacy | Protocol::Http | Protocol::Https
-        ) {
-            Protocol::Http
-        } else {
-            row.protocol
-        };
-        let value = &mut values[index(protocol)];
-        *value = Some(value.map_or(row.value, |old: Snapshot| old.sum(row.value)));
-    }
-    [Protocol::Http, Protocol::Socks5, Protocol::Masque]
+fn project<T>(
+    selected: Option<Protocol>,
+    values: [Option<Snapshot>; PROTOCOL_COUNT],
+    mut row: impl FnMut(Protocol, Snapshot) -> T,
+) -> Vec<T> {
+    PROTOCOLS
         .into_iter()
-        .filter_map(|protocol| {
-            values[index(protocol)].map(|value| durable::ProtocolTotal { protocol, value })
-        })
+        .zip(values)
+        .filter(|(protocol, _)| selected.is_none_or(|choice| choice == *protocol))
+        .filter_map(|(protocol, value)| value.map(|value| row(protocol, value)))
         .collect()
 }
 
-fn live(
-    scope: &Scope,
-    series: Vec<SeriesSnapshot>,
-    pools: Vec<PoolSnapshot>,
-) -> [Snapshot; PROTOCOL_COUNT] {
-    let mut totals = [Snapshot {
-        upload: 0,
-        download: 0,
-        saturated: false,
-    }; PROTOCOL_COUNT];
-    if let Scope::Pool(id) = scope {
-        for row in pools.into_iter().filter(|row| row.pool_id.as_ref() == id) {
-            sum(&mut totals[index(row.protocol)], row.value);
-        }
-    } else {
-        for row in series.into_iter().filter(|row| match scope {
-            Scope::Node => true,
-            Scope::User(id) => row.user_id.as_ref() == id,
-            Scope::Credential(id) => row.credential_id.as_ref() == id,
-            Scope::Pool(_) => false,
-        }) {
-            sum(&mut totals[index(row.protocol)], row.value);
-        }
-    }
-    totals
-}
-
-async fn totals(State(state): State<Arc<AppState>>, uri: Uri) -> Result<Response, ApiError> {
-    let query = query(&uri, false)?;
+/// Read payload traffic totals for one local scope
+///
+/// Omit id for node totals. User, credential and pool totals require id.
+/// Live counters can overlap durable checkpoints. Do not add the two readings.
+#[utoipa::path(
+    get, path = "/api/v1/proxy/traffic", tag = "Traffic observations",
+    params(TotalsQuery),
+    extensions(("x-vproxy-max-query-bytes" = json!(pagination::MAX_QUERY_BYTES)), ("x-vproxy-max-response-bytes" = json!(MAX_RESPONSE_BYTES))),
+    responses(
+        (status = 200, description = "Counters, loss, continuity and checkpoint information.", body = TotalsView),
+    )
+)]
+pub(super) async fn traffic_totals(
+    State(state): State<Arc<AppState>>,
+    uri: Uri,
+) -> Result<Response, ApiError> {
+    let (scope, protocol) = totals_query(&uri)?;
     let observer = handle(&state)?;
-    let policy = state
-        .policy
-        .as_ref()
-        .ok_or_else(|| storage(io::ErrorKind::Unsupported.into()))?;
-    let scope = query.scope.clone();
-    let mut durable = policy
-        .read(move |directory| durable::totals(directory, scope))
-        .await
-        .map_err(storage)?;
-    // Read durable first, then monotonically growing live counters. Reversing
-    // this order can display a checkpoint newer/larger than the live sample.
-    let (series, pools) = observer.sample().await.map_err(storage)?;
+    let (mut durable, live) = observer.totals(scope.clone()).await.map_err(storage)?;
     let observation = observer.observation().map_err(storage)?;
     durable.status.loss_possible =
-        collector::observed_loss(&durable.status, observation.active_run.as_deref());
+        collector::observed_loss(&durable.status, observation.active_run.as_ref());
     if observation.durable.meter_epoch != durable.status.meter_epoch {
         return Err(storage(io::ErrorKind::InvalidData.into()));
     }
-    let active = observation.active_run.is_some();
-    let mut live = live(&query.scope, series, pools);
-    if !query.split {
-        live[3] = live[0].sum(live[3]).sum(live[4]);
-    }
-    let items: Vec<_> = project(durable.items, query.split, durable.status.http_split)
-        .into_iter()
-        .filter(|row| {
-            query
-                .protocol
-                .is_none_or(|protocol| row.protocol == protocol)
-        })
-        .map(|row| {
-            let current = live[index(row.protocol)];
-            TotalView {
-                protocol: row.protocol,
-                durable_upload_bytes: row.value.upload.to_string(),
-                durable_download_bytes: row.value.download.to_string(),
-                durable_saturated: row.value.saturated,
-                live_upload_bytes: active.then(|| current.upload.to_string()),
-                live_download_bytes: active.then(|| current.download.to_string()),
-                live_saturated: active.then_some(current.saturated),
-            }
-        })
-        .collect();
-    Ok(Json(TotalsView {
-        metadata: metadata(&durable.status, query.split),
-        scope: scope_view(&query.scope),
-        active_run_id: observation.active_run,
-        checkpoint_error: observation.checkpoint_error,
-        checkpoint_failure_stage: observation.checkpoint_failure_stage,
-        last_completed_cycle_at_unix_ms: observation.last_completed_at,
-        last_completed_cycle_age_millis: observation.age_millis,
-        items,
-    })
-    .into_response())
+    let current = observation.active_run.as_ref().map(|_| live);
+    let view = totals_view(&scope, protocol, &durable, Some(&observation), current);
+    Ok(Json(view).into_response())
 }
 
-#[derive(Serialize)]
-struct TotalsView<'a> {
+#[derive(Serialize, utoipa::ToSchema)]
+#[schema(as = TrafficTotals)]
+pub(super) struct TotalsView<'a> {
     #[serde(flatten)]
     metadata: Metadata<'a>,
-    scope: ScopeView<'a>,
-    active_run_id: Option<String>,
+    scope: &'a Scope,
+    #[schema(required)]
+    active_run_id: Option<&'a RunId>,
     checkpoint_error: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(required)]
     checkpoint_failure_stage: Option<collector::CheckpointStage>,
+    #[schema(schema_with = contract::observation_time, required)]
     last_completed_cycle_at_unix_ms: Option<u64>,
+    #[schema(schema_with = contract::observation_age, required)]
     last_completed_cycle_age_millis: Option<u64>,
+    #[schema(schema_with = contract::items::<TotalView, PROTOCOL_COUNT>)]
     items: Vec<TotalView>,
 }
 
-/// Project confirmed remote facts through the same browser DTO. A remote run
-/// marker is not proof of a live process, and no live/checkpoint health is
-/// inferred from it. Current remote contact/cache health is a separate source.
-pub(super) fn durable_totals_response(query: &Query, totals: durable::Totals) -> Response {
-    let items = project(totals.items, query.split, totals.status.http_split)
-        .into_iter()
-        .filter(|row| {
-            query
-                .protocol
-                .is_none_or(|protocol| row.protocol == protocol)
-        })
-        .map(|row| TotalView {
-            protocol: row.protocol,
-            durable_upload_bytes: row.value.upload.to_string(),
-            durable_download_bytes: row.value.download.to_string(),
-            durable_saturated: row.value.saturated,
-            live_upload_bytes: None,
-            live_download_bytes: None,
-            live_saturated: None,
-        })
-        .collect();
-    Json(TotalsView {
-        metadata: metadata(&totals.status, query.split),
-        scope: scope_view(&query.scope),
-        active_run_id: None,
-        checkpoint_error: false,
-        checkpoint_failure_stage: None,
-        last_completed_cycle_at_unix_ms: None,
-        last_completed_cycle_age_millis: None,
-        items,
-    })
-    .into_response()
+#[derive(Serialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
+#[schema(as = TrafficBucketTotal)]
+struct BucketTotal {
+    protocol: Protocol,
+    upload_bytes: Counter,
+    download_bytes: Counter,
+    saturated: bool,
 }
 
-async fn buckets(State(state): State<Arc<AppState>>, uri: Uri) -> Result<Response, ApiError> {
-    let query = query(&uri, true)?;
-    let policy = state
+#[derive(Serialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
+#[schema(as = TrafficBucket)]
+struct Bucket {
+    #[schema(schema_with = contract::traffic_cursor)]
+    window_id: Counter,
+    #[schema(schema_with = contract::items::<BucketTotal, PROTOCOL_COUNT>)]
+    items: Vec<BucketTotal>,
+}
+
+#[derive(Serialize, utoipa::ToSchema)]
+#[schema(as = TrafficBuckets)]
+pub(super) struct BucketsView<'a> {
+    #[serde(flatten)]
+    metadata: Metadata<'a>,
+    #[schema(schema_with = history_scope)]
+    scope: &'a Scope,
+    resolution: Resolution,
+    #[schema(schema_with = contract::nullable_cursor, required)]
+    next_cursor: Option<Counter>,
+    #[schema(schema_with = contract::nullable_cursor, required)]
+    retention_floor: Option<Counter>,
+    retention_gap: bool,
+    #[schema(schema_with = contract::items::<Bucket, { durable::MAX_PAGE as usize }>)]
+    items: Vec<Bucket>,
+}
+
+/// A remote run marker alone never implies that counters are live. Only a
+/// local observation provides collector health and an optional live sample.
+pub(super) fn totals_view<'a>(
+    scope: &'a Scope,
+    protocol: Option<Protocol>,
+    totals: &'a durable::Totals,
+    observation: Option<&'a collector::Observation>,
+    current: Option<[Snapshot; PROTOCOL_COUNT]>,
+) -> TotalsView<'a> {
+    let items = project(protocol, totals.values.map(Some), |protocol, value| {
+        let live = current
+            .as_ref()
+            .map(|counters| counters[protocol_index(protocol)]);
+        TotalView {
+            protocol,
+            durable_upload_bytes: Counter(value.upload),
+            durable_download_bytes: Counter(value.download),
+            durable_saturated: value.saturated,
+            live_upload_bytes: live.map(|value| Counter(value.upload)),
+            live_download_bytes: live.map(|value| Counter(value.download)),
+            live_saturated: live.map(|value| value.saturated),
+        }
+    });
+    TotalsView {
+        metadata: metadata(&totals.status),
+        scope,
+        active_run_id: observation.and_then(|status| status.active_run.as_ref()),
+        checkpoint_error: observation.is_some_and(|status| status.checkpoint_error),
+        checkpoint_failure_stage: observation.and_then(|status| status.checkpoint_failure_stage),
+        last_completed_cycle_at_unix_ms: observation.and_then(|status| status.last_completed_at),
+        last_completed_cycle_age_millis: observation.and_then(|status| status.age_millis),
+        items,
+    }
+}
+
+/// Read retained UTC traffic buckets
+///
+/// Omit id for node history. User and pool history require id. Credential
+/// history is unavailable. Pass each parameter once. The after cursor is an
+/// exclusive UTC window ID. Check retention gaps and clock uncertainty before
+/// comparing windows.
+#[utoipa::path(
+    get, path = "/api/v1/proxy/traffic/buckets", tag = "Traffic observations",
+    params(BucketsQuery),
+    extensions(("x-vproxy-max-query-bytes" = json!(pagination::MAX_QUERY_BYTES)), ("x-vproxy-max-response-bytes" = json!(MAX_RESPONSE_BYTES))),
+    responses(
+        (status = 200, description = "Bounded retained bucket page.", body = BucketsView),
+    )
+)]
+pub(super) async fn traffic_buckets(
+    State(state): State<Arc<AppState>>,
+    uri: Uri,
+) -> Result<Response, ApiError> {
+    let (request, protocol) = buckets_query(&uri)?;
+    let (request, mut page) = state
         .policy
-        .as_ref()
-        .ok_or_else(|| storage(io::ErrorKind::Unsupported.into()))?;
-    let scope = query.scope.clone();
-    let mut page = policy
         .read(move |directory| {
-            durable::buckets(directory, scope, query.resolution, query.after, query.limit)
+            let page = durable::buckets(directory, &request)?;
+            Ok((request, page))
         })
         .await
         .map_err(storage)?;
     let observation = handle(&state)?.observation().map_err(storage)?;
     page.status.loss_possible =
-        collector::observed_loss(&page.status, observation.active_run.as_deref());
-    Ok(bucket_response(&query, page))
+        collector::observed_loss(&page.status, observation.active_run.as_ref());
+    Ok(Json(bucket_view(&request, protocol, &page)).into_response())
 }
 
-/// Keep the actual compact wire projection separately testable: the maximum
-/// 50-window/three-protocol response must fit the shared 32 KiB client budget.
-pub(super) fn bucket_response(query: &Query, page: durable::BucketPage) -> Response {
-    #[derive(Serialize)]
-    struct BucketTotal {
-        protocol: Protocol,
-        upload_bytes: String,
-        download_bytes: String,
-        saturated: bool,
-    }
-    #[derive(Serialize)]
-    struct Bucket {
-        window_id: String,
-        items: Vec<BucketTotal>,
-    }
+pub(super) fn bucket_view<'a>(
+    request: &'a BucketRequest,
+    protocol: Option<Protocol>,
+    page: &'a durable::BucketPage,
+) -> BucketsView<'a> {
     let items = page
         .items
-        .into_iter()
+        .iter()
         .map(|bucket| Bucket {
-            window_id: bucket.window_id.to_string(),
-            items: project(bucket.items, query.split, page.status.http_split)
-                .into_iter()
-                .filter(|row| {
-                    query
-                        .protocol
-                        .is_none_or(|protocol| row.protocol == protocol)
-                })
-                .map(|row| BucketTotal {
-                    protocol: row.protocol,
-                    upload_bytes: row.value.upload.to_string(),
-                    download_bytes: row.value.download.to_string(),
-                    saturated: row.value.saturated,
-                })
-                .collect(),
+            window_id: Counter(bucket.window_id),
+            items: project(protocol, bucket.values, |protocol, value| BucketTotal {
+                protocol,
+                upload_bytes: Counter(value.upload),
+                download_bytes: Counter(value.download),
+                saturated: value.saturated,
+            }),
         })
-        .collect::<Vec<_>>();
-    #[derive(Serialize)]
-    struct View<'a> {
-        #[serde(flatten)]
-        metadata: Metadata<'a>,
-        scope: ScopeView<'a>,
-        resolution: &'static str,
-        next_cursor: Option<String>,
-        retention_floor: Option<String>,
-        retention_gap: bool,
-        items: Vec<Bucket>,
+        .collect();
+    BucketsView {
+        metadata: metadata(&page.status),
+        scope: request.scope(),
+        resolution: request.resolution,
+        retention_gap: matches!((request.after(), page.floor), (Some(after), Some(floor)) if after < floor),
+        next_cursor: page.next_cursor.map(Counter),
+        retention_floor: page.floor.map(Counter),
+        items,
     }
-    Json(View {
-        metadata: metadata(&page.status, query.split), scope: scope_view(&query.scope),
-        resolution: match query.resolution { Resolution::Minute => "minute", Resolution::Hour => "hour", Resolution::Day => "day" },
-        retention_gap: matches!((query.after, page.floor), (Some(after), Some(floor)) if after < floor),
-        next_cursor: page.next_cursor.map(|cursor| cursor.to_string()),
-        retention_floor: page.floor.map(|floor| floor.to_string()), items,
-    }).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn totals_and_buckets_enforce_distinct_query_parameters() {
+        let uri = Uri::from_static("/?id=AAAAAAAAAAAAAAAAAAAAAA&protocol=https&scope=credential");
+        let (scope, protocol) = totals_query(&uri).unwrap();
+        assert!(matches!(scope, Scope::Credential { .. }));
+        assert_eq!(protocol, Some(Protocol::Https));
+        assert!(buckets_query(&uri).is_err());
+
+        let (request, protocol) = buckets_query(&Uri::from_static("/")).unwrap();
+        assert!(matches!(request.scope(), Scope::Node));
+        assert!(request.resolution == Resolution::Hour);
+        assert_eq!(
+            (request.after(), request.limit(), protocol),
+            (None, 25, None)
+        );
+
+        let uri = Uri::from_static(
+            "/?limit=50&id=AAAAAAAAAAAAAAAAAAAAAA&resolution=day&after=9007199254740991&scope=pool",
+        );
+        assert!(totals_query(&uri).is_err());
+        let (request, _) = buckets_query(&uri).unwrap();
+        assert!(matches!(request.scope(), Scope::Pool { .. }));
+        assert!(request.resolution == Resolution::Day);
+        assert_eq!(
+            (request.after(), request.limit()),
+            (Some(durable::MAX_TIME), 50)
+        );
+
+        assert!(totals_query(&Uri::from_static("/?scope=user")).is_err());
+        for query in [
+            "/?id=AAAAAAAAAAAAAAAAAAAAAA",
+            "/?scope=pool&id=bad",
+            "/?protocol=http&%70rotocol=https",
+            "/?unknown=1",
+            "/?after=9007199254740992",
+            "/?limit=0",
+            "/?limit=51",
+            "/?limit=01",
+            "/?limit=4294967297",
+        ] {
+            let error = buckets_query(&Uri::from_static(query)).err().unwrap();
+            assert_eq!(
+                (error.status, error.code),
+                (StatusCode::BAD_REQUEST, "invalid_traffic_query"),
+                "{query}"
+            );
+        }
+    }
 }

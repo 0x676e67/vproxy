@@ -27,10 +27,9 @@ vi.mock("@umijs/max", async () => {
   };
 });
 afterEach(() => management.mockClear());
-afterEach(() => vi.unstubAllGlobals());
 
 describe("invalid URL scope workspace boundary", () => {
-  it("does not mount Users, Resources or Traffic management work for rejected queries", () => {
+  it("does not mount management work for rejected queries", () => {
     for (const [pathname, Page] of [
       ["/users", UsersPage],
       ["/resources", ResourcesPage],
@@ -55,7 +54,6 @@ describe("invalid URL scope workspace boundary", () => {
         expect(management).not.toHaveBeenCalled();
       }
       // The guard is real: a valid location proceeds to the protected workspace.
-      vi.stubGlobal("__VPROXY_DEMO__", false);
       expect(() =>
         renderToString(
           createElement(

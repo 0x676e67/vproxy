@@ -20,7 +20,7 @@ export default {
   "alerts.backgroundHint":
     "The node collects registered targets' own alerts without a browser. Unread, stale or failed sources remain unknown; zero recorded problems does not prove health. This does not send email, webhooks or other external notifications.",
   "alerts.backgroundDisabledHint":
-    "Background target collection is off. An administrator can enable --observe-target-alerts on a schema22 controller. Starting Node overview reads affects only this browser and does not enable background collection.",
+    "Background target collection is off. An administrator can enable --observe-target-alerts on the controller. Starting Node overview reads affects only this browser and does not enable background collection.",
   "alerts.sourceNode": "Source node",
   "alerts.foreignObservation": "Observed from a registered target",
   "alerts.enabled": "Included",
@@ -28,7 +28,7 @@ export default {
   "alerts.expected": "Yes",
   "alerts.notExpected": "No",
   "alerts.remoteHint":
-    "Records here can include cached remote traffic/jobs and opt-in background observations. Source IDs are preserved. Reading this page starts no remote probe or external notification.",
+    "Records here can include cached remote traffic and opt-in background observations. Source IDs are preserved. Reading this page starts no remote probe or external notification.",
   "alerts.managementHttpsHint":
     "Certificate observations describe the source node's loaded management HTTPS, node mTLS and proxy TLS identities. Dates do not prove trust, name coverage, revocation status or connectivity. Not included does not mean healthy. These reads do not load certificate files, issue certificates or expose private keys.",
   "alerts.lifecycleHint":
@@ -49,7 +49,6 @@ export default {
   "alerts.remoteReading": "Reading this node's own alerts",
   "alerts.remoteLifecycle":
     "Recent records belong to this node's current management process and reset when it restarts. Reading does not run an egress check.",
-  "alerts.remoteUnsupported": "This node does not support egress alert reads.",
   "alerts.remoteFailed": "The node could not be read or is unreachable.",
   "alerts.remoteUnmonitored":
     "This node has no included observation sources. Its health is unknown.",
@@ -58,7 +57,7 @@ export default {
   "fleet.title": "Node overview",
   "fleet.hint": "Read each node's own observations",
   "fleet.ownHint":
-    "Only this node's own sources are included. Its cached remote traffic, jobs and downstream node directory are not exported. Coverage does not prove health.",
+    "Only this node's own sources are included. Its cached remote traffic and downstream node directory are not exported. Coverage does not prove health.",
   "fleet.scope":
     "Start explicitly to read this node and up to 128 registered targets, two remote reads at a time. Each card uses one first page for complete counts, not a complete incident list. No downstream nodes or remote history are read.",
   "fleet.start": "Start overview reads",
@@ -75,15 +74,13 @@ export default {
   "fleet.unknown": "Unknown",
   "fleet.registryChanged":
     "The registered node set changed or exceeded its bounds. This round is unconfirmed. Start again after reviewing node settings.",
-  "fleet.unsupported":
-    "This node does not support all local alert reads. No egress-only fallback was used.",
   "fleet.nodeLocationHint":
     "Find this ID on Nodes; the link does not select its card.",
   "fleet.state.read": "Current snapshot",
   "fleet.state.waiting": "Not confirmed in this round",
   "fleet.state.stopped": "Reads stopped",
   "fleet.state.stale": "Observation stale or incomplete",
-  "fleet.state.paused": "Target delivery paused; not read",
+  "fleet.state.paused": "Target inactive, skipped",
   "fleet.state.retired": "Target retired; not read",
   "fleet.state.unavailable": "Controller unavailable; not read",
   "fleet.state.rollback": "Target rollback warning; not read",
@@ -115,7 +112,6 @@ export default {
   "alerts.openNodeResources": "Open this node's resources",
   "alerts.openTraffic": "Traffic",
   "alerts.openPolicy": "Proxy configuration",
-  "alerts.openJob": "Node job",
   "alerts.openNode": "View node",
   "alerts.bind": "Bind",
   "alerts.tcp": "TCP connection",
@@ -132,12 +128,10 @@ export default {
   "alerts.kind.traffic_checkpoint": "Traffic checkpoint",
   "alerts.kind.traffic_continuity": "Traffic continuity",
   "alerts.kind.remote_traffic": "Remote traffic records",
-  "alerts.kind.remote_job": "Remote job",
   "alerts.kind.remote_observation": "Remote observation collection",
   "alerts.kind.management_https": "Management HTTPS",
   "alerts.kind.node_tls": "Node mTLS",
   "alerts.kind.proxy_tls": "Proxy TLS",
-  "alerts.code.unknown": "A problem was observed. View the related records.",
   "alerts.code.egress_address_unavailable": "Egress address cannot be bound",
   "alerts.code.egress_connection_refused": "Target refused the connection",
   "alerts.code.egress_timed_out": "Connection timed out",
@@ -170,8 +164,6 @@ export default {
   "alerts.code.remote_traffic_unavailable":
     "Remote traffic records temporarily unavailable",
   "alerts.code.remote_traffic_stale": "Remote traffic records are stale",
-  "alerts.code.remote_job_blocked": "Remote job is blocked",
-  "alerts.code.remote_job_rejected": "Remote job was rejected",
   "alerts.code.remote_observation_pending":
     "Target observations have not been read yet",
   "alerts.code.remote_observation_unavailable":

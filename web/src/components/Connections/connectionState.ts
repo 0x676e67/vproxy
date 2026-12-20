@@ -1,16 +1,5 @@
 import type { ConnectionRoute } from "../../api/connection";
 import type { RoutePermission } from "../../api/routing";
-import type { PolicyStatus } from "../../api/proxy";
-
-/** Only this observation's live state counts. A durable receipt can describe a
- * previous process and must not turn stopped or unavailable admission green. */
-export function connectionPolicyState(policy: PolicyStatus) {
-  if (!policy.proxy_running) return "users.apiOnly";
-  if (policy.applied_revision === null) return "users.degraded";
-  return policy.applied_revision === policy.saved_revision
-    ? "users.running"
-    : "users.pending";
-}
 
 export function connectionRoutes(
   permission: RoutePermission,

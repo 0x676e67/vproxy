@@ -9,6 +9,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 const webRoot = fileURLToPath(new URL("..", import.meta.url));
 const root = path.dirname(webRoot.replace(/[\\/]$/u, ""));
 const programName = `build-script-build${process.platform === "win32" ? ".exe" : ""}`;
+const crateProgramName = programName.replaceAll("-", "_");
 
 function requireValue(condition, message) {
   if (!condition) throw new Error(message);
@@ -74,23 +75,35 @@ export function packageContext(metadata, repository) {
     name: current.name,
     manifest,
     source,
-    targetDirectory: absolute(metadata.target_directory),
+    buildDirectory: absolute(
+      metadata.build_directory ?? metadata.target_directory,
+    ),
   };
 }
 
-function buildPath(context, value, basename) {
+function buildPath(context, value, program) {
   const normalized = absolute(value);
   const relative = path.relative(
-    path.join(context.targetDirectory, "debug", "build"),
+    path.join(context.buildDirectory, "debug", "build"),
     normalized,
   );
   const pieces = relative.split(path.sep);
+  // Cargo 1.97 uses package-hash/ while 1.100 emits package/hash/out/.
+  // Check the layout of the reported artifact without scanning the cache.
+  const [name, suffix, out, file] = pieces;
+  const flat =
+    pieces.length === 2 &&
+    name.startsWith(`${context.name}-`) &&
+    name.length > context.name.length + 1 &&
+    suffix === (program ? programName : "out");
+  const nested =
+    name === context.name &&
+    out === "out" &&
+    (program
+      ? pieces.length === 4 && file === crateProgramName
+      : pieces.length === 3);
   requireValue(
-    !path.isAbsolute(relative) &&
-      pieces.length === 2 &&
-      pieces[0].startsWith(`${context.name}-`) &&
-      pieces[0].length > context.name.length + 1 &&
-      pieces[1] === basename,
+    !path.isAbsolute(relative) && (flat || nested),
     "Cargo build-script path is outside the current native package output",
   );
   return normalized;
@@ -137,11 +150,11 @@ export function selectGuard(context, messages, code, signal = null) {
     Array.isArray(artifact.filenames),
     "Missing build-script filenames",
   );
-  const programs = artifact.filenames.filter(
-    (file) => path.basename(absolute(file)) === programName,
+  const programs = artifact.filenames.filter((file) =>
+    [programName, crateProgramName].includes(path.basename(absolute(file))),
   );
   requireValue(programs.length === 1, "Expected one host build-script program");
-  const executable = buildPath(context, programs[0], programName);
+  const executable = buildPath(context, programs[0], true);
   requireValue(
     artifact.executable === null || samePath(artifact.executable, executable),
     "Conflicting Cargo executable metadata",
@@ -157,7 +170,7 @@ export function selectGuard(context, messages, code, signal = null) {
   );
   // Cargo can reuse both records. Its run-directory suffix need not equal the
   // compiler-artifact suffix; neither record proves build.rs was freshly run.
-  buildPath(context, executions[0].out_dir, "out");
+  buildPath(context, executions[0].out_dir, false);
   return executable;
 }
 

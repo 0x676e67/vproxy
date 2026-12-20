@@ -2,7 +2,6 @@
 // @vitest-environment-options {"url":"https://manager.example/"}
 import {
   act,
-  cleanup,
   fireEvent,
   render,
   screen,
@@ -11,72 +10,37 @@ import {
 } from "@testing-library/react";
 import { ConfigProvider } from "antd";
 import { MemoryRouter } from "react-router-dom";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
   ALERT_NODE,
   ALERT_PEER,
   ALERT_RESOURCE,
   ALERT_BOOT,
   nodeAlertPageFixture,
-  alertFixture,
 } from "../../api/alerts.fixtures";
-import { jsonResponse, sessionFixture } from "../../api/client.fixtures";
+import {
+  nodeFixture,
+  targetFixture,
+  jsonResponse,
+  sessionFixture,
+} from "../../api/client.fixtures";
 import type { Target } from "../../api/targets";
 import { ManagementProvider, useManagement } from "../../auth/context";
-import ManagementGate from "../../components/ManagementGate";
 import messages from "../../locales/en-US";
 import FleetAlerts from "./FleetAlerts";
 import { FLEET_POLL_MS } from "./fleet";
-vi.mock("@umijs/max", async () => ({
-  Link: (await import("react-router-dom")).Link,
-}));
-vi.mock("../../hooks/useMessages", async () => {
-  const captions = (await import("../../locales/en-US")).default;
-  return {
-    useMessages: () => ({
-      intl: {
-        locale: "en-US",
-        formatNumber: (value: number) => value.toLocaleString("en-US"),
-      },
-      t: (
-        id: keyof typeof captions,
-        values?: Record<string, string | number>,
-      ) =>
-        Object.entries(values ?? {}).reduce(
-          (text, [key, value]) => text.replaceAll(`{${key}}`, String(value)),
-          captions[id],
-        ),
-    }),
-  };
-});
+vi.mock("@umijs/max", () => import("../../test/umi"));
+
 const ids = [ALERT_RESOURCE, ALERT_BOOT, ALERT_PEER];
-const target = (node_id: string, index: number): Target => ({
-  node_id,
-  name: `Child ${index}`,
-  origin: "https://child.example:9443",
-  server_ip: null,
-  active: true,
-  retired: false,
-  revision: "1",
-  observed_epoch: null,
-  observed_command: null,
-  observed_policy_revision: null,
-  rollback_detected: false,
-});
-const page = (node_id: string) =>
-  nodeAlertPageFixture({
+const target = (node_id: string, index: number): Target =>
+  targetFixture({
     node_id,
-    items: [alertFixture({ origin_node_id: node_id })],
+    name: `Child ${index}`,
+    origin: "https://child.example:9443",
+    revision: "1",
   });
-function deferred<T>() {
-  let resolve!: (value: T) => void;
-  const promise = new Promise<T>((accept) => {
-    resolve = accept;
-  });
-  return { promise, resolve };
-}
+const page = (node_id: string) => nodeAlertPageFixture({ node_id });
 let visibility: DocumentVisibilityState,
-  authenticated: boolean,
   targets: Target[],
   registryReads: number;
 let registry: () => Response;
@@ -85,7 +49,6 @@ let remote: (url: URL) => Promise<Response>;
 let localReply: () => Response;
 beforeEach(() => {
   visibility = "visible";
-  authenticated = true;
   targets = ids.map(target);
   registryReads = 0;
   requests = [];
@@ -101,47 +64,13 @@ beforeEach(() => {
     () => visibility,
   );
   vi.stubGlobal(
-    "ResizeObserver",
-    class {
-      observe() {}
-      unobserve() {}
-      disconnect() {}
-    },
-  );
-  vi.stubGlobal("matchMedia", (media: string) => ({
-    matches: false,
-    media,
-    onchange: null,
-    addListener() {},
-    removeListener() {},
-    addEventListener() {},
-    removeEventListener() {},
-    dispatchEvent: () => false,
-  }));
-  const computed = window.getComputedStyle.bind(window);
-  vi.spyOn(window, "getComputedStyle").mockImplementation((element) =>
-    computed(element),
-  );
-  vi.stubGlobal(
     "fetch",
-    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = new URL(String(input), "https://manager.example/");
       if (url.pathname === "/api/v1/auth/session")
-        return authenticated
-          ? jsonResponse({
-              ...sessionFixture(),
-              expires_at: Math.floor(Date.now() / 1000) + 3600,
-            })
-          : jsonResponse({ error: { code: "authentication_required" } }, 403);
+        return jsonResponse(sessionFixture());
       if (url.pathname === "/api/v1/node")
-        return jsonResponse({
-          node_id: ALERT_NODE,
-          name: "Local",
-          version: "test",
-          os: "linux",
-          arch: "x86_64",
-          capabilities: [],
-        });
+        return jsonResponse(nodeFixture(ALERT_NODE, { name: "Local" }));
       if (url.pathname === "/api/v1/targets") {
         registryReads++;
         return registry();
@@ -152,22 +81,17 @@ beforeEach(() => {
         return remote(url);
       }
       throw new Error("Unexpected fixture request");
-    }),
+    },
   );
 });
-afterEach(() => {
-  cleanup();
-  vi.restoreAllMocks();
-  vi.unstubAllGlobals();
-  vi.useRealTimers();
-});
 function Host() {
-  const { controller } = useManagement();
+  const { controller, state } = useManagement();
+  if (state.phase !== "authenticated") return state.phase;
   return (
-    <ManagementGate>
+    <>
       <button onClick={() => void controller.check()}>test.session</button>
       <FleetAlerts />
-    </ManagementGate>
+    </>
   );
 }
 function mount() {
@@ -229,10 +153,10 @@ describe("bounded explicit fleet reads", () => {
     expect(registryReads).toBe(2);
   });
   it("starts explicitly, limits remote concurrency to two, skips paused targets and confirms the registry before publishing full counts", async () => {
-    const pending = ids.map(() => deferred<Response>());
+    const pending = ids.map(() => Promise.withResolvers<Response>());
     let active = 0,
       peak = 0;
-    targets.push({ ...target("BAQEBAQEBAQEBAQEBAQEBA", 3), active: false });
+    targets.push({ ...target("BAQEBAQEBAQEBAQEBAQEBA", 3), state: "paused" });
     remote = async (url) => {
       const index = ids.indexOf(url.pathname.split("/")[4]);
       active++;
@@ -280,7 +204,7 @@ describe("bounded explicit fleet reads", () => {
     ).toBe(false);
   });
   it("stops when hidden, needs explicit restart and rejects abort-ignoring late replies", async () => {
-    const pending = deferred<Response>();
+    const pending = Promise.withResolvers<Response>();
     remote = () => pending.promise;
     mount();
     await screen.findByRole("button", { name: messages["fleet.start"] });
@@ -331,7 +255,7 @@ describe("bounded explicit fleet reads", () => {
     ).toBe(false);
   });
   it("cancels a round on session generation change and does not read another node with the replacement session", async () => {
-    const pending = deferred<Response>();
+    const pending = Promise.withResolvers<Response>();
     remote = () => pending.promise;
     mount();
     await screen.findByRole("button", { name: messages["fleet.start"] });
@@ -352,13 +276,13 @@ describe("bounded explicit fleet reads", () => {
     mount();
     await screen.findByRole("button", { name: messages["fleet.start"] });
     click("fleet.start");
-    await screen.findByRole("button", { name: messages["auth.signIn"] });
+    await screen.findByText("anonymous");
     expect(requests).toHaveLength(0);
     expect(screen.queryByText(messages["fleet.state.read"])).toBeNull();
   });
   it("waits thirty seconds after the completed round rather than starting a periodic queue", async () => {
     vi.useFakeTimers();
-    const pending = ids.map(() => deferred<Response>());
+    const pending = ids.map(() => Promise.withResolvers<Response>());
     let delayed = true;
     remote = async (url) =>
       delayed

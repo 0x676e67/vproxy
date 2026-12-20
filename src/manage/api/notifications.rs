@@ -3,37 +3,16 @@
 
 use super::*;
 use crate::manage::{
-    notifications::{Change, Retry},
+    notifications::{Change, Retry, View},
     store::notifications as storage,
 };
 
-pub(super) fn routes(state: Arc<AppState>) -> Router<Arc<AppState>> {
-    Router::new()
-        .route("/api/v1/notifications/webhook", get(status).post(change))
-        .route("/api/v1/notifications/webhook/retry", post(retry))
-        .route_layer(middleware::from_fn_with_state(state, users::authenticated))
+pub(super) fn definition() -> OpenApiRouter<Arc<AppState>> {
+    OpenApiRouter::new()
+        .routes(routes!(webhook_status, configure_webhook))
+        .routes(routes!(retry_webhook))
 }
 
-fn coordinator(state: &AppState) -> Result<Arc<super::super::policy::Coordinator>, ApiError> {
-    if state.schema_version < 23 {
-        return Err(ApiError::new(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "management_upgrade_required",
-        ));
-    }
-    state.policy.clone().ok_or_else(|| {
-        ApiError::new(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "management_upgrade_required",
-        )
-    })
-}
-fn no_query(uri: &Uri) -> Result<(), ApiError> {
-    if uri.query().is_some() {
-        return Err(ApiError::new(StatusCode::BAD_REQUEST, "invalid_webhook"));
-    }
-    Ok(())
-}
 fn failure(error: io::Error) -> ApiError {
     if let Some(error) = error
         .get_ref()
@@ -43,54 +22,78 @@ fn failure(error: io::Error) -> ApiError {
             storage::Error::Invalid => (StatusCode::BAD_REQUEST, "invalid_webhook"),
             storage::Error::Conflict => (StatusCode::CONFLICT, "webhook_changed"),
             storage::Error::Denied => (StatusCode::FORBIDDEN, "webhook_denied"),
-            storage::Error::UpgradeRequired => (
-                StatusCode::SERVICE_UNAVAILABLE,
-                "management_upgrade_required",
-            ),
         };
         return ApiError::new(status, code);
     }
-    users::storage_error(error)
+    policy_error(error)
 }
-async fn status(
+
+#[utoipa::path(
+    get, path = "/api/v1/notifications/webhook", tag = "Notifications",
+    summary = "Read the local webhook configuration and delivery status",
+    description = "Accepts no query and starts no collection, network request or retry. The saved enabled flag describes configuration. Sending records admission and does not prove the receiver saw any bytes. URL, token, request digest and raw transport errors stay private.",
+    extensions(("x-vproxy-max-query-bytes" = json!(0)), ("x-vproxy-max-response-bytes" = json!(32768))),
+    responses(
+        (status = 200, description = "Saved configuration and pending delivery without secrets.", body = View),
+    )
+)]
+async fn webhook_status(
     State(state): State<Arc<AppState>>,
-    Extension(users::Administrator(actor)): Extension<users::Administrator>,
-    uri: Uri,
-) -> Result<Response, ApiError> {
-    no_query(&uri)?;
-    let view = coordinator(&state)?
+    Extension(actor): Extension<AdminId>,
+    _: NoQuery,
+) -> Result<Json<View>, ApiError> {
+    let view = state
+        .policy
         .read(move |directory| storage::status(directory, &actor))
         .await
         .map_err(failure)?;
-    Ok(Json(view).into_response())
+    Ok(Json(view))
 }
-async fn change(
+
+#[utoipa::path(
+    post, path = "/api/v1/notifications/webhook", tag = "Notifications",
+    summary = "Configure local alert delivery",
+    description = "Malformed IDs or revisions return 400 invalid_json. A query string returns 400 invalid_query. Invalid settings return 400 invalid_webhook. A caller without current permission receives 403 webhook_denied. Changes start at the current history watermark. Discarding a pending delivery requires discard_pending and cannot recall an admitted request. Only public HTTPS destinations are allowed. DNS is checked and pinned on each attempt. Automatic retries require receiver deduplication by observer_node_id and delivery_id. After a lost reply compare operation_id and the next revision with saved status. Never replay secrets. A later replacement can leave the previous result unknown.",
+    extensions(("x-vproxy-max-query-bytes" = json!(0))),
+    responses(
+        (status = 200, description = "Status after saving. No test delivery occurs.", body = View),
+        (status = 409, description = "webhook_changed means the saved node, revision, actor or request changed, or a pending delivery still requires explicit discard.", body = ErrorBody),
+    )
+)]
+async fn configure_webhook(
     State(state): State<Arc<AppState>>,
-    Extension(users::Administrator(actor)): Extension<users::Administrator>,
-    request: Request,
-) -> Result<Response, ApiError> {
-    no_query(request.uri())?;
-    let input: Change = json(request).await?;
-    let view = coordinator(&state)?
-        .store_write(move |dir, gate| {
-            crate::manage::store::notifications::change(dir, gate, &actor, &input)
-        })
+    Extension(actor): Extension<AdminId>,
+    _: NoQuery,
+    body::Json(input): body::Json<Change>,
+) -> Result<Json<View>, ApiError> {
+    let view = state
+        .policy
+        .store_write(move |gate| storage::change(gate, &actor, &input))
         .await
         .map_err(failure)?;
-    Ok(Json(view).into_response())
+    Ok(Json(view))
 }
-async fn retry(
+
+#[utoipa::path(
+    post, path = "/api/v1/notifications/webhook/retry", tag = "Notifications",
+    summary = "Allow one more attempt for the retained webhook batch",
+    description = "No query. Match the node, configuration revision, delivery ID and attempt count. Only unknown, rejected, deferred or destination_blocked batches can be retried. Confirm receiver deduplication and waiting policy first. A manual retry preserves the automatic attempt budget. After a lost reply inspect the retained batch or acceptance, never retry automatically.",
+    extensions(("x-vproxy-max-query-bytes" = json!(0))),
+    responses(
+        (status = 200, description = "Status after admitting a retry. Receiver acceptance is separate.", body = View),
+        (status = 409, description = "webhook_changed means the original delivery or configuration can no longer be retried as requested. Read the status again.", body = ErrorBody),
+    )
+)]
+async fn retry_webhook(
     State(state): State<Arc<AppState>>,
-    Extension(users::Administrator(actor)): Extension<users::Administrator>,
-    request: Request,
-) -> Result<Response, ApiError> {
-    no_query(request.uri())?;
-    let input: Retry = json(request).await?;
-    let view = coordinator(&state)?
-        .store_write(move |dir, gate| {
-            crate::manage::store::notifications::retry(dir, gate, &actor, &input)
-        })
+    Extension(actor): Extension<AdminId>,
+    _: NoQuery,
+    body::Json(input): body::Json<Retry>,
+) -> Result<Json<View>, ApiError> {
+    let view = state
+        .policy
+        .store_write(move |gate| storage::retry(gate, &actor, &input))
         .await
         .map_err(failure)?;
-    Ok(Json(view).into_response())
+    Ok(Json(view))
 }

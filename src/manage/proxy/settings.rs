@@ -3,6 +3,7 @@
 //! Node-default egress leaves source selection to the existing connector and
 //! per-user policy; no IPAM object is required and no route grant is widened.
 
+use crate::manage::contract;
 use std::{collections::HashSet, io};
 
 use serde::{Deserialize, Serialize};
@@ -10,6 +11,11 @@ use serde::{Deserialize, Serialize};
 use super::{ListenerView, MAX_LISTENERS, MAX_WORKERS, Protocol, invalid, public_address};
 
 pub(in crate::manage) const MAX_BYTES: usize = 8192;
+const MAX_TIMEOUT: usize = 300;
+
+fn listeners() -> utoipa::openapi::schema::ArrayBuilder {
+    contract::items::<ListenerView, MAX_LISTENERS>().min_items(Some(1))
+}
 
 /// The same validated normal identity as management, with each proxy protocol
 /// retaining its own ALPN and TLS policy. There are no PEM/path values in Web
@@ -50,26 +56,30 @@ impl Tls {
 /// listeners use the node's managed normal identity, never client-supplied
 /// filesystem paths or the ACME challenge identity. Advanced file-based startup
 /// remains a separate, mutually exclusive configuration authority.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
+#[schema(as = ProxyServiceConfiguration)]
 pub(in crate::manage) struct Configuration {
+    #[schema(schema_with = listeners)]
     pub(in crate::manage) listeners: Vec<ListenerView>,
+    #[schema(schema_with = contract::positive::<MAX_WORKERS>)]
     pub(in crate::manage) workers: u16,
+    #[schema(schema_with = contract::positive::<{ i32::MAX as usize }>)]
     pub(in crate::manage) concurrent: u32,
     /// Seconds, matching the existing outbound connection deadline.
+    #[schema(schema_with = contract::positive::<MAX_TIMEOUT>)]
     pub(in crate::manage) connect_timeout: u64,
 }
 
 impl Configuration {
-    /// Construct through the same checked protocol/connector path as startup
-    /// JSON, but with node-default egress and the retained managed TLS owner.
-    /// This is inert: it neither binds a socket nor grants a user access.
-    pub(in crate::manage) fn prepare(
+    /// Build listeners for settings checked by encode or decode. Startup JSON
+    /// and Web settings share the protocol and connector preparation path.
+    /// This neither binds a socket nor grants a user access.
+    pub(super) fn prepare(
         &self,
         tls: &Tls,
         profile: crate::ebpf::Config,
     ) -> io::Result<super::Prepared> {
-        self.validate()?;
         let configuration = super::Configuration {
             listeners: self
                 .listeners
@@ -101,12 +111,12 @@ impl Configuration {
     /// Check bounded protocol/bind/address inputs without DNS, files or socket
     /// probes. Real bind remains authoritative; a successful precheck cannot
     /// reserve a port or prove that a client can reach the advertised address.
-    pub(in crate::manage) fn validate(&self) -> io::Result<()> {
+    fn validate(&self) -> io::Result<()> {
         if self.listeners.is_empty()
             || self.listeners.len() > MAX_LISTENERS
             || self.workers == 0
             || usize::from(self.workers) > MAX_WORKERS
-            || !(1..=300).contains(&self.connect_timeout)
+            || !(1..=MAX_TIMEOUT as u64).contains(&self.connect_timeout)
         {
             return Err(invalid("invalid managed service limits"));
         }

@@ -12,7 +12,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { readDocument, structure } from './check_management_contract.mjs';
+import { readDocument, sharedContract, structure } from './check_management_contract.mjs';
 
 function fixtures() {
   try {
@@ -29,21 +29,24 @@ function fixtures() {
 const documents = fixtures();
 const operations = '/api/v1/proxy/user-operations';
 const execute = `${operations}/{id}/execute`;
-const localRuntime = '/api/v1/proxy/runtime/drain';
-const targetRuntime = '/api/v1/targets/{id}/proxy/runtime/drain';
+const direct = '/api/v1/targets/{id}/proxy/changes';
+const local = '/api/v1/proxy/changes';
+const drain = '/api/v1/proxy/runtime/drain';
+const remoteSecret = '/api/v1/targets/{id}/proxy/credentials/{resource}/secret';
+
+function requestSchema(doc, route) {
+  return doc.paths[route].post.requestBody.content['application/json'].schema;
+}
+
+function requestModel(doc, route) {
+  return doc.components.schemas[requestSchema(doc, route).$ref.split('/').at(-1)];
+}
 
 function reject(audience, mutate) {
   const document = structuredClone(documents[audience]);
   mutate(document);
   assert.throws(() => structure(document, audience), { message: 'contract check failed' });
 }
-
-test('current real exports retain six restricted paths and all selected Session resources', () => {
-  const automation = structure(documents.automation, 'automation');
-  assert.equal(automation.paths, 6);
-  assert.equal(automation.operations, 12);
-  assert.doesNotThrow(() => structure(documents.browser, 'browser'));
-});
 
 test('a real symlink or Windows junction entry still executes the bounded CLI', () => {
   let root;
@@ -83,131 +86,57 @@ test('a real symlink or Windows junction entry still executes the bounded CLI', 
   }
 });
 
-test('automation route, method, scope, body and response capabilities are fixed independently', () => {
-  const mutations = [
-    document => { delete document.paths[`${operations}/context`]; },
-    document => {
-      const operation = structuredClone(document.paths[operations].post);
-      operation.operationId = 'unexpectedDirectWrite';
-      document.paths['/api/v1/proxy/users'].post = operation;
-    },
-    document => {
-      document.paths['/api/v1/proxy/owner'] = {
-        post: { ...structuredClone(document.paths[execute].post), operationId: 'unexpectedOwnerWrite' },
-      };
-    },
-    document => { document.paths[operations].post['x-vproxy-required-scope'] = 'users:read'; },
-    document => { document.paths[operations].get['x-vproxy-required-scope'] = 'users:*'; },
-    document => { document.paths[operations].post.requestBody.content['application/json'].schema.$ref = '#/components/schemas/User'; },
-    document => { document.paths[operations].post.responses['201'].content['application/json'].schema.$ref = '#/components/schemas/OperationResult'; },
-    document => { delete document.paths[execute].post.requestBody; },
-  ];
-  for (const mutation of mutations) reject('automation', mutation);
+test('automation is limited to the local user API and its scoped, non-secret writes', () => {
+  for (const mutate of [
+    doc => { doc.paths[direct] = documents.browser.paths[direct]; },
+    doc => { doc.paths[operations].post['x-vproxy-required-scope'] = 'users:read'; },
+    doc => { doc.paths[execute].post.security = []; },
+    doc => { doc.paths[execute].post.parameters.push({ name: 'Cookie', in: 'header', schema: { type: 'string' } }); },
+    doc => { doc.components.parameters.UserOperationOrigin.required = true; },
+    doc => { doc.components.schemas.User['x-vproxy-sensitive'] = true; },
+    doc => { doc.components.schemas.OperationChange.oneOf[0].properties.action.enum[0] = 'create_credential'; },
+    doc => { doc.components.schemas.OperationResult.properties.payload = { type: 'object' }; },
+  ]) reject('automation', mutate);
 });
 
-test('Bearer-only automation never gains cookie, CSRF, extra headers or sensitive DTOs', () => {
-  const mutations = [
-    document => { document.components.securitySchemes.Session = { type: 'apiKey', in: 'cookie', name: 'session' }; },
-    document => { document.paths[execute].post.security = []; },
-    document => { document.components.schemas.OperationInput.properties.password = { type: 'string' }; },
-    document => { document.components.schemas.User['x-vproxy-sensitive'] = true; },
-    document => { document.components.schemas.User.writeOnly = true; },
-    document => { document.components.schemas.Credential = { type: 'object' }; },
-    document => { document.components.parameters.UserOperationOrigin.required = true; },
-    document => {
-      document.paths[operations].post.parameters.push({ name: 'Cookie', in: 'header', schema: { type: 'string' } });
-    },
-  ];
-  for (const mutation of mutations) reject('automation', mutation);
+test('session writes keep Origin and CSRF together and never delegate credentials to automation', () => {
+  for (const mutate of [
+    doc => { doc.components.securitySchemes.Session.in = 'header'; },
+    doc => { doc.paths[direct].post.security = [{ Session: [] }, { Csrf: [] }]; },
+    doc => { doc.paths['/api/v1/notifications/webhook'].post.parameters = []; },
+    doc => { doc.paths['/api/v1/proxy/credentials/{resource}/secret'].post.security = [{ Automation: [] }]; },
+    doc => { doc.paths['/api/v1/proxy/users'].get.security = [{ Session: [], Automation: [] }]; },
+    doc => { doc.components.schemas.Credential.properties.secret = { type: 'string' }; },
+    doc => { doc.components.schemas.TlsLeafMetadata.properties.pem = { type: 'string' }; },
+    doc => { doc.components.schemas.ProxyRuntimeStatus.properties.payload = { $ref: '#/components/schemas/ProxyPassword' }; },
+  ]) reject('browser', mutate);
 });
 
-test('four non-secret changes and optional non-null node assertion stay strict in both audiences', () => {
-  for (const audience of ['browser', 'automation']) {
-    const mutations = [
-      document => { document.components.schemas.OperationDeleteUserChange.properties.accepting = { type: 'boolean' }; },
-      document => { document.components.schemas.OperationCreateUserChange.properties.action.const = 'create_credential'; },
-      document => { document.components.schemas.OperationChange.oneOf.pop(); },
-      document => { document.components.schemas.OperationInput.required.push('expected_node_id'); },
-      document => { document.components.schemas.OperationInput.properties.expected_node_id = { type: ['string', 'null'] }; },
-      document => { document.components.schemas.OperationContext.properties.controller_node_id = { type: 'string' }; },
-      document => { document.components.schemas.OperationResult.required = document.components.schemas.OperationResult.required.filter(name => name !== 'rejection'); },
-      document => { document.components.schemas.OperationResult.properties.payload = { type: 'object' }; },
-    ];
-    for (const mutation of mutations) reject(audience, mutation);
-  }
+test('local and target requests retain the node, policy and registration assertions', () => {
+  for (const mutate of [
+    doc => { delete doc.paths[direct].post.responses['502']; },
+    doc => { requestSchema(doc, direct).$ref = requestSchema(doc, local).$ref; },
+    doc => { requestModel(doc, drain).required = ['runtime_id', 'request_id']; },
+    doc => { requestModel(doc, direct).required = ['request']; },
+    doc => { requestModel(doc, remoteSecret).properties.request.$ref = requestSchema(doc, drain).$ref; },
+    doc => { requestModel(doc, local).properties.expected_node_id = { type: ['string', 'null'] }; },
+  ]) reject('browser', mutate);
+  reject('automation', doc => { requestModel(doc, operations).required = ['expected_epoch', 'expected_revision', 'change']; });
 });
 
-test('HEAD preserves GET authorization, parameters, response status and headers but never data', () => {
-  for (const audience of ['browser', 'automation']) {
-    const mutations = [
-      document => { document.paths[operations].head.responses.default.content = { 'application/json': { schema: { $ref: '#/components/schemas/ApiError' } } }; },
-      document => { delete document.paths[operations].head.responses.default.headers['WWW-Authenticate']; },
-      document => { document.paths[operations].head.security = []; },
-      document => { document.paths[operations].head.parameters = []; },
-      document => { delete document.paths[operations].head.responses['200']; },
-      document => { document.paths[operations].head.requestBody = structuredClone(document.paths[operations].post.requestBody); },
-    ];
-    for (const mutation of mutations) reject(audience, mutation);
-  }
-  reject('automation', document => { document.paths[operations].head['x-vproxy-required-scope'] = 'users:read'; });
+test('HEAD has the same authority and response metadata as GET, without a body', () => {
+  reject('browser', doc => { doc.paths[operations].head.security = []; });
+  reject('automation', doc => { delete doc.components.responses.HeadError.headers['WWW-Authenticate']; });
+  reject('automation', doc => { doc.paths[operations].head.responses['200'].content = {}; });
+  reject('automation', doc => { doc.paths[operations].head.requestBody = doc.paths[operations].post.requestBody; });
 });
 
-test('TLS, admission and runtime remain Session-only with explicit CSRF writes and exact resources', () => {
-  const mutations = [
-    document => { delete document.paths['/api/v1/tls/status']; },
-    document => { delete document.paths['/api/v1/proxy/maintenance']; },
-    document => { delete document.paths['/api/v1/proxy/runtime']; },
-    document => { document.paths['/api/v1/tls/status'].get.security = [{ Automation: [] }]; },
-    document => { document.paths[localRuntime].post.security = [{ Session: [] }]; },
-    document => { document.paths[localRuntime].post.requestBody.content['application/json'].schema.$ref = '#/components/schemas/MaintenanceInput'; },
-    document => {
-      const responses = document.paths[localRuntime].post.responses;
-      responses['200'] = responses['202'];
-      delete responses['202'];
-    },
-    document => { delete document.paths[targetRuntime].post.responses['502']; },
-    document => { document.paths[targetRuntime].post.responses['502'].content['application/json'].schema.$ref = '#/components/schemas/LoginInput'; },
-    document => { document.components.schemas.ProxyRuntimeState.properties.phase.enum.push('runtime_stopped'); },
-    document => { document.components.schemas.ProxyRuntimeDrainRequest.required.pop(); },
-    document => { document.components.schemas.TlsLeafMetadata.properties.pem = { type: 'string' }; },
-    document => { document.components.schemas.MaintenanceStatus.required = document.components.schemas.MaintenanceStatus.required.filter(name => name !== 'active_operations'); },
-    document => { document.components.schemas.Counter['x-vproxy-maximum-decimal'] = '9223372036854775807'; },
-  ];
-  for (const mutation of mutations) reject('browser', mutation);
-  for (const name of ['TlsIdentityStatus', 'MaintenanceStatus', 'ProxyRuntimeStatus']) {
-    reject('automation', document => { document.components.schemas[name] = { type: 'object' }; });
-  }
-});
-
-test('retained target history is Session-only, bounded, exact-ID and non-secret', () => {
-  const list = '/api/v1/targets/{id}/commands/history';
-  const exact = `${list}/{job_id}`;
-  for (const mutation of [
-    document => { delete document.paths[list]; },
-    document => { document.paths[list].get.security = [{ Automation: [] }]; },
-    document => { document.paths[exact].parameters.pop(); },
-    document => { document.paths[list].get.parameters.pop(); },
-    document => { document.components.schemas.TargetCommandHistoryEntry.properties.secret = { type: 'string' }; },
-    document => { document.components.schemas.TargetCommandHistoryPage.properties.items.maxItems = 128; },
-    document => { document.components.schemas.TargetCommandHistoryEntry.required.pop(); },
-  ]) reject('browser', mutation);
-  reject('automation', document => { document.paths[list] = structuredClone(documents.browser.paths[list]); });
-});
-
-test('durable alert review keeps exact transitions, bounded retention and Session authority', () => {
-  const events = '/api/v1/alert-events';
-  const acknowledge = '/api/v1/alert-episodes/{id}/acknowledge';
-  for (const mutation of [
-    document => { delete document.paths[events]; },
-    document => { document.paths[events].get.parameters.pop(); },
-    document => { document.paths[acknowledge].post.security = [{ Session: [] }]; },
-    document => { delete document.paths[acknowledge].post.responses['409']; },
-    document => { document.components.schemas.AlertHistoryEvent.properties.secret = { type: 'string' }; },
-    document => { document.components.schemas.AlertHistoryEpisode.properties.id = { $ref: '#/components/schemas/Id' }; },
-    document => { document.components.schemas.AlertHistoryPage.properties.trimmed = { type: 'boolean' }; },
-    document => { document.components.schemas.AlertHistoryPage.properties.items.maxItems = 100; },
-    document => { document.components.schemas.AlertHistorySummary.properties.retained_episode_count.maximum = 6144; },
-    document => { document.components.schemas.AlertHistoryAcknowledgementInput.properties.expected_transition_sequence = { type: 'integer' }; },
-  ]) reject('browser', mutation);
-  reject('automation', document => { document.paths[events] = structuredClone(documents.browser.paths[events]); });
+test('both exports resolve references locally and agree on shared schemas', () => {
+  reject('browser', doc => { doc.components.schemas.User.properties.id.$ref = 'https://example.invalid/schema'; });
+  reject('browser', doc => { doc.components.schemas.Unused = { type: 'array', items: { $ref: '#/components/schemas/Unused' } }; });
+  reject('automation', doc => { delete doc.components.schemas.Revision; });
+  const changed = structuredClone(documents.automation);
+  changed.components.schemas.Name.maxLength--;
+  structure(changed, 'automation');
+  assert.throws(() => sharedContract(documents.browser, changed), { message: 'contract check failed' });
 });

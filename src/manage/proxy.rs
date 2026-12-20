@@ -5,15 +5,14 @@
 //! this path never changes sysctls or routes: operators must prepare CIDR routing
 //! before launch. The legacy `run` command retains its existing behavior.
 
-mod endpoints;
+pub(super) mod endpoints;
 mod lifecycle;
 pub(super) mod service;
 pub(super) mod settings;
-pub(super) use endpoints::{
-    EndpointCatalog, ListenerView, SettingsCatalog, endpoint_id, public_address,
-};
-pub(super) use lifecycle::{DrainActor, DrainIntent, Error, Lifecycle, Phase, View};
+pub(super) use endpoints::{ListenerView, SettingsCatalog, endpoint_id, public_address};
+pub(super) use lifecycle::{DrainIntent, Error, Lifecycle, Phase, View};
 
+use crate::manage::NodeId;
 use std::{
     fmt,
     fs::OpenOptions,
@@ -38,7 +37,7 @@ use crate::{
 };
 
 const MAX_CONFIG_BYTES: usize = 16 * 1024;
-const MAX_LISTENERS: usize = 16;
+pub(super) const MAX_LISTENERS: usize = 16;
 const MAX_WORKERS: usize = 256;
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(6);
@@ -134,11 +133,8 @@ impl Certificates {
     /// half-populated inventory. Plaintext entries explicitly have no identity.
     pub(super) fn snapshot(
         &self,
-        node_id: &str,
+        node_id: &NodeId,
     ) -> io::Result<Vec<super::certificates::ProxyIdentity>> {
-        if !super::store::valid_id(node_id) {
-            return Err(invalid("invalid certificate inventory node"));
-        }
         let loaded =
             self.0.loaded.get().ok_or_else(|| {
                 io::Error::other("managed proxy certificate inventory is not ready")
@@ -339,6 +335,7 @@ struct Listener {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "snake_case")]
+#[schema(as = ListenerProtocol)]
 pub(super) enum Protocol {
     Http,
     Https,
@@ -1190,9 +1187,8 @@ pub(in crate::manage) mod tests {
     };
 
     use super::*;
-    use crate::access::PolicyData;
-
-    const CERTIFICATE_NODE: &str = "AAAAAAAAAAAAAAAAAAAAAA";
+    use crate::access::{PolicyData, Revision};
+    use crate::manage::ServiceRequestId;
 
     struct Directory(PathBuf);
 
@@ -1253,7 +1249,7 @@ pub(in crate::manage) mod tests {
 
     fn empty_reader() -> Reader {
         Reader::new(PolicyData {
-            revision: 1,
+            revision: Revision::INITIAL,
             accepting: true,
             users: Vec::new(),
             credentials: Vec::new(),
@@ -1301,8 +1297,9 @@ pub(in crate::manage) mod tests {
             load(&directory.configuration(&configuration)).expect("valid configuration");
         prepared.listeners[0].bind.set_port(0);
         let certificates = prepared.certificate_handle();
+        let node = NodeId::from_bytes([0; 16]);
         assert!(certificates.has_tls());
-        assert!(certificates.snapshot(CERTIFICATE_NODE).is_err());
+        assert!(certificates.snapshot(&node).is_err());
         let mut running =
             start(prepared, empty_reader(), directory.guard()).expect("start forwarding runtime");
         assert!(
@@ -1327,7 +1324,7 @@ pub(in crate::manage) mod tests {
         assert_eq!(completion.kind(), readiness.kind());
         assert!(Arc::ptr_eq(failure, startup_failure(&completion)));
         assert!(
-            certificates.snapshot(CERTIFICATE_NODE).is_err(),
+            certificates.snapshot(&node).is_err(),
             "a partial bind must not publish a successful half-inventory"
         );
         let prepared_addresses = failure
@@ -1347,54 +1344,34 @@ pub(in crate::manage) mod tests {
     #[test]
     fn managed_service_persists_and_applies_real_default_egress_without_reissuing_credentials()
     -> io::Result<()> {
-        use crate::manage::{policy::Coordinator, store, traffic};
-        use base64::{
-            Engine as _,
-            engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+        use crate::manage::{
+            policy::Coordinator,
+            store::{
+                self,
+                proxy_service::{self, Outcome},
+            },
+            traffic,
         };
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
         use service::{Managed, Service};
 
         let directory = Directory::new();
-        let node = store::initialize(
-            &directory.0,
-            "managed service fixture",
-            "admin",
-            "fixture verifier, not a usable login",
-        )?
-        .node_id;
+        let node = store::fixture_node(&directory.0)?;
         let author = directory.guard();
-        let policy = Coordinator::new(
-            directory.0.clone(),
-            store::load_policy(&directory.0)?,
-            author.clone(),
-        )?;
-        let connection = rusqlite::Connection::open(directory.0.join("management.sqlite3"))
-            .map_err(io::Error::other)?;
-        let administrator: String = connection
-            .query_row("SELECT id FROM administrators", [], |r| r.get(0))
-            .map_err(io::Error::other)?;
-        drop(connection);
+        let administrator = store::fixture_administrator(&directory.0)?;
+        let assertion = store::admission::Assertion {
+            node_id: node.clone(),
+            epoch: Revision::INITIAL,
+        };
+        let writer = store::Writer {
+            administrator: administrator.clone(),
+            target: assertion.clone(),
+            peer: None,
+        };
+        let issued = store::fixture_identity(&store::update_lock(&directory.0)?, &writer)?;
+        let policy = Coordinator::new(directory.0.clone(), author.clone())?;
         let runtime = control_runtime();
-        let created = runtime.block_on(policy.change(
-            administrator.clone(),
-            1,
-            store::PolicyChange::CreateUser {
-                name: "default exit user".into(),
-                protocols: vec![crate::access::Protocol::Http],
-                concurrent_limit: 2,
-            },
-        ))?;
-        let user = created
-            .user
-            .ok_or_else(|| io::Error::other("fixture user missing"))?;
-        let issued = runtime.block_on(policy.change(
-            administrator.clone(),
-            created.revision,
-            store::PolicyChange::CreateCredential { user_id: user.id },
-        ))?;
-        let credential = issued
-            .credential
-            .ok_or_else(|| io::Error::other("fixture credential missing"))?;
+        let credential = issued.credential;
         let secret = issued
             .secret
             .ok_or_else(|| io::Error::other("fixture secret missing"))?;
@@ -1409,7 +1386,7 @@ pub(in crate::manage) mod tests {
             crate::ebpf::Config::default(),
             node.clone(),
             vec![8443],
-        )?;
+        );
         managed.ephemeral = true;
         let mut owner = Service::managed(managed, author)?;
         let control = owner.control();
@@ -1419,60 +1396,87 @@ pub(in crate::manage) mod tests {
             workers: 1,
             concurrent: 1024,
             connect_timeout: 10,
-            listeners: vec![ListenerView {
-                protocol: Protocol::Http,
-                bind: "127.0.0.1:18080".parse().map_err(io::Error::other)?,
-                public_address: Some("localhost:18080".into()),
-            }],
+            listeners: vec![
+                ListenerView {
+                    protocol: Protocol::Http,
+                    bind: "127.0.0.1:18080".parse().map_err(io::Error::other)?,
+                    public_address: Some("localhost:18080".into()),
+                },
+                ListenerView {
+                    protocol: Protocol::Https,
+                    bind: "127.0.0.1:18443".parse().map_err(io::Error::other)?,
+                    public_address: None,
+                },
+            ],
         };
-        let request = |revision, enabled, id: String| store::proxy_service::Request {
-            assertion: store::admission::Assertion {
-                node_id: node.clone(),
-                epoch: 1,
-            },
-            expected_revision: revision,
-            request_id: id,
-            enabled,
-            configuration: settings.clone(),
+        let request = |revision, enabled, id| {
+            proxy_service::Request::new(assertion.clone(), revision, id, enabled, settings.clone())
         };
-        let outcome = (|| -> io::Result<()> {
-            runtime.block_on(owner.ready())?;
-            runtime.block_on(control.restore())?;
-            assert!(runtime.block_on(control.restore()).is_err());
-            assert!(traffic.observation()?.active_run.is_none());
-            let id = URL_SAFE_NO_PAD.encode([31; 16]);
-            let first = runtime
-                .block_on(control.configure(administrator.clone(), request(1, true, id.clone())))?;
-            assert_eq!(first.phase, service::Phase::Running);
-            assert!(policy.is_running());
-            let runtime_id = first
-                .runtime
+        let save = |revision, enabled, id| {
+            proxy_service::accept(
+                &store::update_lock(&directory.0)?,
+                administrator.clone(),
+                request(revision, enabled, id)?,
+            )
+        };
+        let configure = |revision, enabled, id| {
+            let request = request(revision, enabled, id)?;
+            runtime.block_on(control.configure(administrator.clone(), request))
+        };
+        let exact = |revision, id: &ServiceRequestId| {
+            proxy_service::exact(&directory.0, &administrator, &assertion, revision, id)
+        };
+        let runtime_id = |view: &service::View| {
+            view.runtime
                 .as_ref()
                 .expect("ready runtime")
-                .snapshot()?
-                .runtime_id;
-            let receipt = store::proxy_service::exact(
-                &directory.0,
-                &administrator,
-                &store::admission::Assertion {
-                    node_id: node.clone(),
-                    epoch: 1,
-                },
-                2,
-                &id,
-            )?;
-            assert_eq!(receipt.outcome, store::proxy_service::Outcome::Applied);
-            let duplicate =
-                runtime.block_on(control.configure(administrator.clone(), request(1, true, id)))?;
+                .snapshot()
+                .map(|snapshot| snapshot.runtime_id)
+        };
+        let outcome = (|| -> io::Result<()> {
             assert_eq!(
-                duplicate
-                    .runtime
-                    .as_ref()
-                    .expect("same runtime")
-                    .snapshot()?
-                    .runtime_id,
-                runtime_id
+                proxy_service::read(&directory.0, &administrator)?,
+                proxy_service::State {
+                    revision: Revision::INITIAL,
+                    enabled: false,
+                    configuration: None,
+                }
             );
+            // Simulate a previous process exiting after save, before applying.
+            let pending = ServiceRequestId::from_bytes([30; 16]);
+            let id = ServiceRequestId::from_bytes([31; 16]);
+            let pending_revision = Revision::new(2)?;
+            let enabled_revision = Revision::new(3)?;
+            save(pending_revision, false, pending.clone())?;
+            assert!(matches!(
+                save(enabled_revision, true, id.clone()),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock
+            ));
+            runtime.block_on(owner.ready())?;
+            assert_eq!(
+                control.snapshot()?.configuration_revision,
+                Some(pending_revision)
+            );
+            let interrupted = exact(pending_revision, &pending)?;
+            assert_eq!(interrupted.outcome, Outcome::Interrupted);
+            assert!(traffic.observation()?.active_run.is_none());
+
+            let applied = configure(enabled_revision, true, id.clone())?;
+            assert_eq!(applied.operation.outcome, Outcome::Applied);
+            assert_eq!(exact(enabled_revision, &id)?, applied.operation);
+            let first = applied.runtime;
+            assert_eq!(first.phase, service::Phase::Running);
+            assert!(first.certificates.has_tls());
+            assert!(policy.is_running());
+            let first_runtime = runtime_id(&first)?;
+            assert!(configure(enabled_revision, false, id.clone()).is_err());
+            let duplicate = configure(enabled_revision, true, id)?;
+            assert_eq!(duplicate.operation, applied.operation);
+            assert_eq!(runtime_id(&duplicate.runtime)?, first_runtime);
+            // Replaying a retained stop must not shut down the newer listener.
+            let previous = configure(pending_revision, false, pending)?;
+            assert_eq!(previous.operation, interrupted);
+            assert_eq!(runtime_id(&previous.runtime)?, first_runtime);
 
             let upstream = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
             upstream.set_nonblocking(true)?;
@@ -1511,36 +1515,39 @@ pub(in crate::manage) mod tests {
             assert!(response.starts_with("HTTP/1.1 200"));
             assert!(response.ends_with("default"));
             drop(client);
-            let stopped = runtime.block_on(control.configure(
-                administrator.clone(),
-                request(2, false, URL_SAFE_NO_PAD.encode([32; 16])),
-            ))?;
+            let stopped = configure(
+                Revision::new(4)?,
+                false,
+                ServiceRequestId::from_bytes([32; 16]),
+            )?
+            .runtime;
             assert_eq!(stopped.phase, service::Phase::Stopped);
+            assert!(stopped.certificates.snapshot(&node)?.is_empty());
             assert!(!policy.is_running());
             assert!(TcpStream::connect(first.addresses[0]).is_err());
-            let restarted = runtime.block_on(control.configure(
-                administrator.clone(),
-                request(3, true, URL_SAFE_NO_PAD.encode([33; 16])),
-            ))?;
+            let restarted = configure(
+                Revision::new(5)?,
+                true,
+                ServiceRequestId::from_bytes([33; 16]),
+            )?
+            .runtime;
             assert_eq!(restarted.phase, service::Phase::Running);
-            assert_ne!(
-                restarted
-                    .runtime
-                    .as_ref()
-                    .expect("new runtime")
-                    .snapshot()?
-                    .runtime_id,
-                runtime_id
-            );
+            assert_ne!(runtime_id(&restarted)?, first_runtime);
             let (series, _) = runtime.block_on(traffic.sample())?;
             assert!(
-                series
-                    .iter()
-                    .any(|series| series.credential_id.as_ref() == credential.id
-                        && series.value.download > 0)
+                series.iter().any(
+                    |series| series.credential_id == credential.id && series.value.download > 0
+                )
             );
             assert_eq!(
-                store::list_credentials(&directory.0, None, None, 50)?
+                store::Catalog::local(&directory.0)
+                    .list_credentials(
+                        store::PageRequest {
+                            after: None,
+                            limit: 50
+                        },
+                        None
+                    )?
                     .items
                     .len(),
                 1

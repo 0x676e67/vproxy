@@ -1,6 +1,8 @@
 //! A one-shot identity probe: ordinary TLS verification and local registration
 //! both finish before any HTTP request is sent. There are no redirects or TOFU.
 
+use crate::access::Revision;
+use crate::manage::NodeId;
 use std::{
     io::{self, Write},
     path::PathBuf,
@@ -9,19 +11,16 @@ use std::{
 };
 
 use bytes::Bytes;
-use http_body_util::{BodyExt as _, Empty};
+use http_body_util::Empty;
 use hyper_util::rt::TokioIo;
-use rustls::{ClientConfig, ProtocolVersion};
+use rustls::ClientConfig;
 use rustls_pki_types::ServerName;
-use serde::Deserialize;
-use tokio::{net::TcpStream, task::JoinSet, time::timeout};
-use tokio_rustls::TlsConnector;
+use tokio::{task::JoinSet, time::timeout};
 
-use super::super::{
-    store::{self, valid_id},
-    tls,
+use super::super::{store, tls};
+use super::{
+    CAPABILITIES, IDENTITY_PATH, IdentityResponse, PROTOCOL_VERSION, PublicOrigin, control::client,
 };
-use super::{CAPABILITIES, IDENTITY_PATH, PROTOCOL_VERSION, PublicOrigin};
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_RESPONSE_BYTES: usize = 32 * 1024;
@@ -35,7 +34,7 @@ pub struct ProbeArgs {
     pub(super) endpoint: String,
     /// Expected stable peer ID already bound to its actual leaf DER locally
     #[arg(long)]
-    pub(super) peer_id: String,
+    pub(super) peer_id: NodeId,
     /// Explicit PEM CA roots for the node trust domain
     #[arg(long)]
     pub(super) ca: PathBuf,
@@ -45,49 +44,24 @@ pub struct ProbeArgs {
     /// Private PEM key matching the local node leaf
     #[arg(long)]
     pub(super) key: PathBuf,
-    /// Existing persistent management directory, explicitly migrated to schema 2
+    /// Existing persistent management directory
     #[arg(long)]
     pub(super) data_dir: Option<PathBuf>,
-}
-
-/// Owned counterpart of the server's fixed identity wire contract. Unexpected
-/// fields are not accepted as new capabilities or implicit authorization.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Identity {
-    protocol_version: u8,
-    node_id: String,
-    name: String,
-    version: String,
-    os: String,
-    arch: String,
-    capabilities: Vec<String>,
-    verified_peer: PeerView,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PeerView {
-    node_id: String,
-    authorization_revision: u64,
 }
 
 struct PreparedProbe {
     directory: PathBuf,
     origin: PublicOrigin,
-    host: String,
-    port: u16,
-    server_name: ServerName<'static>,
-    expected_peer: String,
-    local_id: String,
+    destination: (ServerName<'static>, u16),
+    expected_peer: NodeId,
+    local_id: NodeId,
     recovery_key: Option<[u8; 32]>,
-    loaded_key: [u8; 32],
     tls: Arc<ClientConfig>,
 }
 
 struct ProbeResult {
-    identity: Identity,
-    local_authorization_revision: u64,
+    identity: IdentityResponse<String>,
+    local_authorization_revision: Revision,
 }
 
 /// Perform bounded synchronous startup, then a ten-second network/DB/HTTP probe.
@@ -135,37 +109,10 @@ pub(in crate::manage) fn probe(args: ProbeArgs) -> io::Result<()> {
 }
 
 fn prepare(args: ProbeArgs) -> io::Result<PreparedProbe> {
-    if !valid_id(&args.peer_id) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "invalid expected node identity",
-        ));
-    }
     let origin = PublicOrigin::parse(&args.endpoint)?;
-    let url =
-        url::Url::parse(origin.value()).map_err(|_| invalid("invalid node probe endpoint"))?;
-    let (host, server_name) = match url.host() {
-        Some(url::Host::Domain(host)) => (
-            host.to_owned(),
-            ServerName::try_from(host.to_owned())
-                .map_err(|_| invalid("invalid node probe hostname"))?,
-        ),
-        Some(url::Host::Ipv4(address)) => {
-            (address.to_string(), ServerName::IpAddress(address.into()))
-        }
-        Some(url::Host::Ipv6(address)) => {
-            (address.to_string(), ServerName::IpAddress(address.into()))
-        }
-        None => return Err(invalid("node probe endpoint has no host")),
-    };
+    let destination = client::destination(&origin)?;
     let directory = super::super::directory(args.data_dir)?;
-    let overview = store::inspect(&directory)?;
-    if overview.schema_version < 2 {
-        return Err(invalid(
-            "node identity probe requires an explicit management schema migration",
-        ));
-    }
-    let recovery_key = store::recovery::startup(&directory)?;
+    let (overview, recovery_key) = store::recovery::startup(&directory)?;
     let identity = tls::node_identity(&args.ca, &args.cert, &args.key)?;
     let loaded_key = identity.key_sha256()?;
     if recovery_key.is_some_and(|expected| expected != loaded_key) {
@@ -177,15 +124,10 @@ fn prepare(args: ProbeArgs) -> io::Result<PreparedProbe> {
     Ok(PreparedProbe {
         directory,
         origin,
-        host,
-        port: url
-            .port_or_known_default()
-            .ok_or_else(|| invalid("node probe endpoint has no port"))?,
-        server_name,
+        destination,
         expected_peer: args.peer_id,
         local_id: overview.node_id,
         recovery_key,
-        loaded_key,
         tls: identity.client_config()?,
     })
 }
@@ -194,14 +136,9 @@ async fn probe_once(prepared: PreparedProbe) -> io::Result<ProbeResult> {
     let directory = prepared.directory.clone();
     let local_id = prepared.local_id.clone();
     let expected = prepared.recovery_key;
-    let loaded = prepared.loaded_key;
     tokio::task::spawn_blocking(move || {
-        let overview = store::inspect(&directory)?;
-        let current = store::recovery::startup(&directory)?;
-        if overview.node_id != local_id
-            || current != expected
-            || current.is_some_and(|pin| pin != loaded)
-        {
+        let (overview, current) = store::recovery::startup(&directory)?;
+        if overview.node_id != local_id || current != expected {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "local node identity or recovery state changed before probe",
@@ -211,39 +148,13 @@ async fn probe_once(prepared: PreparedProbe) -> io::Result<ProbeResult> {
     })
     .await
     .map_err(|_| io::Error::other("node probe startup validation task failed"))??;
-    let stream = TcpStream::connect((prepared.host.as_str(), prepared.port))
-        .await
-        .map_err(|error| io::Error::new(error.kind(), "cannot connect to node endpoint"))?;
-    let stream = TlsConnector::from(prepared.tls)
-        .connect(prepared.server_name, stream)
-        .await
-        .map_err(|error| io::Error::new(error.kind(), "node TLS handshake failed"))?;
-    if stream.get_ref().1.alpn_protocol() != Some(&b"http/1.1"[..])
-        || stream.get_ref().1.protocol_version() != Some(ProtocolVersion::TLSv1_3)
-    {
-        return Err(invalid("node TLS did not negotiate TLS 1.3 and HTTP/1.1"));
-    }
-    let leaf = tls::checked_leaf(stream.get_ref().1.peer_certificates())?;
+    let (stream, leaf) = client::connect(prepared.tls, prepared.destination).await?;
     let directory = prepared.directory;
     let expected = prepared.expected_peer.clone();
-    let authorization = tokio::task::spawn_blocking(move || {
-        let authorization = store::authorize_peer(&directory, &leaf)?.ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "node TLS leaf is not registered",
-            )
-        })?;
-        if authorization.node_id != expected {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "node TLS leaf does not match the expected peer",
-            ));
-        }
-        tls::verify_peer_name(&leaf, &authorization.expected_san)?;
-        Ok::<_, io::Error>(authorization)
-    })
-    .await
-    .map_err(|_| io::Error::other("node authorization task failed"))??;
+    let authorization =
+        tokio::task::spawn_blocking(move || client::authorize_in(&directory, leaf, &expected))
+            .await
+            .map_err(|_| io::Error::other("node authorization task failed"))??;
 
     // Only now may application bytes leave this process. The peer's JSON ID
     // did not choose the endpoint, the trust root, or this authorization.
@@ -280,31 +191,8 @@ async fn probe_once(prepared: PreparedProbe) -> io::Result<ProbeResult> {
             ),
         ));
     }
-    let json_type = response
-        .headers()
-        .get(http::header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.split(';').next())
-        .is_some_and(|value| value.trim().eq_ignore_ascii_case("application/json"));
-    if !json_type {
-        return Err(invalid("node identity endpoint did not return JSON"));
-    }
-    let mut body = response.into_body();
-    let mut bytes = Vec::with_capacity(1024);
-    while let Some(frame) = body.frame().await {
-        let frame = frame.map_err(|_| io::Error::other("cannot read node identity response"))?;
-        let Ok(data) = frame.into_data() else {
-            continue;
-        };
-        let length = bytes
-            .len()
-            .checked_add(data.len())
-            .filter(|length| *length <= MAX_RESPONSE_BYTES)
-            .ok_or_else(|| invalid("node identity response exceeds its size limit"))?;
-        bytes.reserve(length - bytes.len());
-        bytes.extend_from_slice(&data);
-    }
-    let identity: Identity =
+    let bytes = client::receive(response, MAX_RESPONSE_BYTES).await?;
+    let identity: IdentityResponse<String> =
         serde_json::from_slice(&bytes).map_err(|_| invalid("invalid node identity response"))?;
     validate_identity(&identity, &prepared.expected_peer, &prepared.local_id)?;
     drop(sender);
@@ -316,28 +204,21 @@ async fn probe_once(prepared: PreparedProbe) -> io::Result<ProbeResult> {
     })
 }
 
-fn validate_identity(identity: &Identity, expected_peer: &str, local_id: &str) -> io::Result<()> {
+fn validate_identity(
+    identity: &IdentityResponse<String>,
+    expected_peer: &NodeId,
+    local_id: &NodeId,
+) -> io::Result<()> {
     let text = |value: &str, maximum: usize| {
         !value.is_empty() && value.len() <= maximum && !value.chars().any(char::is_control)
     };
     if identity.protocol_version != PROTOCOL_VERSION
-        || identity.node_id != expected_peer
-        || identity.verified_peer.node_id != local_id
-        || !valid_id(&identity.node_id)
-        || !valid_id(&identity.verified_peer.node_id)
-        || !text(&identity.name, 128)
-        || identity.name.trim() != identity.name
+        || identity.node_id != *expected_peer
+        || identity.verified_peer.node_id != *local_id
         || !text(&identity.version, 128)
         || !text(&identity.os, 64)
         || !text(&identity.arch, 64)
-        || identity.verified_peer.authorization_revision == 0
-        || identity.verified_peer.authorization_revision > i64::MAX as u64
-        || identity.capabilities.len() != CAPABILITIES.len()
-        || !identity
-            .capabilities
-            .iter()
-            .zip(CAPABILITIES)
-            .all(|(actual, expected)| actual == expected)
+        || identity.capabilities != CAPABILITIES
     {
         return Err(invalid(
             "node identity response does not match the verified protocol and identities",

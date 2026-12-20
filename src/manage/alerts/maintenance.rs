@@ -3,6 +3,7 @@
 
 use super::collect::key;
 use super::*;
+use crate::manage::NodeId;
 use crate::{
     access::AdmissionState,
     manage::{proxy, store},
@@ -17,7 +18,7 @@ impl Runner {
         &mut self,
         frame: &mut Frame,
         service: &proxy::service::View,
-        revision: u64,
+        revision: Revision,
     ) -> bool {
         use proxy::service::Phase;
         if service.phase == Phase::Running && service.cleanup_confirmed {
@@ -111,32 +112,23 @@ impl Runner {
 }
 
 /// Ownership and the whole-policy CAS remain part of the maintenance proof.
-/// Late policy writes, withdrawn control, absent old-schema metadata or an
+/// Late policy writes, withdrawn control or an
 /// unavailable Reader cannot borrow an earlier request's planned status.
 fn paused_intent(
-    node: &str,
+    node: &NodeId,
     snapshot: &store::alerts::Snapshot,
     publication: Option<AdmissionState>,
     runtime: &proxy::View,
 ) -> bool {
-    let (Some(saved), Some(published), Some(intent)) = (
-        snapshot.admission.as_ref(),
-        publication,
-        runtime.intent.as_ref(),
-    ) else {
+    let (Some(published), Some(intent)) = (publication, runtime.intent.as_ref()) else {
         return false;
     };
-    !saved.accepting
+    !snapshot.accepting
         && !published.accepting
-        && saved.node_id == node
-        && intent.node_id == node
-        && intent.epoch == saved.ownership.epoch
-        && intent.revision == snapshot.policy_revision
+        && &snapshot.node_id == node
+        && &intent.request.expected_node_id == node
+        && intent.request.expected_epoch == snapshot.ownership.epoch
+        && intent.request.expected_revision == snapshot.policy_revision
         && published.revision == snapshot.policy_revision
-        && match &intent.actor {
-            proxy::DrainActor::Local { .. } => saved.ownership.controller_node_id.is_none(),
-            proxy::DrainActor::Remote {
-                controller_node_id, ..
-            } => saved.ownership.controller_node_id.as_ref() == Some(controller_node_id),
-        }
+        && intent.controller_node_id == snapshot.ownership.controller_node_id
 }

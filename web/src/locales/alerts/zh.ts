@@ -20,7 +20,7 @@ export default {
   "alerts.backgroundHint":
     "节点会在浏览器关闭后继续采集已登记目标自身的告警。未读取、陈旧或失败的来源仍为未知；零条问题记录不代表健康。此功能不会发送邮件、Webhook 等外部通知。",
   "alerts.backgroundDisabledHint":
-    "后台目标采集未启用。管理员可在 schema22 控制节点启动时添加 --observe-target-alerts。启动“节点概览”只影响当前浏览器，不会启用后台采集。",
+    "后台目标采集未启用。管理员可在 控制节点启动时添加 --observe-target-alerts。启动“节点概览”只影响当前浏览器，不会启用后台采集。",
   "alerts.sourceNode": "来源节点",
   "alerts.foreignObservation": "来自已登记目标的观察",
   "alerts.enabled": "已纳入",
@@ -28,7 +28,7 @@ export default {
   "alerts.expected": "是",
   "alerts.notExpected": "否",
   "alerts.remoteHint":
-    "记录可包含本地保存的远端流量、任务与已启用的后台观察，并保留来源节点 ID。读取此页不会执行远端探测或发送外部通知。",
+    "记录可包含本地保存的远端流量与已启用的后台观察，并保留来源节点 ID。读取此页不会执行远端探测或发送外部通知。",
   "alerts.managementHttpsHint":
     "证书观测描述来源节点已加载的管理 HTTPS、节点 mTLS 与代理 TLS 身份。日期有效不代表受信任、名称匹配、未被吊销或连通。未纳入不代表健康；这些读取不会加载证书文件、签发证书或提供私钥。",
   "alerts.lifecycleHint":
@@ -48,14 +48,13 @@ export default {
   "alerts.remoteReading": "正在读取该节点自身的告警",
   "alerts.remoteLifecycle":
     "近期记录属于该节点当前的管理进程，重启后清空。读取不会执行出口检查。",
-  "alerts.remoteUnsupported": "该节点不支持读取出口告警。",
   "alerts.remoteFailed": "读取失败或节点失联。",
   "alerts.remoteUnmonitored": "该节点未纳入任何观测来源，健康状态未知。",
   "alerts.remoteUnknown": "无法确认当前状态，这些记录不能证明已恢复。",
   "fleet.title": "节点汇总",
   "fleet.hint": "读取各节点自身的观测",
   "fleet.ownHint":
-    "仅纳入该节点自身的来源，不导出其缓存的远端流量、任务或下游节点目录。纳入观测不代表健康。",
+    "仅纳入该节点自身的来源，不导出其缓存的远端流量或下游节点目录。纳入观测不代表健康。",
   "fleet.scope":
     "显式开始后读取本机及最多 128 个登记目标，同时最多读取两个远端。每张卡片只读第一页来取得完整计数，不会取回全部问题，也不会读取下游节点或远端历史。",
   "fleet.start": "开始汇总读取",
@@ -70,13 +69,12 @@ export default {
   "fleet.unknown": "未知",
   "fleet.registryChanged":
     "登记节点已变化或超出读取上限，本轮无法确认。请检查节点设置后重新开始。",
-  "fleet.unsupported": "该节点不支持读取全部本机告警，未回退到出口子集。",
   "fleet.nodeLocationHint": "请在节点页查找此 ID；链接不会自动定位卡片。",
   "fleet.state.read": "当前快照",
   "fleet.state.waiting": "本轮尚未确认",
   "fleet.state.stopped": "已停止读取",
   "fleet.state.stale": "观测陈旧或不完整",
-  "fleet.state.paused": "目标投递已暂停，未读取",
+  "fleet.state.paused": "目标已停用，未读取",
   "fleet.state.retired": "目标已退役，未读取",
   "fleet.state.unavailable": "控制器不可用，未读取",
   "fleet.state.rollback": "目标有回滚告警，未读取",
@@ -106,7 +104,6 @@ export default {
   "alerts.openNodeResources": "打开此节点资源",
   "alerts.openTraffic": "流量",
   "alerts.openPolicy": "代理配置",
-  "alerts.openJob": "节点任务",
   "alerts.openNode": "查看节点",
   "alerts.bind": "绑定",
   "alerts.tcp": "TCP 连接",
@@ -123,12 +120,10 @@ export default {
   "alerts.kind.traffic_checkpoint": "流量保存",
   "alerts.kind.traffic_continuity": "流量连续性",
   "alerts.kind.remote_traffic": "远端流量记录",
-  "alerts.kind.remote_job": "远端任务",
   "alerts.kind.remote_observation": "远端观察采集",
   "alerts.kind.management_https": "管理 HTTPS",
   "alerts.kind.node_tls": "节点 mTLS",
   "alerts.kind.proxy_tls": "代理 TLS",
-  "alerts.code.unknown": "存在问题，请查看相关记录。",
   "alerts.code.egress_address_unavailable": "出口地址无法绑定",
   "alerts.code.egress_connection_refused": "目标拒绝连接",
   "alerts.code.egress_timed_out": "连接超时",
@@ -154,8 +149,6 @@ export default {
   "alerts.code.remote_traffic_unsupported": "远端不支持流量读取",
   "alerts.code.remote_traffic_unavailable": "远端流量记录暂时不可用",
   "alerts.code.remote_traffic_stale": "远端流量记录不新鲜",
-  "alerts.code.remote_job_blocked": "远端任务受阻",
-  "alerts.code.remote_job_rejected": "远端任务已拒绝",
   "alerts.code.remote_observation_pending": "尚未读取目标节点的观察",
   "alerts.code.remote_observation_unavailable": "无法读取目标节点的观察",
   "alerts.code.remote_observation_unsupported": "目标节点不支持观察读取",

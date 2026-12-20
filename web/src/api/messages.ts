@@ -1,5 +1,16 @@
 import type { MessageKey } from "../hooks/useMessages";
 import type { ApiError } from "./client";
+import type { PolicyStatus } from "./proxy";
+
+/** Only this observation's live state counts. A durable receipt can describe a
+ * previous process and must not turn stopped or unavailable admission green. */
+export function policyState(policy: PolicyStatus) {
+  if (!policy.proxy_running) return "users.apiOnly";
+  if (policy.applied_revision === null) return "users.degraded";
+  return policy.applied_revision === policy.saved_revision
+    ? "users.running"
+    : "users.pending";
+}
 
 const serverMessages = new Map<string, MessageKey>([
   ["credential_secret_not_saved", "users.passwordNotSaved"],
@@ -47,31 +58,29 @@ const serverMessages = new Map<string, MessageKey>([
   ["invalid_user_search", "users.searchInvalid"],
   ["invalid_user_search_cursor", "users.searchChanged"],
   ["user_search_changed", "users.searchChanged"],
-  ["user_search_unsupported", "users.searchUnsupported"],
-  ["invalid_revision", "users.conflict"],
+  ["invalid_json", "api.invalidRequest"],
+  ["invalid_query", "api.invalidRequest"],
+  ["invalid_resource_id", "api.invalidRequest"],
+  ["invalid_request", "api.invalidRequest"],
+  ["invalid_revision", "service.revisionExhausted"],
   ["policy_busy", "users.busy"],
   ["policy_unavailable", "users.unavailable"],
   ["policy_publication_failed", "users.unavailable"],
-  ["management_upgrade_required", "users.upgradeRequired"],
   ["resource_managed", "control.locallyManaged"],
-  ["owner_conflict", "users.conflict"],
+  ["owner_conflict", "control.changed"],
   ["node_control_denied", "control.denied"],
   ["peer_not_authorized", "control.denied"],
-  ["controller_epoch_changed", "control.denied"],
-  ["command_conflict", "users.conflict"],
-  ["command_out_of_order", "users.conflict"],
-  ["receipt_expired", "control.receiptExpired"],
+  ["controller_epoch_changed", "control.changed"],
+  ["target_changed", "control.changed"],
+  ["node_change_unknown", "change.unknown"],
   ["node_control_unavailable", "control.unavailable"],
   ["node_unavailable", "control.unavailable"],
   ["node_timeout", "control.timeout"],
   ["node_busy", "users.busy"],
   ["health_unavailable", "resources.healthUnavailable"],
-  ["address_lookup_unsupported", "resources.lookupUnsupported"],
   ["alerts_changed", "alerts.changed"],
   ["invalid_alert_query", "alerts.invalidQuery"],
   ["alerts_unavailable", "alerts.unavailable"],
-  ["egress_alerts_unsupported", "alerts.remoteUnsupported"],
-  ["operations_alerts_unsupported", "fleet.unsupported"],
   ["invalid_traffic_query", "traffic.invalidQuery"],
   ["traffic_busy", "traffic.busy"],
   ["traffic_unavailable", "traffic.unavailable"],
@@ -82,16 +91,10 @@ const serverMessages = new Map<string, MessageKey>([
   ["remote_traffic_not_authorized", "traffic.source.not_authorized"],
   ["remote_traffic_continuity_error", "traffic.source.continuity_error"],
   ["node_protocol_unsupported", "resources.upgradeTarget"],
-  ["remote_endpoints_unsupported", "connections.unsupported"],
-  [
-    "remote_endpoint_management_unsupported",
-    "connections.managementUnsupported",
-  ],
   ["invalid_endpoint", "connections.hostRule"],
-  ["endpoint_revision_changed", "users.conflict"],
-  ["endpoint_configuration_changed", "users.conflict"],
+  ["endpoint_revision_changed", "connections.declarationChanged"],
+  ["endpoint_configuration_changed", "connections.declarationChanged"],
   ["endpoint_capacity", "connections.endpointCapacity"],
-  ["other_command_pending", "connections.otherCommand"],
   ["preset_operation_unsupported", "presets.operationUnsupported"],
   ["preset_unavailable", "presets.unavailable"],
 ]);
