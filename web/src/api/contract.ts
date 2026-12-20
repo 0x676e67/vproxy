@@ -97,19 +97,16 @@ export function endpoint(
   );
 }
 
+export const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
+
 /** Omit absent options. Serialize allowed values in the order declared by Rust. */
 export function queryString<Path extends ReadPath>(
   path: Path,
   options: Query<Path>,
 ): string {
   const name = reads[path].query;
-  if (
-    !name ||
-    typeof options !== "object" ||
-    options === null ||
-    Array.isArray(options)
-  )
-    throw new ApiError("format");
+  if (!name || !isRecord(options)) throw new ApiError("format");
   const values = Object.fromEntries(
     Object.entries(options).filter(([, value]) => value !== undefined),
   );

@@ -16,16 +16,7 @@ vi.mock("../auth/context", () => ({ useManagement: management }));
 vi.mock("../hooks/useMessages", () => ({
   useMessages: () => ({ t: (id: string) => id }),
 }));
-vi.mock("@umijs/max", async () => {
-  const router = await import("react-router");
-  const dom = await import("react-router-dom");
-  return {
-    history: { action: "POP" },
-    Link: dom.Link,
-    useLocation: router.useLocation,
-    useNavigate: router.useNavigate,
-  };
-});
+vi.mock("@umijs/max", () => import("../test/umi"));
 afterEach(() => management.mockClear());
 
 describe("invalid URL scope workspace boundary", () => {
@@ -36,33 +27,27 @@ describe("invalid URL scope workspace boundary", () => {
       ["/traffic", TrafficPage],
       ["/alerts", AlertsPage],
     ] as const) {
-      for (const search of [
-        "?target=",
-        "?target=A&target=A",
-        "?unknown=",
-        "?address=",
-      ]) {
-        const html = renderToString(
+      const render = (search: string) =>
+        renderToString(
           createElement(
             StaticRouter,
             { location: pathname + search },
             createElement(Page),
           ),
         );
+      for (const search of [
+        "?target=",
+        "?target=A&target=A",
+        "?unknown=",
+        "?address=",
+      ]) {
+        const html = render(search);
         expect(html).toContain("control.invalidScope");
         expect(html).toContain('href="/nodes"');
         expect(management).not.toHaveBeenCalled();
       }
       // The guard is real: a valid location proceeds to the protected workspace.
-      expect(() =>
-        renderToString(
-          createElement(
-            StaticRouter,
-            { location: pathname },
-            createElement(Page),
-          ),
-        ),
-      ).toThrow("management workspace mounted");
+      expect(() => render("")).toThrow("management workspace mounted");
       expect(management).toHaveBeenCalled();
       management.mockClear();
     }

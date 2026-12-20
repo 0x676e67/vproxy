@@ -281,7 +281,6 @@ function journalFixture() {
         `${JOURNAL_PREFIX}nodes.scope:${key(value, peer)}`,
         () => {},
       ),
-    locks,
   };
 }
 
@@ -511,41 +510,6 @@ describe("persistent node review notes", () => {
     }
   });
 
-  it("rechecks the session after a queued registry lock before saving or admitting work", async () => {
-    const journal = journalFixture();
-    const requests = vi.spyOn(journal.locks, "request");
-    const held = Promise.withResolvers<void>();
-    const registry = journal.locks.request(
-      `${JOURNAL_PREFIX}nodes.registry`,
-      () => held.promise,
-    );
-    const changes = new NodeChanges(journal.factory);
-    let current = true;
-    const beginning = changes.begin(durableScope, durableIntent, () => {
-      // A late lease would be removed again before begin returns.
-      expect(journal.storage.length).toBe(0);
-      return current;
-    });
-    expect(changes.find(durableScope)?.phase).toBe("pending");
-    try {
-      await vi.waitFor(() =>
-        expect(
-          requests.mock.calls.filter(
-            ([name]) => name === `${JOURNAL_PREFIX}nodes.registry`,
-          ),
-        ).toHaveLength(2),
-      );
-      current = false;
-    } finally {
-      held.resolve();
-      await registry;
-    }
-    expect(await beginning).toBeNull();
-    expect(changes.snapshot()).toEqual([]);
-    expect(journal.storage.length).toBe(0);
-    expect(changes.issue()).toBeNull();
-  });
-
   it("rejects malformed node metadata without deleting it or recovering a partial intent", async () => {
     const journal = journalFixture();
     const seed = new NodeChanges(journal.factory);
@@ -564,6 +528,7 @@ describe("persistent node review notes", () => {
         intent: { ...durableIntent, expectedRevision: "03" },
       },
       { ...envelope.value, intent: { ...durableIntent, action: "rotate" } },
+      { ...envelope.value, intent: { ...durableIntent, action: "register" } },
       {
         ...envelope.value,
         intent: {

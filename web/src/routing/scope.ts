@@ -164,18 +164,10 @@ export function menuScopeHref(
   current: ScopeLocation,
 ): string | null {
   if (path === "/nodes") return "/nodes";
-  if (path === "/service") {
-    try {
-      if (isScopedPath(current.pathname)) scopeLocation(current);
-      return "/service";
-    } catch {
-      return null;
-    }
-  }
-  if (!path || !isScopedPath(path)) return null;
-  if (!isScopedPath(current.pathname)) return scopeHref(path, null);
+  if (!path || (path !== "/service" && !isScopedPath(path))) return null;
   try {
-    return scopeHref(path, scopeLocation(current));
+    const peer = isScopedPath(current.pathname) ? scopeLocation(current) : null;
+    return path === "/service" ? path : scopeHref(path, peer);
   } catch {
     return null;
   }

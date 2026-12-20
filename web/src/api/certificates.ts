@@ -1,16 +1,13 @@
 import type { Schema } from "./contract";
 import { ApiError } from "./error";
 
-export type CertificateRole = CertificateEntry["role"];
-export type CertificateState = CertificateEntry["state"];
 export type CertificateCondition =
-  | CertificateState
+  | CertificateEntry["state"]
   | "time_unknown"
   | "not_yet_valid"
   | "expired"
   | "expiring"
   | "within_validity";
-export type CertificateProtocol = NonNullable<CertificateEntry["protocol"]>;
 export type Certificate = Schema<"TlsLeafMetadata">;
 export type CertificateEntry = Schema<"TlsIdentityEntry">;
 export type CertificateStatus = Schema<"TlsIdentityStatus">;

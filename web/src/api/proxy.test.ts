@@ -1,46 +1,33 @@
 import { describe, expect, it, vi } from "vitest";
 import { ApiError, ManagementClient } from "./client";
-import { responseClient, jsonResponse, policyFixture } from "./client.fixtures";
-import type { ProxyUser, ProxyCredential } from "./proxy";
+import {
+  credential,
+  jsonResponse,
+  LOCAL,
+  PEER,
+  policyFixture,
+  responseClient,
+  user,
+} from "./client.fixtures";
 
-const USER = "A".repeat(22);
-const CREDENTIAL = "Q".repeat(22);
-const user: ProxyUser = {
-  id: USER,
-  name: "Proxy user",
-  active: true,
-  deleted: false,
-  protocols: ["http"],
-  concurrent_limit: 32,
-  revision: "1",
-};
-const credential: ProxyCredential = {
-  id: CREDENTIAL,
-  user_id: USER,
-  login: `vp2_${"0".repeat(32)}`,
-  syntax_version: 2,
-  active: true,
-  revoked: false,
-  verifier_revision: "1",
-};
 const page = { revision: "1", items: [user], next_cursor: null };
 const signal = new AbortController().signal;
 
 describe("proxy policy API boundary", () => {
   it("binds historical revisions to the selected node without rounding", async () => {
-    const policy = policyFixture(USER, {
+    const policy = policyFixture(PEER, {
       saved_revision: "9223372036854775807",
       durable_applied_revision: "9007199254740993",
     });
     const client = responseClient(policy);
-    expect(await client.policy(USER, signal)).toEqual(policy);
-    await expect(client.policy(CREDENTIAL, signal)).rejects.toMatchObject({
+    expect(await client.policy(PEER, signal)).toEqual(policy);
+    await expect(client.policy(LOCAL, signal)).rejects.toMatchObject({
       kind: "format",
     });
     for (const patch of [
       { saved_revision: "9223372036854775808" },
       { saved_revision: "1", durable_applied_revision: "2" },
-      { controller_node_id: USER },
+      { controller_node_id: PEER },
     ])
       await expect(
         responseClient({ ...policy, ...patch }).policy(null, signal),
@@ -50,7 +37,7 @@ describe("proxy policy API boundary", () => {
     for (const patch of [
       { items: [{ ...user, secret_digest: "sensitive-fixture" }] },
       { items: [user, user] },
-      { next_cursor: CREDENTIAL },
+      { next_cursor: credential.id },
     ])
       await expect(
         responseClient({ ...page, ...patch }).users(null, {}, signal),
@@ -63,15 +50,15 @@ describe("proxy policy API boundary", () => {
   it("binds local writes to the node, controller epoch and revision and never retries failed writes", async () => {
     const context = {
       target: null,
-      localNodeId: CREDENTIAL,
-      policy: policyFixture(CREDENTIAL, {
+      localNodeId: LOCAL,
+      policy: policyFixture(LOCAL, {
         controller_epoch: "2",
         saved_revision: "3",
       }),
     };
     const change = {
       kind: "user",
-      data: { action: "set_user_active", id: USER, active: false },
+      data: { action: "set_user_active", id: user.id, active: false },
     } as const;
     const data = {
       user: { ...user, active: false },
@@ -100,14 +87,14 @@ describe("proxy policy API boundary", () => {
         method: "POST",
         headers: expect.objectContaining({ "X-CSRF-Token": "csrf" }),
         body: JSON.stringify({
-          expected_node_id: CREDENTIAL,
+          expected_node_id: LOCAL,
           expected_epoch: "2",
           expected_revision: "3",
           change,
         }),
       }),
     );
-    const wrongUser = { ...data, user: { ...data.user, id: CREDENTIAL } };
+    const wrongUser = { ...data, user: { ...data.user, id: PEER } };
     fetcher.mockResolvedValueOnce(
       jsonResponse({
         ...saved,
@@ -130,9 +117,7 @@ describe("proxy policy API boundary", () => {
   it("requests only a bounded cursor page and rejects a wrong credential owner", async () => {
     const fetcher = vi
       .fn<typeof fetch>()
-      .mockResolvedValueOnce(
-        jsonResponse({ ...page, items: [{ ...user, id: CREDENTIAL }] }),
-      )
+      .mockResolvedValueOnce(jsonResponse(page))
       .mockResolvedValueOnce(jsonResponse({ ...page, items: [credential] }));
     const client = new ManagementClient(fetcher, () => true);
     await expect(client.users(null, { limit: 51 }, signal)).rejects.toThrow(
@@ -141,14 +126,14 @@ describe("proxy policy API boundary", () => {
     expect(fetcher).not.toHaveBeenCalled();
     await client.users(
       null,
-      { after: USER, limit: 25, include_deleted: true },
+      { after: LOCAL, limit: 25, include_deleted: true },
       signal,
     );
     expect(fetcher.mock.calls[0]?.[0]).toBe(
-      `/api/v1/proxy/users?after=${USER}&limit=25&include_deleted=true`,
+      `/api/v1/proxy/users?after=${LOCAL}&limit=25&include_deleted=true`,
     );
     await expect(
-      client.credentials(null, { user_id: CREDENTIAL, limit: 25 }, signal),
+      client.credentials(null, { user_id: PEER, limit: 25 }, signal),
     ).rejects.toMatchObject({ kind: "format" });
     expect(fetcher).toHaveBeenCalledTimes(2);
   });

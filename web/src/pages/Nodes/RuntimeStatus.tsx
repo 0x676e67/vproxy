@@ -7,7 +7,7 @@ import {
   Space,
   Typography,
 } from "antd";
-import { useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import { type ApiError, apiError } from "../../api/error";
 import { errorMessage } from "../../api/messages";
 import { drainNonce, type RuntimeStatus as Status } from "../../api/runtime";
@@ -16,81 +16,79 @@ import type { Target } from "../../api/targets";
 import { useManagement } from "../../auth/context";
 import type { Intent, Token } from "../../auth/node-changes";
 import { useMessages } from "../../hooks/useMessages";
+import MaintenanceStatus from "./MaintenanceStatus";
 
 type DrainIntent = Extract<Intent, { kind: "runtime-drain" }>;
 type View = {
-  binding: string;
   status: Status;
   target: Target | null;
   fresh: boolean;
   original: boolean;
 };
 
-/** One irreversible request with an exact-ID read path. Browser notes retain
- * identity across reload; they never authorize replay on a replacement runtime. */
-export default function RuntimeStatus({
-  localNodeId,
-  target,
-  unavailable,
-}: {
+interface Props {
   localNodeId: string;
   target: Target | null;
   unavailable: boolean;
-}) {
+}
+
+// Both panels own observations for one session and registration revision.
+export default function RuntimeStatus(props: Props) {
+  const { controller } = useManagement();
+  const { localNodeId, target } = props;
+  const key = [
+    controller.generation(),
+    localNodeId,
+    target?.node_id,
+    target?.revision,
+  ].join(":");
+  return <RuntimePanels key={key} {...props} />;
+}
+
+/** Only the original drain request can be looked up after a reload. */
+function RuntimePanels({ localNodeId, target, unavailable }: Props) {
   const { controller, state } = useManagement();
   const { t } = useMessages();
   const changes = controller.nodeChanges;
   useSyncExternalStore(changes.subscribe, changes.snapshot);
   const epoch = controller.generation();
-  const peer = target?.node_id ?? null,
-    nodeId = peer ?? localNodeId;
-  const binding = `${epoch}:${localNodeId}:${peer ?? "local"}:${target?.revision ?? "local"}`;
-  const identity = useRef(binding);
-  identity.current = binding;
+  const peer = target?.node_id ?? null;
+  const nodeId = peer ?? localNodeId;
   const scope = state.session
     ? { administratorId: state.session.administrator.id, nodeId: localNodeId }
     : null;
   const change = scope ? changes.find(scope, peer) : null;
   const intent = change?.intent.kind === "runtime-drain" ? change.intent : null;
   const own = intent ? change : null;
-  const [expanded, setExpanded] = useState<string | null>(null);
-  const open = expanded === binding || own !== null;
-  const [view, setView] = useState<View | null>(null);
-  const actual = view?.binding === binding ? view : null;
-  const [failure, setFailure] = useState<{
-    binding: string;
+  const [expanded, setExpanded] = useState(false);
+  const open = expanded || own !== null;
+  const [actual, setView] = useState<View | null>(null);
+  const [error, setFailure] = useState<{
     error: ApiError;
     original: boolean;
   } | null>(null);
-  const error = failure?.binding === binding ? failure : null;
   const [confirm, setConfirm] = useState<View | null>(null);
-  const [working, setWorking] = useState<string | null>(null);
-  const [reading, setReading] = useState<string | null>(null);
-  const read = useRef<AbortController | null>(null),
-    write = useRef<AbortController | null>(null);
-  const serial = useRef(0),
-    mounted = useRef(false);
+  const [busy, setBusy] = useState(false);
+  const [loading, setLoading] = useState(false);
+  const read = useRef<AbortController | null>(null);
+  const write = useRef<AbortController | null>(null);
   const observedToken = useRef<Token | null>(null);
-  const busy = working === binding,
-    loading = reading === binding;
-  useEffect(() => {
-    mounted.current = true;
+  useLayoutEffect(() => {
     return () => {
-      mounted.current = false;
-      serial.current++;
       read.current?.abort();
       write.current?.abort();
       if (observedToken.current)
         changes.invalidateObservation(observedToken.current);
-      observedToken.current = null;
     };
-  }, [binding, changes]);
-  const belongs = () =>
-    mounted.current &&
-    identity.current === binding &&
-    controller.generation() === epoch;
+  }, [changes]);
+  const readBlocked =
+    loading || busy || unavailable || state.busy || own?.phase === "pending";
+  const canAcknowledge =
+    !readBlocked &&
+    !error &&
+    !!actual?.fresh &&
+    own?.observation?.generation === epoch;
   const controlled = (snapshot: View) =>
-    (snapshot.target?.node_id ?? null) === peer &&
     controlsProxy(
       snapshot.target,
       snapshot.status.ownership.controller_node_id,
@@ -100,10 +98,7 @@ export default function RuntimeStatus({
     !!scope &&
     !!actual?.fresh &&
     !error &&
-    !unavailable &&
-    !state.busy &&
-    !busy &&
-    !loading &&
+    !readBlocked &&
     !read.current &&
     !write.current &&
     changes.available(scope, peer) &&
@@ -119,27 +114,21 @@ export default function RuntimeStatus({
       state.busy ||
       write.current ||
       own?.phase === "pending" ||
-      !belongs() ||
+      controller.generation() !== epoch ||
       (original && !intent)
     )
       return;
     read.current?.abort();
     const request = new AbortController();
     read.current = request;
-    const id = ++serial.current,
-      token = own?.token ?? null;
+    const token = own?.token;
     if (token) changes.invalidateObservation(token);
     setConfirm(null);
-    setReading(binding);
+    setLoading(true);
     setFailure(null);
-    setView((previous) =>
-      previous?.binding === binding ? { ...previous, fresh: false } : previous,
-    );
+    setView((previous) => previous && { ...previous, fresh: false });
     const current = () =>
-      belongs() &&
-      !request.signal.aborted &&
-      serial.current === id &&
-      controller.snapshot().session === session;
+      !request.signal.aborted && controller.generation() === epoch;
     try {
       const result = await controller.resource(
         session,
@@ -149,33 +138,27 @@ export default function RuntimeStatus({
           const status = original
             ? await client.runtimeDrain(peer, intent!.request, signal)
             : await client.proxyRuntime(nodeId, peer, signal);
-          return {
-            binding,
-            status,
-            target: freshTarget,
-            fresh: true,
-            original,
-          };
+          return { status, target: freshTarget, fresh: true, original };
         },
         request.signal,
       );
       if (!current()) return;
       setView(result);
-      if (token && scope && changes.find(scope, peer)?.token === token) {
+      if (
+        token &&
         changes.observe(token, {
           generation: epoch,
           owner: result.status.ownership,
           target: result.target,
-        });
+        })
+      )
         observedToken.current = token;
-      }
     } catch (problem) {
-      if (current())
-        setFailure({ binding, error: apiError(problem), original });
+      if (current()) setFailure({ error: apiError(problem), original });
     } finally {
       if (read.current === request) {
         read.current = null;
-        if (belongs()) setReading(null);
+        setLoading(false);
       }
     }
   };
@@ -188,7 +171,8 @@ export default function RuntimeStatus({
       !scope ||
       !writable ||
       snapshot !== actual ||
-      !belongs()
+      write.current ||
+      controller.generation() !== epoch
     )
       return;
     let proposed: DrainIntent;
@@ -206,16 +190,16 @@ export default function RuntimeStatus({
         },
       };
     } catch (problem) {
-      setFailure({ binding, error: apiError(problem), original: false });
+      setFailure({ error: apiError(problem), original: false });
       setConfirm(null);
       return;
     }
     const request = new AbortController();
     write.current = request;
-    setWorking(binding);
+    setBusy(true);
     setFailure(null);
     const current = () =>
-      belongs() && write.current === request && !request.signal.aborted;
+      !request.signal.aborted && controller.generation() === epoch;
     try {
       const status = await controller.submitNode(
         session,
@@ -225,7 +209,6 @@ export default function RuntimeStatus({
       );
       if (!status || !current()) return;
       setView({
-        binding,
         status,
         target: snapshot.target,
         fresh: false,
@@ -235,75 +218,47 @@ export default function RuntimeStatus({
       if (!current()) return;
       setView(null);
       if (!changes.find(scope, peer))
-        setFailure({ binding, error: apiError(problem), original: false });
+        setFailure({ error: apiError(problem), original: false });
     } finally {
-      if (write.current === request) {
-        write.current = null;
-        if (belongs()) {
-          setWorking(null);
-          setConfirm(null);
-        }
-      }
+      write.current = null;
+      setBusy(false);
+      setConfirm(null);
     }
   };
   const acknowledge = async () => {
-    const session = state.session;
-    if (
-      !session ||
-      !scope ||
-      !own ||
-      own.phase === "pending" ||
-      !actual?.fresh ||
-      error ||
-      busy ||
-      loading ||
-      write.current ||
-      !belongs() ||
-      own.observation?.generation !== epoch
-    )
+    if (!scope || !own || !canAcknowledge || read.current || write.current)
       return;
     const request = new AbortController();
     write.current = request;
-    setWorking(binding);
+    setBusy(true);
     const observation = own.observation;
     const current = () =>
-      belongs() &&
       !request.signal.aborted &&
-      write.current === request &&
-      controller.snapshot().session === session &&
-      !controller.snapshot().busy &&
+      controller.generation() === epoch &&
       observedToken.current === own.token &&
       changes.find(scope, peer)?.observation === observation;
     try {
       if (await changes.continue(own.token, epoch, current)) {
-        if (
-          belongs() &&
-          !request.signal.aborted &&
-          controller.snapshot().session === session
-        )
-          setView({ ...actual, fresh: false });
+        setView({ ...actual, fresh: false });
         observedToken.current = null;
       }
     } finally {
-      if (write.current === request) {
-        write.current = null;
-        if (belongs()) setWorking(null);
-      }
+      write.current = null;
+      setBusy(false);
     }
   };
   const observed = actual?.status.runtime;
   const storageIssue = changes.issue();
-  return (
+  const drain = (
     <Collapse
       ghost
       activeKey={open ? ["runtime"] : []}
       onChange={(keys) => {
         if (keys.includes("runtime")) {
-          setExpanded(binding);
+          setExpanded(true);
           if (!own) void refresh();
         } else if (!own) {
-          setExpanded(null);
-          serial.current++;
+          setExpanded(false);
           read.current?.abort();
           setConfirm(null);
         }
@@ -364,26 +319,14 @@ export default function RuntimeStatus({
                 <Button
                   aria-label={t("runtime.read")}
                   loading={loading}
-                  disabled={
-                    loading ||
-                    busy ||
-                    unavailable ||
-                    state.busy ||
-                    own?.phase === "pending"
-                  }
+                  disabled={readBlocked}
                   onClick={() => void refresh()}
                 >
                   {t("runtime.read")}
                 </Button>
                 {intent && (
                   <Button
-                    disabled={
-                      loading ||
-                      busy ||
-                      unavailable ||
-                      state.busy ||
-                      own?.phase === "pending"
-                    }
+                    disabled={readBlocked}
                     onClick={() => void refresh(true)}
                   >
                     {t("runtime.lookup")}
@@ -501,16 +444,7 @@ export default function RuntimeStatus({
                   </Typography.Text>
                   <Button
                     loading={busy}
-                    disabled={
-                      !actual?.fresh ||
-                      !!error ||
-                      busy ||
-                      loading ||
-                      unavailable ||
-                      state.busy ||
-                      own.phase === "pending" ||
-                      own.observation?.generation !== epoch
-                    }
+                    disabled={!canAcknowledge}
                     onClick={() => void acknowledge()}
                   >
                     {t("maintenance.acknowledge")}
@@ -526,7 +460,7 @@ export default function RuntimeStatus({
                 </Button>
               )}
               <Modal
-                open={confirm !== null && confirm.binding === binding}
+                open={confirm !== null}
                 title={t("runtime.start")}
                 okText={t("runtime.confirm")}
                 cancelText={t("runtime.cancel")}
@@ -574,5 +508,16 @@ export default function RuntimeStatus({
         },
       ]}
     />
+  );
+  return (
+    <>
+      <MaintenanceStatus
+        localNodeId={localNodeId}
+        target={target}
+        unavailable={unavailable}
+        changePending={!!change}
+      />
+      {drain}
+    </>
   );
 }

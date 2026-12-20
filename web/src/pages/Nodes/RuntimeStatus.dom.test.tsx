@@ -26,14 +26,13 @@ import { ManagementProvider, useManagement } from "../../auth/context";
 import type { SessionController } from "../../auth/session";
 import ManagementGate from "../../components/ManagementGate";
 import messages from "../../locales/en-US";
-import MaintenanceStatus from "./MaintenanceStatus";
 import RuntimeStatus from "./RuntimeStatus";
 
 vi.mock("@umijs/max", () => import("../../test/umi"));
 
 let controller: SessionController, remote: boolean, snapshot: Status;
 let readStatus: () => Promise<Response>, exactStatus: () => Promise<Response>;
-let drain: (body: unknown) => Promise<Response>;
+let drainFailure: Response | undefined;
 let admission: Response | undefined;
 let requests: {
   path: string;
@@ -51,17 +50,11 @@ const writes = () => requests.filter((request) => request.method === "POST");
 beforeEach(() => {
   remote = false;
   admission = undefined;
+  drainFailure = undefined;
   snapshot = runtimeFixture();
   requests = [];
   readStatus = async () => jsonResponse(snapshot);
   exactStatus = async () => jsonResponse(snapshot);
-  drain = async (body) => {
-    const request = (
-      remote ? (body as { request: DrainRequest }).request : body
-    ) as DrainRequest;
-    snapshot = runtimeFixture(remote, "draining", { request });
-    return jsonResponse(snapshot, 202);
-  };
   vi.stubGlobal(
     "fetch",
     async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -85,8 +78,14 @@ beforeEach(() => {
         admission
       )
         return admission;
-      if (endpoint === `${runtimePath()}/drain` && method === "POST")
-        return drain(body);
+      if (endpoint === `${runtimePath()}/drain` && method === "POST") {
+        if (drainFailure) return drainFailure;
+        const request = remote ? body.request : body;
+        return jsonResponse(
+          runtimeFixture(remote, "draining", { request }),
+          202,
+        );
+      }
       if (endpoint.startsWith(`${runtimePath()}/drains/`) && method === "GET")
         return exactStatus();
       throw new Error("Unexpected runtime fixture endpoint");
@@ -106,10 +105,7 @@ function Host() {
     <>
       <button onClick={() => setShown((value) => !value)}>test.toggle</button>
       <button onClick={() => setNode(PEER)}>test.node</button>
-      <ManagementGate>
-        <MaintenanceStatus {...props} />
-        {shown && <RuntimeStatus {...props} />}
-      </ManagementGate>
+      <ManagementGate>{shown && <RuntimeStatus {...props} />}</ManagementGate>
     </>
   );
 }
@@ -199,8 +195,7 @@ describe("explicit runtime drain workflow", () => {
   it("drops a refused remote drain but keeps a lost reply for exact lookup", async () => {
     remote = true;
     snapshot = runtimeFixture(true);
-    drain = async () =>
-      jsonResponse({ error: { code: "node_unavailable" } }, 502);
+    drainFailure = jsonResponse({ error: { code: "node_unavailable" } }, 502);
     await mount();
     await open();
     await submit();
@@ -210,8 +205,10 @@ describe("explicit runtime drain workflow", () => {
       screen.queryByRole("button", { name: messages["runtime.lookup"] }),
     ).toBeNull();
     expect(controller.nodeChanges.snapshot()).toHaveLength(0);
-    drain = async () =>
-      jsonResponse({ error: { code: "node_change_unknown" } }, 502);
+    drainFailure = jsonResponse(
+      { error: { code: "node_change_unknown" } },
+      502,
+    );
     click("runtime.read");
     await screen.findByText(messages["runtime.serving"]);
     await submit();

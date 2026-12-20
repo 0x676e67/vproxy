@@ -88,11 +88,7 @@ function Destination({
       </Link>
     );
   if (row.kind === "policy")
-    return peer ? (
-      <Link to={scopeHref("/users", peer)}>{t("alerts.openPolicy")}</Link>
-    ) : (
-      <Link to="/users">{t("alerts.openPolicy")}</Link>
-    );
+    return <Link to={scopeHref("/users", peer)}>{t("alerts.openPolicy")}</Link>;
   return (
     <Link
       to={trafficHref(
@@ -135,21 +131,15 @@ function AlertList({
     deadline,
     remote && !view.paused && !view.blocked && !view.loading && !view.error,
   );
-  const unconfirmed = remote
-    ? !!view.error ||
-      view.loading ||
-      view.interrupted ||
-      view.paused ||
-      !remotePage ||
-      remotePage.collection_error ||
-      deadline === null ||
-      performance.now() > deadline
-    : !!view.error ||
-      view.loading ||
-      view.paused ||
-      !page ||
-      page.collection_error ||
-      page.age_millis === null;
+  const unconfirmed =
+    !page ||
+    !!view.error ||
+    view.loading ||
+    view.paused ||
+    page.collection_error ||
+    (remote
+      ? view.interrupted || deadline === null || performance.now() > deadline
+      : page.age_millis === null);
   const previousRecord = (row: OperationAlert) =>
     remote && (unconfirmed || !row.evidence_fresh);
   const sourcePeer = (row: OperationAlert) =>
@@ -278,7 +268,7 @@ function AlertList({
               key: "active",
               label: t("alerts.activeCount"),
               children:
-                page && !view.error && !page.collection_error && !unconfirmed
+                page && !unconfirmed
                   ? intl.formatNumber(page.active_count)
                   : "—",
             },
@@ -286,7 +276,7 @@ function AlertList({
               key: "recent",
               label: t("alerts.recentCount"),
               children:
-                page && !view.error && !unconfirmed
+                page && !unconfirmed
                   ? intl.formatNumber(page.recent_count)
                   : "—",
             },
@@ -480,44 +470,28 @@ function Workspace({
   const { t } = useMessages();
   const { state } = useManagement();
   const [listState, setListState] = useState<AlertState>("active");
-  const [fleet, setFleet] = useState(false);
-  const [notification, setNotification] = useState(false);
-  useEffect(() => {
-    setFleet(false);
-    setNotification(false);
-  }, [peer, history, eventId]);
+  const [panel, setPanel] = useState<"notifications" | "fleet" | null>(null);
+  useEffect(() => setPanel(null), [peer, history, eventId]);
   return (
     <PageContainer
       className="management-page"
-      title={t(
-        notification
-          ? "notifications.title"
-          : fleet
-            ? "fleet.title"
-            : "alerts.title",
-      )}
+      title={t(`${panel ?? "alerts"}.title`)}
       extra={
-        notification || fleet
+        panel
           ? [
-              <Button
-                key="back"
-                onClick={() => {
-                  setNotification(false);
-                  setFleet(false);
-                }}
-              >
+              <Button key="back" onClick={() => setPanel(null)}>
                 {t("alerts.back")}
               </Button>,
             ]
           : [
-              <Button key="fleet" onClick={() => setFleet(true)}>
+              <Button key="fleet" onClick={() => setPanel("fleet")}>
                 {t("fleet.title")}
               </Button>,
               ...(peer === null
                 ? [
                     <Button
                       key="notifications"
-                      onClick={() => setNotification(true)}
+                      onClick={() => setPanel("notifications")}
                     >
                       {t("notifications.title")}
                     </Button>,
@@ -527,7 +501,7 @@ function Workspace({
       }
     >
       <Space orientation="vertical" size={16} className="full-width">
-        {!fleet && !notification && (
+        {!panel && (
           <ScopePicker
             value={peer}
             onChange={select}
@@ -535,7 +509,7 @@ function Workspace({
             selected={null}
           />
         )}
-        {!history && !fleet && !notification && (
+        {!history && !panel && (
           <Alert
             type="info"
             showIcon
@@ -543,7 +517,7 @@ function Workspace({
             description={t("alerts.lifecycleHint")}
           />
         )}
-        {!fleet && !notification && (
+        {!panel && (
           <Tabs
             activeKey={history ? "history" : listState}
             onChange={(value) => {
@@ -560,9 +534,9 @@ function Workspace({
             ]}
           />
         )}
-        {notification && peer === null ? (
+        {panel === "notifications" && peer === null ? (
           <WebhookSettings />
-        ) : fleet ? (
+        ) : panel === "fleet" ? (
           <FleetAlerts key={`${peer ?? "local"}:${history}:${eventId ?? ""}`} />
         ) : history ? (
           <EventHistory origin={peer} initialEvent={eventId} />

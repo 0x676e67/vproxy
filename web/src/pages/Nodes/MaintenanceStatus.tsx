@@ -8,7 +8,7 @@ import {
   Typography,
 } from "antd";
 
-import { useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { useEffect, useRef, useState } from "react";
 import { apiError, ApiError, changeUnknown } from "../../api/error";
 import { schemas } from "../../api/contract";
 import { errorMessage } from "../../api/messages";
@@ -18,46 +18,23 @@ import type { Target } from "../../api/targets";
 import { useManagement } from "../../auth/context";
 import { useMessages, type MessageKey } from "../../hooks/useMessages";
 
-interface Props {
+/** Admission changes affect new authentications. Reading current runtime
+ * status is a separate action and never repeats a previous write. */
+export default function MaintenanceStatus({
+  localNodeId,
+  target,
+  unavailable,
+  changePending,
+}: {
   localNodeId: string;
   target: Target | null;
   unavailable: boolean;
-}
-
-export default function MaintenanceStatus(props: Props) {
-  const { controller } = useManagement();
-  const { localNodeId, target } = props;
-  return (
-    <AdmissionPanel
-      key={[
-        controller.generation(),
-        localNodeId,
-        target?.node_id,
-        target?.revision,
-      ].join(":")}
-      {...props}
-    />
-  );
-}
-
-/** Admission changes affect new authentications. Reading current runtime
- * status is a separate action and never repeats a previous write. */
-function AdmissionPanel({ localNodeId, target, unavailable }: Props) {
+  changePending: boolean;
+}) {
   const { controller, state } = useManagement();
   const { t } = useMessages();
   const peer = target?.node_id ?? null;
   const nodeId = peer ?? localNodeId;
-  const changes = controller.nodeChanges;
-  useSyncExternalStore(changes.subscribe, changes.snapshot);
-  const change = state.session
-    ? changes.find(
-        {
-          administratorId: state.session.administrator.id,
-          nodeId: localNodeId,
-        },
-        peer,
-      )
-    : null;
   const [open, setOpen] = useState(false);
   const [observed, setObserved] = useState<Status | null>(null);
   const [confirm, setConfirm] = useState<Status | null>(null);
@@ -83,7 +60,7 @@ function AdmissionPanel({ localNodeId, target, unavailable }: Props) {
     observed?.saved_revision === schemas.Revision["x-vproxy-maximum-decimal"];
   const writable =
     !blocked &&
-    !change &&
+    !changePending &&
     authorized &&
     !atLimit &&
     (observed.saved_accepting || observed.can_resume);
@@ -176,7 +153,7 @@ function AdmissionPanel({ localNodeId, target, unavailable }: Props) {
               </Typography.Paragraph>
               <Alert type="info" showIcon title={t("maintenance.shutdown")} />
 
-              {change && (
+              {changePending && (
                 <Alert
                   type="warning"
                   showIcon

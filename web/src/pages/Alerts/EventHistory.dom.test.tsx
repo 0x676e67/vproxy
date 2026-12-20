@@ -120,6 +120,34 @@ async function acknowledgeEpisode() {
     within(modal).getByRole("button", { name: messages["alertEvents.ack"] }),
   );
 }
+async function loseAcknowledgement() {
+  const episode = vi
+    .fn<() => Promise<Response>>()
+    .mockResolvedValueOnce(jsonResponse(episodeFixture()));
+  reply = async (path, method) => {
+    if (method === "POST") throw new TypeError("Lost response");
+    if (path === "/alert-episodes/1") return episode();
+    const page = eventPageFixture();
+    if (path.includes("origin_node_id")) page.items = [];
+    return jsonResponse(page);
+  };
+  const first = mount();
+  await acknowledgeEpisode();
+  await screen.findAllByText(messages["alertEvents.unknown"]);
+  expect(posts()).toHaveLength(1);
+  return { first, episode };
+}
+async function finishReview(hint: keyof typeof messages) {
+  click("alertEvents.finish");
+  const name = messages["alertEvents.finish"];
+  const modal = await screen.findByRole("dialog", { name });
+  expect(within(modal).getByText(messages[hint])).toBeTruthy();
+  fireEvent.click(within(modal).getByRole("button", { name }));
+  await waitFor(() =>
+    expect(screen.queryByText(messages["alertEvents.unknown"])).toBeNull(),
+  );
+  expect(posts()).toHaveLength(1);
+}
 describe("durable event history and original acknowledgement outcomes", () => {
   it("keeps history local across origin changes and separates missing events from an empty history", async () => {
     const late = Promise.withResolvers<Response>();
@@ -175,24 +203,11 @@ describe("durable event history and original acknowledgement outcomes", () => {
     );
   });
   it("restores an unknown POST after remount, reads only the original episode and ends review explicitly without replay", async () => {
-    let acknowledged = false;
-    reply = async (path, method) => {
-      if (method === "POST")
-        throw new TypeError("synthetic first response lost");
-      if (path === "/alert-episodes/1")
-        return jsonResponse(
-          acknowledged
-            ? { ...episodeFixture(true), acknowledged_by: EVENT_OTHER }
-            : episodeFixture(),
-        );
-      return jsonResponse(eventPageFixture());
-    };
-    const first = mount();
-    await acknowledgeEpisode();
-    await screen.findAllByText(messages["alertEvents.unknown"]);
-    expect(posts()).toHaveLength(1);
+    const { first, episode } = await loseAcknowledgement();
     first.unmount();
-    acknowledged = true;
+    episode.mockResolvedValueOnce(
+      jsonResponse({ ...episodeFixture(true), acknowledged_by: EVENT_OTHER }),
+    );
     mount();
     await screen.findAllByText(messages["alertEvents.unknown"]);
     click("alertEvents.readOriginal");
@@ -206,36 +221,14 @@ describe("durable event history and original acknowledgement outcomes", () => {
         .map(({ path }) => path),
     ).toEqual(["/alert-episodes/1", "/alert-episodes/1"]);
     expect(screen.getByText(EVENT_OTHER)).toBeTruthy();
-    click("alertEvents.finish");
-    const modal = await screen.findByRole("dialog", {
-      name: messages["alertEvents.finish"],
-    });
-    fireEvent.click(
-      within(modal).getByRole("button", {
-        name: messages["alertEvents.finish"],
-      }),
-    );
-    await waitFor(() =>
-      expect(screen.queryByText(messages["alertEvents.covered"])).toBeNull(),
-    );
-    expect(posts()).toHaveLength(1);
+    await finishReview("alertEvents.finishHint");
+    expect(screen.queryByText(messages["alertEvents.covered"])).toBeNull();
   });
   it("requires a current, typed 404 for the original episode before ending a missing review", async () => {
     const late = Promise.withResolvers<Response>();
     const missing = () =>
       jsonResponse({ error: { code: "alert_history_not_queryable" } }, 404);
-    let episode = Promise.resolve(jsonResponse(episodeFixture()));
-    reply = async (path, method) => {
-      if (method === "POST")
-        throw new TypeError("synthetic first response lost");
-      if (path === "/alert-episodes/1") return episode;
-      const page = eventPageFixture();
-      if (path.includes("origin_node_id")) page.items = [];
-      return jsonResponse(page);
-    };
-    mount();
-    await acknowledgeEpisode();
-    await screen.findAllByText(messages["alertEvents.unknown"]);
+    const { episode } = await loseAcknowledgement();
     const readOriginal = () =>
       fireEvent.click(
         screen.getAllByRole("button", {
@@ -249,7 +242,7 @@ describe("durable event history and original acknowledgement outcomes", () => {
         "users.notFound",
       ],
     ] as const) {
-      episode = Promise.resolve(response);
+      episode.mockResolvedValueOnce(response);
       readOriginal();
       await screen.findByText(messages[error]);
       expect(
@@ -259,7 +252,7 @@ describe("durable event history and original acknowledgement outcomes", () => {
         screen.getByRole("button", { name: messages["alertEvents.finish"] }),
       ).toHaveProperty("disabled", true);
     }
-    episode = late.promise;
+    episode.mockReturnValueOnce(late.promise);
     readOriginal();
     const original = await waitFor(() => {
       const reads = requests.filter((row) => row.path === "/alert-episodes/1");
@@ -278,40 +271,19 @@ describe("durable event history and original acknowledgement outcomes", () => {
     ).toBeNull();
     expect(screen.getByText(messages["alertEvents.unknown"])).toBeTruthy();
 
-    episode = Promise.resolve(missing());
+    episode.mockResolvedValueOnce(missing());
     click("alertEvents.readOriginal");
     await screen.findByText(messages["alertEvents.missingReview"]);
-    expect(posts()).toHaveLength(1);
-    click("alertEvents.finish");
-    const modal = await screen.findByRole("dialog", {
-      name: messages["alertEvents.finish"],
-    });
-    expect(
-      within(modal).getByText(messages["alertEvents.missingReview"]),
-    ).toBeTruthy();
-    fireEvent.click(
-      within(modal).getByRole("button", {
-        name: messages["alertEvents.finish"],
-      }),
-    );
-    await waitFor(() =>
-      expect(screen.queryByText(messages["alertEvents.unknown"])).toBeNull(),
-    );
-    expect(posts()).toHaveLength(1);
+    await finishReview("alertEvents.missingReview");
   });
   it("clears the badge after an exact acknowledgement without removing the bell or claiming recovery", async () => {
-    let acknowledged = false;
     reply = async (path, method) => {
-      if (path === "/alert-episodes/1/acknowledge" && method === "POST") {
-        acknowledged = true;
-        return jsonResponse(episodeFixture(true));
-      }
-      if (path === "/alert-episodes/1")
-        return jsonResponse(episodeFixture(acknowledged));
+      if (method === "POST") return jsonResponse(episodeFixture(true));
+      if (path === "/alert-episodes/1") return jsonResponse(episodeFixture());
       if (path === "/alert-summary")
         return jsonResponse({
           ...summaryFixture(),
-          unacknowledged_count: acknowledged ? 0 : 1,
+          unacknowledged_count: posts().length ? 0 : 1,
         });
       return jsonResponse(eventPageFixture());
     };

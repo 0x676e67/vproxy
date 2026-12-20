@@ -1,29 +1,13 @@
-import { policyFixture, targetFixture } from "../../api/client.fixtures";
 import { describe, expect, it, vi } from "vitest";
-import { ApiError } from "../../api/client";
-import type { PolicyStatus } from "../../api/proxy";
-import type { Target } from "../../api/targets";
-import { SetupIssue, setupCommands, verifySetup } from "./setup";
-
-const controller = "A".repeat(22);
-const child = "Q".repeat(22);
-const destination = (): Target =>
-  targetFixture({
-    node_id: child,
-    name: "child",
-    origin: "https://child.example:9443",
-    revision: "5",
-  });
-const policy = (): PolicyStatus =>
-  policyFixture(child, {
-    controller_node_id: controller,
-    controller_epoch: "27",
-    saved_revision: "9",
-  });
-const client = () => ({
-  target: vi.fn(async () => destination()),
-  policy: vi.fn(async () => policy()),
-});
+import { ApiError, ManagementClient } from "../../api/client";
+import {
+  jsonResponse,
+  LOCAL as controller,
+  PEER as child,
+  policyFixture,
+  targetFixture,
+} from "../../api/client.fixtures";
+import { setupCommands, verifySetup } from "./setup";
 
 describe("node setup command and verification boundaries", () => {
   it("interpolates only canonical quoted public IDs, never an assumed epoch or executable discovered origin", () => {
@@ -95,106 +79,64 @@ describe("node setup command and verification boundaries", () => {
     );
   });
 
-  it("performs one policy read against only the selected ID and checks the registry before and after", async () => {
-    const api = client();
-    const signal = new AbortController().signal;
-    const result = await verifySetup(api, destination(), controller, signal);
-    expect(result.proxy_running).toBe(false);
-    expect(result.controller_node_id).toBe(controller);
-    expect(api.target.mock.calls).toEqual([
-      [child, signal],
-      [child, signal],
-    ]);
-    expect(api.policy.mock.calls).toEqual([[child, signal]]);
-  });
+  const destination = targetFixture();
+  const signal = new AbortController().signal;
 
   it.each([
-    { state: "paused" as const },
-    { state: "retired" as const },
-    { rollback_detected: true },
-    { node_id: "g".repeat(22) },
-    { origin: "https://changed.example:9443" },
-    { revision: "6" },
-  ])(
-    "does not request remote policy for an ineligible or changed registry: %j",
-    async (change) => {
-      const api = client();
-      api.target.mockResolvedValue({ ...destination(), ...change });
-      await expect(
-        verifySetup(
-          api,
-          destination(),
-          controller,
-          new AbortController().signal,
-        ),
-      ).rejects.toBeInstanceOf(SetupIssue);
-      expect(api.policy).not.toHaveBeenCalled();
-    },
-  );
-
-  it("rejects a changed post-read destination and a different controller without claiming success", async () => {
-    const api = client();
-    api.target
-      .mockResolvedValueOnce(destination())
-      .mockResolvedValueOnce({ ...destination(), revision: "6" });
+    [{ state: "paused" }, "setup.inactive"],
+    [{ state: "retired" }, "setup.inactive"],
+    [{ rollback_detected: true }, "setup.inactive"],
+    [{ origin: "https://changed.example:9443" }, "setup.changed"],
+    [{ revision: "6" }, "setup.changed"],
+  ] as const)("skips the policy read for %j", async (patch, messageKey) => {
+    const fetcher = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(jsonResponse({ ...destination, ...patch }));
+    const client = new ManagementClient(fetcher, () => true);
     await expect(
-      verifySetup(api, destination(), controller, new AbortController().signal),
-    ).rejects.toMatchObject({ messageKey: "setup.changed" });
-    const wrongOwner = client();
-    wrongOwner.policy.mockResolvedValue({
-      ...policy(),
-      controller_node_id: null,
-    });
-    await expect(
-      verifySetup(
-        wrongOwner,
-        destination(),
-        controller,
-        new AbortController().signal,
-      ),
-    ).rejects.toMatchObject({ messageKey: "setup.ownerMismatch" });
-    expect(wrongOwner.target).toHaveBeenCalledTimes(1);
+      verifySetup(client, destination, controller, signal),
+    ).rejects.toMatchObject({ messageKey });
+    expect(fetcher).toHaveBeenCalledTimes(1);
   });
 
-  it("does not advance a cancelled composite read even when a transport returns late", async () => {
-    const api = client();
-    const request = new AbortController();
-    api.target.mockImplementation(async () => {
-      request.abort();
-      return destination();
-    });
-    await expect(
-      verifySetup(api, destination(), controller, request.signal),
-    ).rejects.toMatchObject({ name: "AbortError" });
-    expect(api.policy).not.toHaveBeenCalled();
-    const afterPolicy = client();
-    const second = new AbortController();
-    afterPolicy.policy.mockImplementation(async () => {
-      second.abort();
-      return policy();
-    });
-    await expect(
-      verifySetup(afterPolicy, destination(), controller, second.signal),
-    ).rejects.toMatchObject({ name: "AbortError" });
-    expect(afterPolicy.target).toHaveBeenCalledTimes(1);
-  });
-
-  it("preserves denied/unsupported API errors rather than guessing which node missed enrollment", async () => {
-    for (const failure of [
-      new ApiError("server", "peer_not_authorized", 403),
-      new ApiError("server", "node_protocol_unsupported", 502),
+  it("stops at a policy owned elsewhere and preserves remote errors", async () => {
+    for (const reason of [
+      { messageKey: "setup.ownerMismatch" },
+      { code: "peer_not_authorized", status: 403 },
+      { code: "node_protocol_unsupported", status: 502 },
     ]) {
-      const api = client();
-      api.policy.mockRejectedValue(failure);
+      const response = reason.code
+        ? jsonResponse({ error: { code: reason.code } }, reason.status)
+        : jsonResponse(policyFixture(child));
+      const fetcher = vi
+        .fn<typeof fetch>()
+        .mockResolvedValueOnce(jsonResponse(destination))
+        .mockResolvedValueOnce(response);
+      const client = new ManagementClient(fetcher, () => true);
       await expect(
-        verifySetup(
-          api,
-          destination(),
-          controller,
-          new AbortController().signal,
-        ),
-      ).rejects.toBe(failure);
-      expect(api.target).toHaveBeenCalledTimes(1);
+        verifySetup(client, destination, controller, signal),
+      ).rejects.toMatchObject(reason);
+      expect(fetcher).toHaveBeenCalledTimes(2);
+    }
+  });
+
+  it("stops the composite read on cancellation before or after policy", async () => {
+    for (const step of [1, 2]) {
+      const request = new AbortController();
+      const fetcher = vi.fn<typeof fetch>(async (url) => {
+        const policy = String(url).endsWith("/policy");
+        if (step === (policy ? 2 : 1)) request.abort();
+        return jsonResponse(
+          policy
+            ? policyFixture(child, { controller_node_id: controller })
+            : destination,
+        );
+      });
+      const client = new ManagementClient(fetcher, () => true);
+      await expect(
+        verifySetup(client, destination, controller, request.signal),
+      ).rejects.toMatchObject({ name: "AbortError" });
+      expect(fetcher).toHaveBeenCalledTimes(step);
     }
   });
 });

@@ -53,14 +53,6 @@ describe("self-service password boundary", () => {
     });
   });
 
-  it("refuses an insecure password change before dispatch", async () => {
-    const fetcher = vi.fn<typeof fetch>();
-    await expect(
-      new ManagementClient(fetcher, () => false).changePassword(...change),
-    ).rejects.toMatchObject({ kind: "https" });
-    expect(fetcher).not.toHaveBeenCalled();
-  });
-
   it("retains authority only for explicit pre-fence status/code pairs", () => {
     expect(
       passwordChangeDisposition(

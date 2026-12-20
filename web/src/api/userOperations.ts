@@ -6,23 +6,15 @@ export type UserOperation = Schema<"OperationResult">;
 export type UserOperationPage = Schema<"OperationPage">;
 export type UserOperationOptions = Query<"/proxy/user-operations">;
 
-function checkReceipt(operation: UserOperation) {
+/** Display only the recorded result. Web edits never reserve or replay operations. */
+export function userOperation(operation: UserOperation, expectedId?: string) {
   if (
-    operation.result.state === "saved" &&
-    operation.result.saved_revision !==
-      nextRevision(operation.expected_revision)
+    (expectedId !== undefined && operation.id !== expectedId) ||
+    (operation.result.state === "saved" &&
+      operation.result.saved_revision !==
+        nextRevision(operation.expected_revision))
   )
     throw new ApiError("format");
-}
-
-/** Display only the recorded result. Web edits never reserve or replay operations. */
-export function userOperation(
-  operation: UserOperation,
-  expectedId?: string,
-): UserOperation {
-  if (expectedId !== undefined && operation.id !== expectedId)
-    throw new ApiError("format");
-  checkReceipt(operation);
   return operation;
 }
 
@@ -43,7 +35,7 @@ export function userOperationPage(
     throw new ApiError("format");
   let before = options.before;
   for (const item of items) {
-    checkReceipt(item);
+    userOperation(item);
     if (
       item.node_id !== items[0].node_id ||
       (before !== undefined && BigInt(item.sequence) >= BigInt(before))

@@ -15,6 +15,7 @@ import {
   targetFixture,
   jsonResponse,
   sessionFixture,
+  user as fixtureUser,
 } from "../../api/client.fixtures";
 import { ManagementProvider, useManagement } from "../../auth/context";
 import CrossNodeSearch, { type UserLocation } from "./CrossNodeSearch";
@@ -39,12 +40,11 @@ const targets = Array.from({ length: 26 }, (_, index) =>
 const groupCaption = (index: number | null) =>
   index === null ? "control.localScope" : `Node ${index} · ${targetId(index)}`;
 const user = (index = 1, name = "Shared account", deleted = false) => ({
+  ...fixtureUser,
   id: userId(index),
   name,
   active: !deleted,
   deleted,
-  protocols: ["http"],
-  concurrent_limit: 8,
   revision: "9",
 });
 const page = (
@@ -74,7 +74,7 @@ let directoryReads: RequestRecord[];
 let unexpected: string[];
 let active: number;
 let peak: number;
-let onDirectory: (url: URL) => Promise<Response>;
+let onDirectory: () => Promise<Response>;
 const onSearch = vi.fn<() => Promise<Response>>();
 const locate = vi.fn<(location: UserLocation) => void>();
 const close = vi.fn<() => void>();
@@ -168,16 +168,7 @@ beforeEach(() => {
   peak = 0;
   locate.mockClear();
   close.mockClear();
-  onDirectory = async (url) =>
-    jsonResponse(
-      url.searchParams.has("after")
-        ? {
-            items: targets.slice(25),
-            next_cursor: null,
-            controller_available: true,
-          }
-        : firstDirectory,
-    );
+  onDirectory = async () => jsonResponse(firstDirectory);
   onSearch.mockReset().mockImplementation(async () => page());
   vi.stubGlobal(
     "fetch",
@@ -206,7 +197,7 @@ beforeEach(() => {
       active++;
       peak = Math.max(peak, active);
       try {
-        return await (path === "/targets" ? onDirectory(url) : onSearch());
+        return await (path === "/targets" ? onDirectory() : onSearch());
       } finally {
         active--;
       }
@@ -258,9 +249,9 @@ describe("cross-node user search", () => {
       .mockReturnValueOnce(first.promise)
       .mockResolvedValueOnce(
         jsonResponse({
+          ...firstDirectory,
           items: targets.slice(24, 25),
           next_cursor: null,
-          controller_available: true,
         }),
       );
     mount();
@@ -292,6 +283,12 @@ describe("cross-node user search", () => {
     expect(directoryReads).toHaveLength(1);
     expect(searches).toHaveLength(0);
     expect(screen.queryByLabelText(groupCaption(26))).toBeNull();
+    onDirectory = async () =>
+      jsonResponse({
+        ...firstDirectory,
+        items: targets.slice(25),
+        next_cursor: null,
+      });
     fireEvent.click(button("users.crossDirectoryNext"));
     await selectTarget(26);
     fireEvent.click(screen.getByLabelText("control.localScope"));

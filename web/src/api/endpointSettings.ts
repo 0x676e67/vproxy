@@ -7,8 +7,6 @@ import {
 } from "./endpoints";
 
 export type EndpointSelection = Schema<"EndpointSelection">;
-export type EndpointSetting = Schema<"EndpointSettingListener">;
-export type DetachedEndpoint = Schema<"EndpointDetachedSetting">;
 export type EndpointSettings = Schema<"EndpointSettingsCatalog">;
 
 export function endpointSelection(

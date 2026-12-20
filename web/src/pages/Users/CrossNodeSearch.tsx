@@ -9,7 +9,13 @@ import {
   Tag,
   Typography,
 } from "antd";
-import { useEffect, useRef, useState, type SetStateAction } from "react";
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type SetStateAction,
+} from "react";
 import Table from "../../components/DataTable";
 import { ApiError, apiError } from "../../api/client";
 import { queries } from "../../api/contract";
@@ -21,14 +27,9 @@ import {
   type UserSearchInput,
   type UserSearchOptions,
 } from "../../api/proxy";
-import {
-  MAX_TARGETS,
-  TARGET_PAGE_SIZE,
-  type Target,
-  type TargetPage,
-} from "../../api/targets";
+import { MAX_TARGETS, TARGET_PAGE_SIZE, type Target } from "../../api/targets";
 import { useManagement } from "../../auth/context";
-import type { SessionWork } from "../../auth/session";
+import { useSessionRead } from "../../hooks/useSessionRead";
 import { useMessages, type MessageKey } from "../../hooks/useMessages";
 import { UserSearchFields } from "./UserSearch";
 
@@ -39,7 +40,10 @@ export type UserLocation = {
 };
 
 const LOCAL = "local";
-type ReadKind = "directory" | "search";
+type DirectoryQuery = {
+  cursors: (string | undefined)[];
+  known: Map<string, Target>;
+};
 type Group = {
   target: Target | null;
   status: "unread" | "reading" | "ready" | "cancelled" | "failed";
@@ -69,55 +73,71 @@ export default function CrossNodeSearch({
     target ? `${target.name} · ${target.node_id}` : t("control.localScope");
   const { controller, state } = useManagement();
   const [generation] = useState(controller.generation);
-  const [session] = useState(state.session);
+  const { session } = state;
+  const available =
+    !!session && !state.busy && controller.generation() === generation;
   const mounted = useRef(true);
   const active = useRef<AbortController | null>(null);
   const serial = useRef(0);
   const submittedSerial = useRef<number | null>(null);
-  const [known, setKnown] = useState(() => new Map<string, Target>());
   const applied = useRef<UserSearchOptions | null>(null);
   const [groups, setGroups] = useState<Group[]>([]);
-  const [working, setWorking] = useState<ReadKind | null>(null);
-  const [directory, setDirectory] = useState<TargetPage | null>(null);
-  const [directoryCursors, setDirectoryCursors] = useState<
-    (string | undefined)[]
-  >([undefined]);
-  const [directoryError, setDirectoryError] = useState<ApiError | null>(null);
+  const [searching, setSearching] = useState(false);
+  // Keep selections from earlier pages even when the next directory read fails.
+  const [query, setQuery] = useState<DirectoryQuery>(() => ({
+    cursors: [undefined],
+    known: new Map(),
+  }));
+  const directoryRead = useSessionRead(
+    useCallback(
+      async (client, signal) => {
+        const page = await client.targets(
+          { after: query.cursors.at(-1), limit: TARGET_PAGE_SIZE },
+          signal,
+        );
+        const known = new Map(query.known);
+        for (const target of page.items) known.set(target.node_id, target);
+        if (known.size > MAX_TARGETS) throw new ApiError("format");
+        return { known, page };
+      },
+      [query],
+    ),
+    { enabled: available },
+  );
+  const directory = directoryRead.value?.page;
+  const known = directoryRead.value?.known ?? query.known;
+  const directoryCursors = query.cursors;
   const [selected, setSelected] = useState<string[]>([]);
   const [includeDeleted, setIncludeDeleted] = useState(false);
   const [searchError, setSearchError] = useState<ApiError | null>(null);
-  const sameSession = (snapshot: typeof state) =>
-    session !== null &&
-    snapshot.session === session &&
-    !snapshot.busy &&
-    controller.generation() === generation;
-  const available = sameSession(state);
-  const usable = () => mounted.current && sameSession(controller.snapshot());
+  const blocked = searching || directoryRead.loading || !available;
+  const usable = () =>
+    mounted.current && available && controller.generation() === generation;
   const current = (read: AbortController) =>
     usable() && active.current === read && !read.signal.aborted;
-  const begin = (kind: ReadKind) => {
-    if (!usable() || active.current) return null;
+  const readDirectory = (cursors: DirectoryQuery["cursors"]) => {
+    if (!usable() || blocked || active.current) return;
+    ++serial.current;
+    setQuery({ cursors, known });
+  };
+  const begin = () => {
+    if (!usable() || blocked || active.current) return null;
     ++serial.current;
     const read = new AbortController();
     active.current = read;
-    setWorking(kind);
+    setSearching(true);
     return read;
   };
   const finish = (read: AbortController) => {
     if (active.current === read) {
       active.current = null;
-      if (mounted.current) setWorking(null);
+      setSearching(false);
     }
   };
-  const one = <T,>(read: AbortController, work: SessionWork<T>) => {
-    if (!session || !current(read))
-      throw new DOMException("Aborted", "AbortError");
-    return controller.resource(session, work, read.signal);
-  };
   // Editing the search criteria cannot invalidate the node directory.
-  const reset = (scope: "search" | "all") => {
+  const reset = () => {
     ++serial.current;
-    if (scope === "all" || working === "search") active.current?.abort();
+    active.current?.abort();
     applied.current = null;
     setGroups([]);
     setSearchError(null);
@@ -134,36 +154,8 @@ export default function CrossNodeSearch({
     );
   };
   const close = () => {
-    reset("all");
+    reset();
     onClose();
-  };
-
-  const readDirectory = async (
-    cursors: (string | undefined)[],
-  ): Promise<void> => {
-    const read = begin("directory");
-    if (!read) return;
-    setDirectory(null);
-    setDirectoryCursors(cursors);
-    setDirectoryError(null);
-    try {
-      const page = await one(read, (client, _csrf, signal) =>
-        client.targets(
-          { after: cursors.at(-1), limit: TARGET_PAGE_SIZE },
-          signal,
-        ),
-      );
-      if (!current(read)) return;
-      const next = new Map(known);
-      for (const target of page.items) next.set(target.node_id, target);
-      if (next.size > MAX_TARGETS) throw new ApiError("format");
-      setKnown(next);
-      setDirectory(page);
-    } catch (failure) {
-      if (current(read)) setDirectoryError(apiError(failure));
-    } finally {
-      finish(read);
-    }
   };
 
   const readGroup = async (
@@ -173,7 +165,7 @@ export default function CrossNodeSearch({
     cursors: (string | undefined)[],
     expectedRevision?: string,
   ): Promise<boolean> => {
-    if (!current(read)) return false;
+    if (!session || !current(read)) return false;
     const update = (next: Group) =>
       setGroups((previous) =>
         previous.map((entry) =>
@@ -183,8 +175,11 @@ export default function CrossNodeSearch({
     update({ ...group, status: "reading", page: null, error: null });
     try {
       const query = { ...options, after: cursors.at(-1) };
-      const page = await one(read, (client, _csrf, signal) =>
-        client.userSearch(group.target?.node_id ?? null, query, signal),
+      const page = await controller.resource(
+        session,
+        (client, _csrf, signal) =>
+          client.userSearch(group.target?.node_id ?? null, query, signal),
+        read.signal,
       );
       if (!current(read)) return false;
       // Returning to page one is still part of this observation. Only an
@@ -234,7 +229,7 @@ export default function CrossNodeSearch({
       setSearchError(apiError(failure));
       return;
     }
-    const read = begin("search");
+    const read = begin();
     if (!read) return;
     applied.current = options;
     setSearchError(null);
@@ -263,7 +258,7 @@ export default function CrossNodeSearch({
     else if (direction === "next" && group.page?.next_cursor)
       cursors = [...group.cursors, group.page.next_cursor];
     else return;
-    const read = begin("search");
+    const read = begin();
     if (!read) return;
     try {
       await readGroup(read, group, options, cursors, expectedRevision);
@@ -273,7 +268,7 @@ export default function CrossNodeSearch({
   };
   const choose = (values: SetStateAction<string[]>) => {
     if (!usable()) return;
-    reset("search");
+    reset();
     setSelected(values);
   };
   const toggle = (key: string) =>
@@ -293,27 +288,17 @@ export default function CrossNodeSearch({
 
   useEffect(() => {
     mounted.current = true;
-    void readDirectory([undefined]);
     return () => {
       mounted.current = false;
       ++serial.current;
       active.current?.abort();
       active.current = null;
     };
-  }, [controller]);
-  useEffect(() => {
-    if (!available) {
-      reset("all");
-      setSelected([]);
-      setDirectory(null);
-      setDirectoryError(null);
-    }
-  }, [available]);
+  }, []);
 
   const completed = groups.filter((group) =>
     ["ready", "failed"].includes(group.status),
   ).length;
-  const blocked = working !== null || !available;
   return (
     <Modal
       open={available}
@@ -389,19 +374,17 @@ export default function CrossNodeSearch({
                 title={t("users.crossControllerUnavailable")}
               />
             )}
-            {directoryError && (
+            {directoryRead.error && (
               <Alert
                 type="error"
                 showIcon
-                title={t(errorMessage(directoryError))}
+                title={t(errorMessage(directoryRead.error))}
               />
             )}
             <Space wrap>
               <Button
                 disabled={blocked || directoryCursors.length <= 1}
-                onClick={() =>
-                  void readDirectory(directoryCursors.slice(0, -1))
-                }
+                onClick={() => readDirectory(directoryCursors.slice(0, -1))}
               >
                 {t("users.crossDirectoryPrevious")}
               </Button>
@@ -409,17 +392,14 @@ export default function CrossNodeSearch({
                 disabled={blocked || !directory?.next_cursor}
                 onClick={() => {
                   if (directory?.next_cursor)
-                    void readDirectory([
-                      ...directoryCursors,
-                      directory.next_cursor,
-                    ]);
+                    readDirectory([...directoryCursors, directory.next_cursor]);
                 }}
               >
                 {t("users.crossDirectoryNext")}
               </Button>
               <Button
                 disabled={blocked}
-                onClick={() => void readDirectory(directoryCursors)}
+                onClick={() => readDirectory(directoryCursors)}
               >
                 {t("users.crossDirectoryRefresh")}
               </Button>
@@ -453,7 +433,7 @@ export default function CrossNodeSearch({
           onFinishFailed={() => {
             submittedSerial.current = null;
           }}
-          onValuesChange={() => reset("search")}
+          onValuesChange={reset}
         >
           <div style={{ display: "flex", flexWrap: "wrap", gap: 16 }}>
             <UserSearchFields crossNode />
@@ -463,7 +443,7 @@ export default function CrossNodeSearch({
               disabled={!available}
               checked={includeDeleted}
               onChange={(event) => {
-                reset("search");
+                reset();
                 setIncludeDeleted(event.target.checked);
               }}
             >
@@ -477,7 +457,7 @@ export default function CrossNodeSearch({
               >
                 {t("users.searchSubmit")}
               </Button>
-              <Button disabled={working !== "search"} onClick={cancel}>
+              <Button disabled={!searching} onClick={cancel}>
                 {t("users.crossCancel")}
               </Button>
               <Button onClick={close}>{t("users.crossClose")}</Button>

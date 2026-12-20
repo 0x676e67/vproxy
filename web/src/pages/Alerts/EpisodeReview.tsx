@@ -9,11 +9,11 @@ import {
   Typography,
 } from "antd";
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
-import type { AlertEpisode } from "../../api/alertEvents";
-import { apiError, type ApiError } from "../../api/client";
+import type { AlertEpisode, UnreadAlertPage } from "../../api/alertEvents";
+import { ApiError, apiError, type SessionView } from "../../api/client";
 import { errorMessage } from "../../api/messages";
 import { useManagement } from "../../auth/context";
-import type { AckIntent } from "../../auth/alert-acknowledgements";
+import type { SessionController } from "../../auth/session";
 import { useMessages } from "../../hooks/useMessages";
 
 export function recordedTime(
@@ -23,6 +23,100 @@ export function recordedTime(
   if (value === null || BigInt(value) > 8_640_000_000_000_000n) return null;
   return new Date(Number(value)).toLocaleString(locale);
 }
+
+/** Reserve every transition before sending a single request. An interrupted
+ * submission keeps its review notes even if the transport later succeeds. */
+export async function acknowledgeEpisodes(
+  controller: SessionController,
+  session: SessionView,
+  selection: AlertEpisode | UnreadAlertPage,
+  signal: AbortSignal,
+  current: () => boolean,
+) {
+  const reviews = controller.alertAcknowledgements;
+  const batch = "items" in selection;
+  const tokens: object[] = [];
+  let uncertain = false;
+  const interrupted = () => {
+    if (uncertain) tokens.forEach((token) => reviews.unknown(token));
+  };
+  signal.addEventListener("abort", interrupted, { once: true });
+  try {
+    for (const row of batch ? selection.items : [selection]) {
+      const token = await reviews.begin(
+        {
+          administratorId: session.administrator.id,
+          nodeId: row.node_id,
+          episodeId: row.id,
+          transitionSequence: row.latest_transition_sequence,
+        },
+        current,
+      );
+      if (!token) {
+        if (!batch) return null;
+        throw new ApiError("server", "alert_history_capacity", 503);
+      }
+      tokens.push(token);
+    }
+    if (!current()) return null;
+    const result = await controller.resource(
+      session,
+      async (client, csrf, active) => {
+        uncertain = true;
+        active.addEventListener("abort", interrupted, { once: true });
+        try {
+          const expected_node_id = selection.node_id;
+          if (batch)
+            return await client.acknowledgeAlertBatch(
+              {
+                expected_node_id,
+                items: selection.items.map((row) => ({
+                  episode_id: row.id,
+                  expected_transition_sequence: row.latest_transition_sequence,
+                })),
+              },
+              csrf,
+              active,
+            );
+          const episode = await client.acknowledgeAlertEpisode(
+            selection.id,
+            {
+              expected_node_id,
+              expected_transition_sequence:
+                selection.latest_transition_sequence,
+            },
+            csrf,
+            active,
+          );
+          return [episode];
+        } finally {
+          active.removeEventListener("abort", interrupted);
+        }
+      },
+      signal,
+    );
+    if (!current()) return null;
+    uncertain = false;
+    return result;
+  } catch (error) {
+    const problem = apiError(error);
+    if (
+      problem.status === 409 &&
+      problem.code === "alert_history_conflict" &&
+      (batch || current())
+    )
+      uncertain = false;
+    throw error;
+  } finally {
+    signal.removeEventListener("abort", interrupted);
+    for (const token of tokens) {
+      if (uncertain) reviews.unknown(token);
+      else reviews.complete(token);
+      reviews.release(token);
+    }
+  }
+}
+
 export default function EpisodeReview({
   value,
   fresh,
@@ -75,10 +169,17 @@ export default function EpisodeReview({
       ? t("alertEvents.unknownTime")
       : (recordedTime(time, intl.locale) ??
         t("alertEvents.outsideDate", { value: time }));
+  const session = state.session;
+  const epoch = controller.generation();
+  const currentEpisode = () =>
+    mounted.current &&
+    latest.current.value === value &&
+    latest.current.fresh &&
+    latest.current.current() &&
+    controller.generation() === epoch &&
+    controller.snapshot().session === session;
   const acknowledge = async () => {
-    const snapshot = confirm,
-      session = state.session,
-      epoch = controller.generation();
+    const snapshot = confirm;
     if (
       !snapshot ||
       snapshot !== value ||
@@ -94,80 +195,22 @@ export default function EpisodeReview({
     setWorking(true);
     onBusy(true);
     setFailure(null);
-    let token: object | null = null,
-      admitted = false;
-    const belongs = () =>
-      mounted.current &&
-      !request.signal.aborted &&
-      controller.generation() === epoch &&
-      controller.snapshot().session === session &&
-      latest.current.value === snapshot &&
-      latest.current.fresh &&
-      latest.current.current();
-    const cancelled = () => {
-      if (token) {
-        if (admitted) reviews.unknown(token);
-        else reviews.complete(token);
-      }
-    };
-    request.signal.addEventListener("abort", cancelled, { once: true });
+    const belongs = () => !request.signal.aborted && currentEpisode();
     try {
-      const intent: AckIntent = {
-        administratorId: session.administrator.id,
-        nodeId: snapshot.node_id,
-        episodeId: snapshot.id,
-        transitionSequence: snapshot.latest_transition_sequence,
-      };
-      token = await reviews.begin(intent, belongs);
-      if (!token) return;
-      if (!belongs()) {
-        reviews.complete(token);
-        return;
-      }
-      const result = await controller.resource(
+      const result = await acknowledgeEpisodes(
+        controller,
         session,
-        async (client, csrf, signal) => {
-          admitted = true;
-          signal.addEventListener("abort", cancelled, { once: true });
-          try {
-            return await client.acknowledgeAlertEpisode(
-              snapshot.id,
-              {
-                expected_node_id: snapshot.node_id,
-                expected_transition_sequence:
-                  snapshot.latest_transition_sequence,
-              },
-              csrf,
-              signal,
-            );
-          } finally {
-            signal.removeEventListener("abort", cancelled);
-          }
-        },
+        snapshot,
         request.signal,
+        belongs,
       );
-      if (!belongs()) {
-        reviews.unknown(token);
-        return;
-      }
-      reviews.complete(token);
-      onValue(result);
+      if (result && belongs()) onValue(result[0]);
     } catch (error) {
-      const problem = apiError(error);
-      const rejected =
-        problem.status === 409 && problem.code === "alert_history_conflict";
-      if (token) {
-        if (rejected && belongs()) reviews.complete(token);
-        else if (admitted) reviews.unknown(token);
-        else reviews.complete(token);
-      }
       if (belongs()) {
-        setFailure(problem);
+        setFailure(apiError(error));
         onInvalid();
       }
     } finally {
-      request.signal.removeEventListener("abort", cancelled);
-      if (token) reviews.release(token);
       if (pending.current === request) pending.current = null;
       if (mounted.current) {
         setWorking(false);
@@ -177,22 +220,11 @@ export default function EpisodeReview({
     }
   };
   const finishReview = async () => {
-    const record = review,
-      snapshot = value,
-      session = state.session,
-      epoch = controller.generation();
-    if (!record || disabled || record.phase !== "unknown" || !session) return;
-    const valid = () =>
-      mounted.current &&
-      latest.current.value === snapshot &&
-      latest.current.fresh &&
-      latest.current.current() &&
-      controller.generation() === epoch &&
-      controller.snapshot().session === session;
+    if (!review || disabled || review.phase !== "unknown" || !session) return;
     setWorking(true);
     onBusy(true);
     try {
-      await reviews.reviewed(record.token, valid);
+      await reviews.reviewed(review.token, currentEpisode);
     } finally {
       if (mounted.current) {
         setWorking(false);

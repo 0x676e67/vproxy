@@ -6,12 +6,7 @@ import {
   sessionFixture,
 } from "./client.fixtures";
 import { SessionController } from "../auth/session";
-import {
-  formatBytes,
-  readTrafficView,
-  trafficHistory,
-  trafficProtocols,
-} from "./traffic";
+import { formatBytes, readTrafficView, trafficProtocols } from "./traffic";
 import {
   NODE,
   SUBJECT,
@@ -73,6 +68,7 @@ describe("accepted-payload traffic contract", () => {
     const [first, ...rest] = snapshot.items;
     for (const patch of [
       { scope: { kind: "user", id: SUBJECT } },
+      { items: [...rest, first] },
       { secret: "unexpected" },
       { checkpoint_failure_stage: "store" },
       { items: [{ ...first, live_upload_bytes: "0" }, ...rest] },
@@ -135,26 +131,29 @@ describe("accepted-payload traffic contract", () => {
       { protocol: "https", upload_bytes: "17" },
     ]);
     expect(page.data?.items[1].window_id).toBe("120000");
-    const httpOnly = { ...options, protocol: "http" } as const;
-    await expect(
-      client.trafficBuckets(null, node, httpOnly, signal),
-    ).rejects.toMatchObject({ kind: "format" });
-
-    const malformed = expect.objectContaining({ kind: "format" });
-    for (const query of [{ after: "0" }, { limit: 1 }])
-      expect(() =>
-        trafficHistory(value, node, { ...options, ...query }),
-      ).toThrow(malformed);
+    for (const query of [
+      { protocol: "http" },
+      { after: "0" },
+      { limit: 1 },
+    ] as const)
+      await expect(
+        client.trafficBuckets(null, node, { ...options, ...query }, signal),
+      ).rejects.toMatchObject({ kind: "format" });
     for (const patch of [
       { items: [first], next_cursor: first.window_id },
       { next_cursor: first.window_id },
       { items: [last, first] },
       { items: [{ ...first, items: [http, http] }] },
-      { resolution: "hour" as const },
+      { resolution: "hour" },
     ])
-      expect(() =>
-        trafficHistory({ ...value, ...patch }, node, options),
-      ).toThrow(malformed);
+      await expect(
+        responseClient({ ...value, ...patch }).trafficBuckets(
+          null,
+          node,
+          options,
+          signal,
+        ),
+      ).rejects.toMatchObject({ kind: "format" });
   });
 
   it("formats values above Number precision using BigInt and retains exact bytes", () => {
@@ -190,11 +189,7 @@ describe("accepted-payload traffic contract", () => {
       { resolution: "minute", limit: 50 },
       signal,
     );
-    expect(result.data?.items).toHaveLength(50);
-    expect(result.data?.next_cursor).toBe("2940000");
-    expect(result.data?.items[49].items[0].upload_bytes).toBe(
-      "18446744073709551615",
-    );
+    expect(result.data).toEqual(maximum);
   });
 
   it("stays on the selected node while pending and stops after a totals failure", async () => {
@@ -242,17 +237,8 @@ describe("accepted-payload traffic contract", () => {
       { resolution: "minute" },
       signal,
     );
-    expect(result.totals.source).toMatchObject({
-      state: "unavailable",
-      cached: true,
-    });
-    expect(result.totals.data?.loss_possible).toBe(false);
-    expect(result.totals.data?.items[0]).toMatchObject({
-      live_download_bytes: null,
-      durable_download_bytes: "0",
-    });
-    expect(result.history?.source?.state).toBe("unavailable");
-    expect(result.history?.data?.items[0].items[0].upload_bytes).toBe("0");
+    expect(result.totals).toEqual(remote(durable, "unavailable"));
+    expect(result.history).toEqual(remote(history(), "unavailable"));
   });
 
   it("binds remote provenance and durable-only data to the selected node and entity", async () => {

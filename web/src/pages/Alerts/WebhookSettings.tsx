@@ -13,7 +13,7 @@ import {
   Typography,
 } from "antd";
 import { useEffect, useRef, useState } from "react";
-import { ApiError, apiError } from "../../api/client";
+import { ApiError, apiError, type ManagementClient } from "../../api/client";
 import { schemas } from "../../api/contract";
 import { errorMessage } from "../../api/messages";
 import {
@@ -34,6 +34,7 @@ import {
   type WebhookNote,
 } from "../../auth/webhook-review";
 import { useMessages } from "../../hooks/useMessages";
+import { useSessionRead } from "../../hooks/useSessionRead";
 
 interface Fields {
   enabled: boolean;
@@ -52,6 +53,11 @@ const fields = (view: WebhookView): Fields => ({
   discard_pending: false,
 });
 
+async function readWebhook(client: ManagementClient, signal: AbortSignal) {
+  const node = await client.node(signal);
+  return client.webhook(node.node_id, signal);
+}
+
 /** Local settings are deliberately outside target control. Browser notes retain
  * assertions for unknown writes, never destination capabilities or tokens. */
 export default function WebhookSettings() {
@@ -63,23 +69,23 @@ export default function WebhookSettings() {
     browserJournal("notifications", webhookCodec),
   );
   const [notes, setNotes] = useState<readonly JournalEntry<WebhookNote>[]>([]);
+  const read = useSessionRead(readWebhook);
+  const latest = read.value;
   const [value, setValue] = useState<WebhookView | null>(null);
-  const [failure, setFailure] = useState<ApiError | null>(null);
-  const [busy, setBusy] = useState(false),
-    [fresh, setFresh] = useState(false);
+  const [writeError, setWriteError] = useState<ApiError | null>(null);
+  const [writing, setWriting] = useState(false);
+  const [fresh, setFresh] = useState(false);
   const [issue, setIssue] = useState(false);
   const [confirm, setConfirm] = useState<
-    "save" | "forget" | "retry" | "review" | null
+    "save" | "forget" | "retry" | JournalEntry<WebhookNote> | null
   >(null);
-  const pending = useRef<AbortController | null>(null),
-    mounted = useRef(false);
-  const reviewing = useRef<JournalEntry<WebhookNote> | null>(null);
-  const lastRevision = useRef<string | null>(null);
-  const identity = useRef({
-    session: state.session,
-    epoch: controller.generation(),
-  });
-  identity.current = { session: state.session, epoch: controller.generation() };
+  const pending = useRef<AbortController | null>(null);
+  const mounted = useRef(false);
+  const epoch = controller.generation();
+  const busy = writing || read.loading;
+  const failure = writeError ?? read.error;
+  const action =
+    typeof confirm === "string" ? confirm : confirm ? "review" : "save";
   const reloadNotes = () => {
     setNotes(journal.load());
     setIssue(journal.issue() !== null);
@@ -95,97 +101,62 @@ export default function WebhookSettings() {
       : undefined;
   const disabled = busy || state.busy || !session || !value || !fresh || issue;
 
-  const read = async () => {
-    const expected = controller.snapshot().session,
-      epoch = controller.generation();
-    if (!expected || controller.snapshot().busy || pending.current) return;
-    const request = new AbortController();
-    pending.current = request;
-    setBusy(true);
+  const refresh = () => {
+    if (read.isPending() || pending.current) return;
     setFresh(false);
-    setFailure(null);
-    try {
-      const next = await controller.resource(
-        expected,
-        async (client, _, signal) => {
-          const node = await client.node(signal);
-          return client.webhook(node.node_id, signal);
-        },
-        request.signal,
-      );
-      if (
-        !mounted.current ||
-        request.signal.aborted ||
-        identity.current.session !== expected ||
-        identity.current.epoch !== epoch
-      )
-        return;
-      if (lastRevision.current !== `${next.node_id}:${next.revision}`) {
-        form.setFieldsValue(fields(next));
-        lastRevision.current = `${next.node_id}:${next.revision}`;
-      }
-      setValue(next);
-      setFresh(true);
-      reloadNotes();
-    } catch (error) {
-      if (
-        mounted.current &&
-        !request.signal.aborted &&
-        identity.current.session === expected &&
-        identity.current.epoch === epoch
-      )
-        setFailure(apiError(error));
-    } finally {
-      if (pending.current === request) {
-        pending.current = null;
-        if (mounted.current) setBusy(false);
-      }
-    }
+    setWriteError(null);
+    void read.refresh();
   };
   useEffect(() => {
-    mounted.current = true;
     const detach = journal.subscribe(reloadNotes);
     reloadNotes();
-    return () => {
-      mounted.current = false;
-      pending.current?.abort();
-      detach();
-    };
+    return detach;
   }, [journal]);
   useEffect(() => {
-    pending.current?.abort();
-    pending.current = null;
+    mounted.current = true;
     setValue(null);
     setFresh(false);
     setConfirm(null);
-    lastRevision.current = null;
+    setWriteError(null);
+    setWriting(false);
     form.resetFields();
-    void read();
     return () => {
+      mounted.current = false;
       pending.current?.abort();
+      pending.current = null;
     };
-  }, [session, controller.generation()]);
+  }, [session, epoch, form]);
+  useEffect(() => {
+    if (!latest) return;
+    // A delivery update at the same revision must preserve unsaved fields.
+    if (value?.node_id !== latest.node_id || value.revision !== latest.revision)
+      form.setFieldsValue(fields(latest));
+    setValue(latest);
+    setFresh(true);
+    reloadNotes();
+  }, [latest]);
 
   const submit = async () => {
-    const action = confirm,
-      snapshot = value,
-      expected = session,
-      epoch = controller.generation();
-    if (!action || !snapshot || !expected || disabled) return;
+    if (
+      !confirm ||
+      !value ||
+      !session ||
+      disabled ||
+      read.isPending() ||
+      pending.current
+    )
+      return;
     const current = () =>
       mounted.current &&
-      identity.current.session === expected &&
-      identity.current.epoch === epoch;
-    if (action === "review") {
-      const entry = reviewing.current;
+      controller.generation() === epoch &&
+      controller.snapshot().session === session;
+    if (typeof confirm === "object") {
       if (
-        entry &&
-        entry.id === review?.id &&
-        (await journal.clear(entry.key, entry.id, current)) &&
+        confirm.id === review?.id &&
+        (await journal.clear(confirm.key, confirm.id, current)) &&
         current()
       ) {
         setConfirm(null);
-        reviewing.current = null;
         reloadNotes();
       }
       return;
@@ -196,39 +167,38 @@ export default function WebhookSettings() {
     const belongs = () => current() && !request.signal.aborted;
     let lease: JournalLease | null = null,
       admitted = false;
-    setBusy(true);
-    setFailure(null);
+    setWriting(true);
+    setWriteError(null);
     try {
       const input = form.getFieldsValue(),
         operation = drainNonce();
+      const forget = action === "forget";
+      const delivery = action === "retry" ? value.pending : null;
       const payload: WebhookChange | null =
         action === "retry"
           ? null
           : webhookChange({
-              expected_node_id: snapshot.node_id,
-              expected_revision: snapshot.revision,
+              expected_node_id: value.node_id,
+              expected_revision: value.revision,
               operation_id: operation,
-              enabled: action === "forget" ? false : !!input.enabled,
-              automatic_retry:
-                action === "forget" ? false : !!input.automatic_retry,
-              url: action === "forget" || !input.url ? null : input.url,
-              bearer:
-                action === "forget" || !input.bearer ? null : input.bearer,
-              clear_bearer: action === "forget" ? false : !!input.clear_bearer,
-              clear_destination: action === "forget",
+              enabled: !forget && !!input.enabled,
+              automatic_retry: !forget && !!input.automatic_retry,
+              url: forget || !input.url ? null : input.url,
+              bearer: forget || !input.bearer ? null : input.bearer,
+              clear_bearer: !forget && !!input.clear_bearer,
+              clear_destination: forget,
               discard_pending: !!input.discard_pending,
             });
       const note: WebhookNote = {
-        administratorId: expected.administrator.id,
-        nodeId: snapshot.node_id,
+        administratorId: session.administrator.id,
+        nodeId: value.node_id,
         operationId: operation,
-        revision: snapshot.revision,
+        revision: value.revision,
         action: action === "retry" ? "retry" : "configure",
-        deliveryId: action === "retry" ? (snapshot.pending?.id ?? null) : null,
-        attempts:
-          action === "retry" ? (snapshot.pending?.attempts ?? null) : null,
+        deliveryId: delivery?.id ?? null,
+        attempts: delivery?.attempts ?? null,
       };
-      if (payload?.enabled && !payload.url && !snapshot.configured)
+      if (payload?.enabled && !payload.url && !value.configured)
         throw new ApiError("format");
       lease = await journal.acquire(note, belongs);
       if (!lease || !belongs()) {
@@ -236,7 +206,7 @@ export default function WebhookSettings() {
         return;
       }
       const next = await controller.resource(
-        expected,
+        session,
         async (client, csrf, signal) => {
           admitted = true;
           // Inputs are never retained to replay a lost write. Only the non-secret
@@ -246,10 +216,10 @@ export default function WebhookSettings() {
             ? client.configureWebhook(payload, csrf, signal)
             : client.retryWebhook(
                 {
-                  expected_node_id: snapshot.node_id,
-                  expected_revision: snapshot.revision,
-                  delivery_id: snapshot.pending?.id ?? "",
-                  expected_attempts: snapshot.pending?.attempts ?? 0,
+                  expected_node_id: value.node_id,
+                  expected_revision: value.revision,
+                  delivery_id: delivery?.id ?? "",
+                  expected_attempts: delivery?.attempts ?? 0,
                 },
                 csrf,
                 signal,
@@ -262,14 +232,13 @@ export default function WebhookSettings() {
       setValue(next);
       setFresh(true);
       form.setFieldsValue(fields(next));
-      lastRevision.current = `${next.node_id}:${next.revision}`;
     } catch (error) {
       const problem = apiError(error);
       if (belongs()) {
         if (!admitted) {
           // Local preflight made no request and cannot stale the saved view.
           // Keep the fields editable so a mistyped URL needs no refresh cycle.
-          setFailure(new ApiError("server", "invalid_webhook", 400));
+          setWriteError(new ApiError("server", "invalid_webhook", 400));
         } else {
           // These fixed rejections occur before the store mutates this request.
           // 5xx/network/invalid success stay unknown and cannot trigger a replay.
@@ -278,7 +247,7 @@ export default function WebhookSettings() {
             [400, 403, 409].includes(problem.status ?? 0)
           )
             lease?.remove();
-          setFailure(problem);
+          setWriteError(problem);
           setFresh(false);
         }
       }
@@ -287,11 +256,9 @@ export default function WebhookSettings() {
       lease?.release();
       if (pending.current === request) {
         pending.current = null;
-        if (mounted.current) {
-          setBusy(false);
-          setConfirm(null);
-          reloadNotes();
-        }
+        setWriting(false);
+        setConfirm(null);
+        reloadNotes();
       }
     }
   };
@@ -303,7 +270,7 @@ export default function WebhookSettings() {
           {t("notifications.description")}
         </Typography.Paragraph>
         <Button
-          onClick={() => void read()}
+          onClick={refresh}
           disabled={busy || state.busy || !session}
           loading={busy}
         >
@@ -428,10 +395,7 @@ export default function WebhookSettings() {
                       {review.value.operationId}
                     </Typography.Text>
                     <Button
-                      onClick={() => {
-                        reviewing.current = review;
-                        setConfirm("review");
-                      }}
+                      onClick={() => setConfirm(review)}
                       disabled={disabled}
                     >
                       {t("notifications.finishReview")}
@@ -539,13 +503,9 @@ export default function WebhookSettings() {
         <Modal
           open={confirm !== null}
           title={t(
-            confirm === "retry"
-              ? "notifications.retry"
-              : confirm === "forget"
-                ? "notifications.forget"
-                : confirm === "review"
-                  ? "notifications.finishReview"
-                  : "notifications.save",
+            action === "review"
+              ? "notifications.finishReview"
+              : `notifications.${action}`,
           )}
           okText={t("notifications.confirm")}
           cancelText={t("notifications.cancel")}
@@ -553,19 +513,11 @@ export default function WebhookSettings() {
           onOk={() => void submit()}
           confirmLoading={busy}
           okButtonProps={{
-            disabled: disabled || (confirm !== "review" && !!review),
+            disabled: disabled || (action !== "review" && !!review),
           }}
         >
           <Typography.Paragraph>
-            {t(
-              confirm === "retry"
-                ? "notifications.retryWarning"
-                : confirm === "forget"
-                  ? "notifications.forgetWarning"
-                  : confirm === "review"
-                    ? "notifications.reviewWarning"
-                    : "notifications.saveWarning",
-            )}
+            {t(`notifications.${action}Warning`)}
           </Typography.Paragraph>
         </Modal>
       </Space>

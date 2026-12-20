@@ -6,16 +6,18 @@ import {
   targetFixture,
   jsonResponse,
   sessionFixture,
+  LOCAL,
+  PEER as NODE,
+  JOB,
+  credential,
+  user,
 } from "./client.fixtures";
 import { nextRevision } from "./proxy";
-
 import { canonicalOrigin } from "./targets";
 import { SessionController } from "../auth/session";
 
-const NODE = "A".repeat(22);
-
 describe("registered target filters", () => {
-  it("encodes literal global filters with the same page and retirement options", async () => {
+  it("rejects invalid filters before dispatch and encodes literal filters with pagination", async () => {
     const fetcher = vi.fn<typeof fetch>(async () =>
       jsonResponse({
         items: [],
@@ -24,6 +26,12 @@ describe("registered target filters", () => {
       }),
     );
     const client = new ManagementClient(fetcher, () => true);
+    for (const q of ["界".repeat(86), "x\u0085y", "x\0y"]) {
+      await expect(client.targets({ q }, signal)).rejects.toMatchObject({
+        kind: "format",
+      });
+    }
+    expect(fetcher).not.toHaveBeenCalled();
     await client.targets(
       {
         after: NODE,
@@ -47,31 +55,18 @@ describe("registered target filters", () => {
     await client.targets({ q: "  " }, signal);
     expect(fetcher.mock.calls[1][0]).toBe("/api/v1/targets");
   });
-  it("rejects oversized and control-bearing filters before dispatch", async () => {
-    const fetcher = vi.fn();
-    const client = new ManagementClient(fetcher, () => true);
-    for (const q of ["界".repeat(86), "x\u0085y", "x\0y"]) {
-      await expect(client.targets({ q }, signal)).rejects.toBeInstanceOf(
-        ApiError,
-      );
-    }
-    expect(fetcher).not.toHaveBeenCalled();
-  });
 });
-const USER = "AQEBAQEBAQEBAQEBAQEBAQ";
-const CREDENTIAL = "AgICAgICAgICAgICAgICAg";
 const SECRET = "A".repeat(43);
 const signal = new AbortController().signal;
 const target = targetFixture({
-  node_id: NODE,
   revision: "3",
   observed: { epoch: "2", policy_revision: "9007199254740993" },
 });
 const scope = {
-  localNodeId: USER,
+  localNodeId: LOCAL,
   target,
   policy: policyFixture(NODE, {
-    controller_node_id: USER,
+    controller_node_id: LOCAL,
     controller_epoch: "2",
     saved_revision: "9007199254740993",
     user_count: 1,
@@ -84,31 +79,15 @@ const firstReply = (secret: string | null = SECRET) => ({
   result: {
     kind: "identity",
     data: {
-      user: {
-        id: USER,
-        name: "User",
-        active: true,
-        deleted: false,
-        protocols: ["http"],
-        concurrent_limit: 1,
-        revision: "1",
-      },
-      credential: {
-        id: CREDENTIAL,
-        user_id: USER,
-        login: `vp2_${"02".repeat(16)}`,
-        syntax_version: 2,
-        active: true,
-        revoked: false,
-        verifier_revision: "1",
-      },
+      user: { ...user },
+      credential: { ...credential },
       secret,
     },
   },
 });
 const issueCredential = {
   kind: "credential",
-  data: { action: "create_credential", user_id: USER },
+  data: { action: "create_credential", user_id: user.id },
 } as const;
 
 describe("registered node control boundary", () => {
@@ -121,7 +100,7 @@ describe("registered node control boundary", () => {
       expect(result.server_ip).toBe(server_ip);
     }
     for (const patch of [
-      { node_id: USER },
+      { node_id: LOCAL },
       { origin: "https://user@node.example" },
       { server_ip: "::ffff:0.0.0.0" },
       { server_ip: "::ffff:255.255.255.255" },
@@ -135,56 +114,7 @@ describe("registered node control boundary", () => {
   it("preserves omitted metadata, explicitly clears null and keeps server IP separate from the TLS origin", async () => {
     const fetcher = vi.fn<typeof fetch>();
     const client = new ManagementClient(fetcher, () => true);
-    const { origin } = target;
-    const input = { node_id: NODE, origin, active: true };
-    for (const serverIp of [undefined, null, "192.0.2.8", "2001:db8::8"]) {
-      fetcher.mockResolvedValueOnce(
-        jsonResponse({
-          ...target,
-          ...(serverIp === undefined ? {} : { server_ip: serverIp }),
-        }),
-      );
-      const result = await client.configureTarget(
-        { ...input, server_ip: serverIp },
-        "3",
-        "csrf",
-        signal,
-      );
-      expect(result.origin).toBe(origin);
-      expect(result.server_ip).toBe(serverIp ?? null);
-      const call = fetcher.mock.calls.at(-1);
-      expect(call?.[0]).toBe(`/api/v1/targets/${NODE}`);
-      expect(call?.[1]).toMatchObject({
-        method: "PUT",
-        headers: { "X-CSRF-Token": "csrf" },
-        body: JSON.stringify({
-          expected_revision: "3",
-          origin,
-          active: true,
-          ...(serverIp === undefined ? {} : { server_ip: serverIp }),
-        }),
-      });
-    }
-    fetcher.mockResolvedValueOnce(
-      jsonResponse({ ...target, server_ip: "192.0.2.8" }, 201),
-    );
-    await client.configureTarget(
-      { ...input, server_ip: "192.0.2.8" },
-      null,
-      "csrf",
-      signal,
-    );
-    expect(fetcher.mock.calls.at(-1)?.[0]).toBe("/api/v1/targets");
-    expect(fetcher.mock.calls.at(-1)?.[1]).toMatchObject({
-      method: "POST",
-      body: JSON.stringify({
-        node_id: NODE,
-        origin,
-        active: true,
-        server_ip: "192.0.2.8",
-      }),
-    });
-    const sent = fetcher.mock.calls.length;
+    const input = { node_id: NODE, origin: target.origin, active: true };
     await expect(
       client.configureTarget(input, "0", "csrf", signal),
     ).rejects.toMatchObject({ kind: "format" });
@@ -208,7 +138,39 @@ describe("registered node control boundary", () => {
           signal,
         ),
       ).rejects.toThrow(ApiError);
-    expect(fetcher).toHaveBeenCalledTimes(sent);
+    expect(fetcher).not.toHaveBeenCalled();
+
+    const registered = { ...input, server_ip: "192.0.2.8" };
+    const stored = { ...target, server_ip: registered.server_ip };
+    fetcher.mockResolvedValueOnce(jsonResponse(stored, 201));
+    await client.configureTarget(registered, null, "csrf", signal);
+    expect(fetcher).toHaveBeenCalledExactlyOnceWith(
+      "/api/v1/targets",
+      expect.objectContaining({
+        method: "POST",
+        body: JSON.stringify(registered),
+      }),
+    );
+    for (const server_ip of [undefined, null, "192.0.2.9", "2001:db8::8"]) {
+      const saved = server_ip === undefined ? stored : { ...stored, server_ip };
+      fetcher.mockResolvedValueOnce(jsonResponse(saved));
+      await expect(
+        client.configureTarget({ ...input, server_ip }, "3", "csrf", signal),
+      ).resolves.toEqual(saved);
+      expect(fetcher).toHaveBeenLastCalledWith(
+        `/api/v1/targets/${NODE}`,
+        expect.objectContaining({
+          method: "PUT",
+          headers: expect.objectContaining({ "X-CSRF-Token": "csrf" }),
+          body: JSON.stringify({
+            expected_revision: "3",
+            origin: target.origin,
+            active: true,
+            server_ip,
+          }),
+        }),
+      );
+    }
   });
   it("retires and reactivates a target through the same state CAS without resetting rollback evidence", async () => {
     const registered = { ...target, rollback_detected: true };
@@ -254,14 +216,16 @@ describe("registered node control boundary", () => {
 
   it("binds target pages to the requested size and exclusive cursor", async () => {
     const page = {
-      items: [target, targetFixture()],
+      items: [target, targetFixture({ node_id: JOB })],
       next_cursor: null,
       controller_available: true,
     };
+    const client = responseClient(page);
+    expect(await client.targets({}, signal)).toEqual(page);
     for (const options of [{ limit: 1 }, { after: NODE }])
-      await expect(
-        responseClient(page).targets(options, signal),
-      ).rejects.toMatchObject({ kind: "format" });
+      await expect(client.targets(options, signal)).rejects.toMatchObject({
+        kind: "format",
+      });
   });
 
   it("sends one CSRF-bound change with the observed revisions and returns only its own result", async () => {
@@ -323,7 +287,7 @@ describe("registered node control boundary", () => {
     expect(fetcher).toHaveBeenCalledTimes(1 + replies.length);
     const revoke = {
       kind: "credential",
-      data: { action: "revoke_credential", id: CREDENTIAL },
+      data: { action: "revoke_credential", id: credential.id },
     } as const;
     await expect(
       responseClient(firstReply()).saveIdentity(scope, revoke, "csrf", signal),

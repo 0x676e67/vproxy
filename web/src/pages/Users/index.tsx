@@ -20,7 +20,6 @@ import { errorMessage, policyState } from "../../api/messages";
 import {
   issuesSecret,
   type IdentityChange,
-  type Page,
   type ProxyCredential,
   type ProxyUser,
   type UserSearchInput,
@@ -123,7 +122,7 @@ function Users({
   targetId: string | null;
   changeScope: (id: string | null) => void;
   initialLocation?: UserLocation | null;
-  locateElsewhere: (value: UserLocation) => void | Promise<void>;
+  locateElsewhere: (value: UserLocation) => Promise<void>;
 }) {
   const { t } = useMessages();
   const { controller, state } = useManagement();
@@ -134,17 +133,6 @@ function Users({
   const [review, setReview] = useState<Review | null>(null);
   const [busy, setBusy] = useState(false);
   const [connectionBusy, setConnectionBusy] = useState(false);
-  const [credentials, setCredentials] = useState<Page<ProxyCredential> | null>(
-    null,
-  );
-  const credentialPage = useRef<Page<ProxyCredential> | null>(null);
-  const observeCredentials = useCallback(
-    (page: Page<ProxyCredential> | null) => {
-      credentialPage.current = page;
-      setCredentials(page);
-    },
-    [],
-  );
   const write = useRef<AbortController | null>(null);
   const usersRegion = useRef<HTMLElement | null>(null);
   const credentialsRegion = useRef<HTMLElement | null>(null);
@@ -201,9 +189,37 @@ function Users({
   const searchNeedsRestart =
     error?.code === "user_search_changed" ||
     error?.code === "invalid_user_search_cursor";
+  // An exact search can only return the requested ID or an empty page.
+  const foundLocation = located && view?.page.items.length === 1;
   const target = view?.target ?? null;
   const runtime = view ? policyState(view.policy) : "users.apiOnly";
   const selected = editor?.kind === "credentials" ? editor : null;
+  const credentialPages = useCursorPages();
+  const { cursor: credentialCursor, reset: resetCredentials } = credentialPages;
+  const credentialUser = selected?.user.id;
+  const drawerOpen = !!selected && !!view && !loading && !state.busy;
+  const credentialView = useSessionRead(
+    useCallback(
+      (client, signal) =>
+        client.credentials(
+          targetId,
+          {
+            user_id: credentialUser,
+            after: credentialCursor,
+            limit: queries["/proxy/credentials"].limit.default,
+          },
+          signal,
+        ),
+      [targetId, credentialUser, credentialCursor],
+    ),
+    { enabled: drawerOpen, retain: "loading" },
+  );
+  useEffect(() => {
+    if (!drawerOpen && credentialCursor) resetCredentials();
+  }, [drawerOpen, credentialCursor, resetCredentials]);
+  // The drawer can display the previous page during refresh. Only the
+  // completed read may authorize a confirmation, even at the same revision.
+  const credentials = credentialView.loading ? null : credentialView.value;
   const policyEditor =
     editor?.kind === "routing" || editor?.kind === "preset" ? editor : null;
   const created = selected?.created;
@@ -396,16 +412,11 @@ function Users({
       changed ||
       requestInProgress() ||
       review ||
-      (selected && !credentialPage.current)
+      (selected && (!credentials || credentialView.isPending()))
     )
       return;
     overlayOpening.current = true;
-    setReview({
-      ...operation,
-      view,
-      credentials: credentialPage.current,
-      trigger,
-    });
+    setReview({ ...operation, view, credentials, trigger });
   };
 
   const reviewChanged =
@@ -415,12 +426,7 @@ function Users({
       disabled ||
       changed);
   const submitReview = () => {
-    if (
-      !review ||
-      reviewChanged ||
-      review.credentials !== credentialPage.current
-    )
-      return;
+    if (!review || reviewChanged || credentialView.isPending()) return;
     void mutate(
       review.change,
       review.title,
@@ -510,7 +516,7 @@ function Users({
       // The old page remains locked until navigation actually unmounts it.
       // React batching and a void navigate result are not commit confirmation.
       setCrossPhase("navigating");
-      const failed = (failure: unknown) => {
+      void locateElsewhere(value).catch((failure: unknown) => {
         if (
           controller.generation() === epoch &&
           crossPhaseRef.current === "navigating"
@@ -518,12 +524,7 @@ function Users({
           setFeedback({ kind: "failed", error: apiError(failure) });
           closeCrossSearch();
         }
-      };
-      try {
-        void Promise.resolve(locateElsewhere(value)).catch(failed);
-      } catch (failure) {
-        failed(failure);
-      }
+      });
     }
   };
   const cancelLocating = () => {
@@ -686,6 +687,7 @@ function Users({
               action === "preset"
             ) {
               overlayOpening.current = true;
+              if (action === "credentials") resetCredentials();
               setEditor({ kind: action, user, trigger });
               if (feedback?.kind === "saved") setFeedback(null);
               return;
@@ -941,17 +943,11 @@ function Users({
                 <div ref={locateNotice} tabIndex={-1}>
                   <Alert
                     showIcon
-                    type={
-                      view?.page.items.some((user) => user.id === locateUserId)
-                        ? "success"
-                        : "info"
-                    }
+                    type={foundLocation ? "success" : "info"}
                     title={t(
                       locationCancelled
                         ? "users.crossLocationCancelled"
-                        : view?.page.items.some(
-                              (user) => user.id === locateUserId,
-                            )
+                        : foundLocation
                           ? "users.crossLocated"
                           : "users.crossMissing",
                     )}
@@ -1021,7 +1017,7 @@ function Users({
       {crossPhase === "open" && !state.busy && (
         <CrossNodeSearch onClose={closeCrossSearch} onLocate={locateUser} />
       )}
-      {selected && !state.busy && view && !loading && (
+      {drawerOpen && (
         <Credentials
           key={selected.user.id}
           user={listed ?? selected.user}
@@ -1049,7 +1045,8 @@ function Users({
           }
           peer={targetId}
           onReadBusy={setConnectionBusy}
-          onPage={observeCredentials}
+          pages={credentialPages}
+          view={credentialView}
           focusRegion={credentialsRegion}
         />
       )}
@@ -1150,7 +1147,7 @@ function ScopedUsersPage({ targetId }: { targetId: string | null }) {
       targetId={targetId}
       initialLocation={initialLocation}
       changeScope={(target) => selectScope(scopeHref("/users", target))}
-      locateElsewhere={(value) => {
+      locateElsewhere={async (value) => {
         const href = scopeHref("/users", value.targetId);
         const intent = {
           value,
@@ -1159,15 +1156,10 @@ function ScopedUsersPage({ targetId }: { targetId: string | null }) {
           href,
         };
         setHandoff(intent);
-        const discard = () =>
-          setHandoff((current) => (current === intent ? null : current));
         try {
-          return Promise.resolve(selectScope(href)).catch((failure) => {
-            discard();
-            throw failure;
-          });
+          await selectScope(href);
         } catch (failure) {
-          discard();
+          setHandoff((current) => (current === intent ? null : current));
           throw failure;
         }
       }}

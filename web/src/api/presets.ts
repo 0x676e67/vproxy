@@ -53,15 +53,6 @@ export function isPreset(value: unknown): value is Preset {
   return matches("PresetProfile", value);
 }
 
-export function presetCapability(
-  catalog: PresetCapability,
-  node?: string,
-): PresetCapability {
-  if (node !== undefined && catalog.node_id !== node)
-    throw new ApiError("format");
-  return catalog;
-}
-
 export function allowsDefault({ default_preset, allowed_presets }: UserPreset) {
   return default_preset === null || allowed_presets.includes(default_preset);
 }

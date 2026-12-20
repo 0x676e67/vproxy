@@ -4,8 +4,8 @@ import {
   writes,
   decode,
   endpoint,
+  isRecord,
   queryString,
-  queries,
   type Body,
   type Query,
   type Schema,
@@ -16,7 +16,6 @@ import {
 } from "./contract";
 import {
   webhookView,
-  type WebhookView,
   type WebhookChange,
   type WebhookRetry,
 } from "./notifications";
@@ -29,28 +28,21 @@ import {
   alertAcknowledgementBatch,
   alertAcknowledgementResult,
   type UnreadAlertOptions,
-  type UnreadAlertPage,
   type AlertAcknowledgementBatch,
-  type AlertEvent,
   type AlertEpisode,
-  type AlertEventPage,
   type AlertEventOptions,
-  type AlertSummary,
   type AlertAcknowledgementInput,
 } from "./alertEvents";
-import { acmeStatus, type AcmeStatus } from "./acme";
-import { certificateStatus, type CertificateStatus } from "./certificates";
+import { acmeStatus } from "./acme";
+import { certificateStatus } from "./certificates";
 import {
   serviceStatus,
   serviceChange,
   serviceOperation,
   serviceReceipt,
   serviceSubmission,
-  type ServiceStatus,
   type ServiceChange,
   type ServiceOperation,
-  type ServiceReceipt,
-  type ServiceSubmission,
 } from "./proxyService";
 import {
   drainRequest,
@@ -61,19 +53,15 @@ import {
 import {
   identityResult,
   type IdentityChange,
-  isRecord,
   page,
   policyStatus,
   nextRevision,
   userSearchPage,
   userSearchQuery,
-  type Page,
   type Pagination,
-  type PolicyStatus,
   type ProxyEdit,
   type ProxyUpdate,
   type ProxyCredential,
-  type ProxyUser,
   type UserSearchOptions,
 } from "./proxy";
 import {
@@ -87,7 +75,6 @@ import {
   type TargetInput,
   type TargetListQuery,
   type TargetState,
-  type TargetPage,
 } from "./targets";
 import {
   normalizePrefix,
@@ -97,21 +84,13 @@ import {
   type RoutingMutation,
   type Resource,
   type ResourceKind,
-  type RoutingPage,
 } from "./routing";
-import { healthSnapshot, type HealthSnapshot } from "./health";
-import {
-  alertPage,
-  type AlertOptions,
-  type AlertPage,
-  type NodeAlertPage,
-} from "./alerts";
+import { healthSnapshot } from "./health";
+import { alertPage, type AlertOptions } from "./alerts";
 import {
   userOperation,
   userOperationPage,
-  type UserOperation,
   type UserOperationOptions,
-  type UserOperationPage,
 } from "./userOperations";
 import { policyScope, type ChangeScope, type PolicyContext } from "./scope";
 import {
@@ -129,13 +108,7 @@ import {
   type HistoryScope,
   type TrafficOptions,
 } from "./traffic";
-import {
-  presetCapability,
-  presetResult,
-  type PresetChange,
-  allowsDefault,
-  type PresetCapability,
-} from "./presets";
+import { presetResult, type PresetChange, allowsDefault } from "./presets";
 export { ApiError, apiError, authenticationRequired } from "./error";
 
 /** The browser never reads the HttpOnly session cookie or persists CSRF tokens. */
@@ -256,15 +229,12 @@ export class ManagementClient {
       globalThis.location?.protocol === "https:",
   ) {}
 
-  async acmeStatus(signal: AbortSignal): Promise<AcmeStatus> {
+  async acmeStatus(signal: AbortSignal) {
     return acmeStatus(await this.get("/tls/acme", signal));
   }
 
   /** The selected local node is checked against the returned identity. */
-  async certificateStatus(
-    nodeId: string,
-    signal: AbortSignal,
-  ): Promise<CertificateStatus> {
+  async certificateStatus(nodeId: string, signal: AbortSignal) {
     decode("Id", nodeId);
     const value = certificateStatus(await this.get("/tls/status", signal));
     if (value.node_id !== nodeId) throw new ApiError("format");
@@ -534,7 +504,7 @@ export class ManagementClient {
     return this.get("/node", signal);
   }
 
-  async webhook(nodeId: string, signal: AbortSignal): Promise<WebhookView> {
+  async webhook(nodeId: string, signal: AbortSignal) {
     return webhookView(
       await this.get("/notifications/webhook", signal),
       nodeId,
@@ -545,7 +515,7 @@ export class ManagementClient {
     input: WebhookChange,
     csrf: string,
     signal: AbortSignal,
-  ): Promise<WebhookView> {
+  ) {
     const value = webhookView(
       await this.sendPrepared("/notifications/webhook", signal, input, csrf),
       input.expected_node_id,
@@ -559,11 +529,7 @@ export class ManagementClient {
       throw new ApiError("format");
     return value;
   }
-  async retryWebhook(
-    input: WebhookRetry,
-    csrf: string,
-    signal: AbortSignal,
-  ): Promise<WebhookView> {
+  async retryWebhook(input: WebhookRetry, csrf: string, signal: AbortSignal) {
     const value = webhookView(
       await this.write("/notifications/webhook/retry", signal, input, csrf),
       input.expected_node_id,
@@ -578,7 +544,7 @@ export class ManagementClient {
     return value;
   }
 
-  async alerts(options: AlertOptions, signal: AbortSignal): Promise<AlertPage> {
+  async alerts(options: AlertOptions, signal: AbortSignal) {
     return alertPage(
       await this.get("/alerts", signal, { query: options }),
       options,
@@ -588,7 +554,7 @@ export class ManagementClient {
     nodeId: string,
     options: AlertEventOptions,
     signal: AbortSignal,
-  ): Promise<AlertEventPage> {
+  ) {
     decode("Id", nodeId);
     return alertEventPage(
       await this.get("/alert-events", signal, { query: options }),
@@ -596,11 +562,7 @@ export class ManagementClient {
       options,
     );
   }
-  async alertEvent(
-    nodeId: string,
-    sequence: string,
-    signal: AbortSignal,
-  ): Promise<AlertEvent> {
+  async alertEvent(nodeId: string, sequence: string, signal: AbortSignal) {
     decode("Id", nodeId);
     return alertEvent(
       await this.get("/alert-events/{id}", signal, {
@@ -610,11 +572,7 @@ export class ManagementClient {
       sequence,
     );
   }
-  async alertEpisode(
-    nodeId: string,
-    id: string,
-    signal: AbortSignal,
-  ): Promise<AlertEpisode> {
+  async alertEpisode(nodeId: string, id: string, signal: AbortSignal) {
     decode("Id", nodeId);
     return alertEpisode(
       await this.get("/alert-episodes/{id}", signal, { params: { id } }),
@@ -622,10 +580,7 @@ export class ManagementClient {
       id,
     );
   }
-  async alertSummary(
-    signal: AbortSignal,
-    nodeId?: string,
-  ): Promise<AlertSummary> {
+  async alertSummary(signal: AbortSignal, nodeId?: string) {
     if (nodeId !== undefined) decode("Id", nodeId);
     return alertSummary(await this.get("/alert-summary", signal), nodeId);
   }
@@ -633,7 +588,7 @@ export class ManagementClient {
     nodeId: string,
     options: UnreadAlertOptions,
     signal: AbortSignal,
-  ): Promise<UnreadAlertPage> {
+  ) {
     decode("Id", nodeId);
     return unreadAlertPage(
       await this.get("/alert-episodes", signal, { query: options }),
@@ -645,7 +600,7 @@ export class ManagementClient {
     input: AlertAcknowledgementBatch,
     csrf: string,
     signal: AbortSignal,
-  ): Promise<AlertEpisode[]> {
+  ) {
     const checked = alertAcknowledgementBatch(input);
     return alertAcknowledgementResult(
       await this.sendPrepared(
@@ -667,7 +622,7 @@ export class ManagementClient {
     const checked = { ...decode("AlertHistoryAcknowledgementInput", input) };
     if (BigInt(id) > BigInt(checked.expected_transition_sequence))
       throw new ApiError("format");
-    const result = alertEpisode(
+    return alertEpisode(
       await this.sendPrepared(
         "/alert-episodes/{id}/acknowledge",
         signal,
@@ -677,21 +632,15 @@ export class ManagementClient {
       ),
       checked.expected_node_id,
       id,
+      checked.expected_transition_sequence,
     );
-    if (
-      result.latest_transition_sequence !==
-        checked.expected_transition_sequence ||
-      !result.is_acknowledged
-    )
-      throw new ApiError("format");
-    return result;
   }
 
   async operationsAlerts(
     peer: string | null,
     options: AlertOptions,
     signal: AbortSignal,
-  ): Promise<NodeAlertPage> {
+  ) {
     return alertPage(
       await this.get("/operations-alerts", signal, { peer, query: options }),
       options,
@@ -712,21 +661,17 @@ export class ManagementClient {
       csrf,
     );
   }
-  async targets(
-    options: TargetListQuery,
-    signal: AbortSignal,
-  ): Promise<TargetPage> {
+  async targets(options: TargetListQuery, signal: AbortSignal) {
     return targetPage(
       await this.get("/targets", signal, { query: targetListQuery(options) }),
       options,
     );
   }
   async target(id: string, signal: AbortSignal): Promise<Target> {
-    const result = target(
+    return target(
       await this.get("/targets/{id}", signal, { params: { id } }),
+      id,
     );
-    if (result.node_id !== id) throw new ApiError("format");
-    return result;
   }
   async configureTarget(
     { node_id, origin, active, server_ip }: TargetInput,
@@ -753,9 +698,9 @@ export class ManagementClient {
             csrf,
             { id: node_id },
           ),
+      node_id,
     );
     if (
-      result.node_id !== node_id ||
       result.origin !== origin ||
       result.state !== (active ? "active" : "paused")
     )
@@ -777,16 +722,13 @@ export class ManagementClient {
         csrf,
         { id: registered.node_id },
       ),
+      registered.node_id,
     );
-    if (result.node_id !== registered.node_id || result.state !== state)
-      throw new ApiError("format");
+    if (result.state !== state) throw new ApiError("format");
     return result;
   }
 
-  async proxyService(
-    node: string,
-    signal: AbortSignal,
-  ): Promise<ServiceStatus> {
+  async proxyService(node: string, signal: AbortSignal) {
     decode("Id", node);
     return serviceStatus(await this.get("/proxy/service", signal), node);
   }
@@ -794,17 +736,14 @@ export class ManagementClient {
     input: ServiceChange,
     csrf: string,
     signal: AbortSignal,
-  ): Promise<ServiceSubmission> {
+  ) {
     const checked = serviceChange(input);
     return serviceSubmission(
       await this.sendPrepared("/proxy/service", signal, checked, csrf),
       checked,
     );
   }
-  async proxyServiceOperation(
-    input: ServiceOperation,
-    signal: AbortSignal,
-  ): Promise<ServiceReceipt> {
+  async proxyServiceOperation(input: ServiceOperation, signal: AbortSignal) {
     const checked = serviceOperation(input);
     return serviceReceipt(
       await this.get(
@@ -831,10 +770,7 @@ export class ManagementClient {
     );
   }
 
-  async policy(
-    peer: string | null,
-    signal: AbortSignal,
-  ): Promise<PolicyStatus> {
+  async policy(peer: string | null, signal: AbortSignal) {
     return policyStatus(
       await this.get("/proxy/policy", signal, { peer }),
       peer,
@@ -963,7 +899,7 @@ export class ManagementClient {
     peer: string | null,
     options: Query<"/proxy/users">,
     signal: AbortSignal,
-  ): Promise<Page<ProxyUser>> {
+  ) {
     return page(
       await this.get("/proxy/users", signal, { peer, query: options }),
       options,
@@ -973,7 +909,7 @@ export class ManagementClient {
     peer: string | null,
     options: UserSearchOptions,
     signal: AbortSignal,
-  ): Promise<Page<ProxyUser>> {
+  ) {
     return userSearchPage(
       await this.get("/proxy/users/search", signal, {
         peer,
@@ -986,7 +922,7 @@ export class ManagementClient {
     peer: string | null,
     options: Query<"/proxy/credentials">,
     signal: AbortSignal,
-  ): Promise<Page<ProxyCredential>> {
+  ) {
     const result = page(
       await this.get("/proxy/credentials", signal, { peer, query: options }),
       options,
@@ -1030,16 +966,13 @@ export class ManagementClient {
     return result;
   }
 
-  async userOperations(
-    options: UserOperationOptions,
-    signal: AbortSignal,
-  ): Promise<UserOperationPage> {
+  async userOperations(options: UserOperationOptions, signal: AbortSignal) {
     return userOperationPage(
       await this.get("/proxy/user-operations", signal, { query: options }),
       options,
     );
   }
-  async userOperation(id: string, signal: AbortSignal): Promise<UserOperation> {
+  async userOperation(id: string, signal: AbortSignal) {
     return userOperation(
       await this.get("/proxy/user-operations/{id}", signal, { params: { id } }),
       id,
@@ -1073,7 +1006,7 @@ export class ManagementClient {
     kind: ResourceKind,
     options: Pagination,
     signal: AbortSignal,
-  ): Promise<RoutingPage<Resource>> {
+  ) {
     if (!resourceKinds.includes(kind)) throw new ApiError("format");
     const listing = await this.get(`/proxy/${kind}`, signal, {
       peer,
@@ -1087,22 +1020,11 @@ export class ManagementClient {
       ),
     };
   }
-  async health(
-    peer: string | null,
-    options: Pagination,
-    signal: AbortSignal,
-  ): Promise<HealthSnapshot> {
-    const result = healthSnapshot(
+  async health(peer: string | null, options: Pagination, signal: AbortSignal) {
+    return healthSnapshot(
       await this.get("/proxy/health", signal, { peer, query: options }),
+      options,
     );
-    if (
-      result.entries.length >
-        (options.limit ?? queries["/proxy/health"].limit.default) ||
-      (options.after !== undefined &&
-        result.entries.some((item) => item.address_id <= options.after!))
-    )
-      throw new ApiError("format");
-    return result;
   }
   private async readTraffic<Path extends TrafficPath>(
     path: Path,
@@ -1158,7 +1080,7 @@ export class ManagementClient {
     id: string,
     options: Pagination,
     signal: AbortSignal,
-  ): Promise<RoutingPage<string>> {
+  ) {
     return page(
       await this.get("/proxy/pools/{resource}/members", signal, {
         peer,
@@ -1171,14 +1093,10 @@ export class ManagementClient {
   routePermission(peer: string | null, id: string, signal: AbortSignal) {
     return this.versioned("/proxy/users/{resource}/routing", peer, id, signal);
   }
-  async presets(
-    peer: string | null,
-    signal: AbortSignal,
-  ): Promise<PresetCapability> {
-    return presetCapability(
-      await this.get("/proxy/presets", signal, { peer }),
-      peer ?? undefined,
-    );
+  async presets(peer: string | null, signal: AbortSignal) {
+    const catalog = await this.get("/proxy/presets", signal, { peer });
+    if (peer != null && catalog.node_id !== peer) throw new ApiError("format");
+    return catalog;
   }
   userPresets(peer: string | null, id: string, signal: AbortSignal) {
     return this.versioned("/proxy/users/{resource}/presets", peer, id, signal);

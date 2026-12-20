@@ -1,16 +1,20 @@
-import { type Schema } from "./contract";
+import { queries, type Query, type Schema } from "./contract";
 import { ApiError } from "./error";
 import { validSocket } from "./routing";
 
-export type HealthOutcome = Schema<"HealthOutcome">;
 export type HealthCheck = Schema<"HealthCheck">;
 export type HealthEntry = Schema<"HealthEntry">;
 export type HealthSnapshot = Schema<"HealthPage">;
 
 /** A paged observation is not an inventory or global healthy/unhealthy verdict. */
-export function healthSnapshot(snapshot: HealthSnapshot): HealthSnapshot {
+export function healthSnapshot(
+  snapshot: HealthSnapshot,
+  options: Query<"/proxy/health"> = {},
+) {
   const { catalog_loaded, catalog_revision, entries, next_cursor } = snapshot;
+  const limit = options.limit ?? queries["/proxy/health"].limit.default;
   if (
+    entries.length > limit ||
     catalog_loaded !== (catalog_revision !== null) ||
     (catalog_loaded
       ? snapshot.catalog_age_millis === null
@@ -18,10 +22,11 @@ export function healthSnapshot(snapshot: HealthSnapshot): HealthSnapshot {
     (next_cursor !== null && entries.at(-1)?.address_id !== next_cursor)
   )
     throw new ApiError("format");
-  for (const [index, entry] of entries.entries()) {
+  let previous = options.after;
+  for (const entry of entries) {
     const { checks } = entry;
     if (
-      (index > 0 && entries[index - 1].address_id >= entry.address_id) ||
+      (previous !== undefined && entry.address_id <= previous) ||
       catalog_revision === null ||
       BigInt(entry.address_revision) > BigInt(catalog_revision) ||
       !checks.some((check) => check.kind === "bind") ||
@@ -35,6 +40,7 @@ export function healthSnapshot(snapshot: HealthSnapshot): HealthSnapshot {
       )
     )
       throw new ApiError("format");
+    previous = entry.address_id;
   }
   return snapshot;
 }

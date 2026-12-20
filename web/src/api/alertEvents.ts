@@ -10,7 +10,6 @@ export type AlertAcknowledgementInput =
   Schema<"AlertHistoryAcknowledgementInput">;
 export type UnreadAlertPage = Schema<"AlertUnreadPage">;
 export type AlertAcknowledgementBatch = Schema<"AlertAcknowledgementBatch">;
-export type EventTransition = AlertEvent["transition"];
 
 export type AlertEventOptions = Query<"/alert-events">;
 export type UnreadAlertOptions = Query<"/alert-episodes">;
@@ -25,10 +24,11 @@ function checkObservation(item: AlertEvent | AlertEpisode, node: string) {
     throw new ApiError("format");
 }
 
-function checkEvent(item: AlertEvent, node: string) {
+export function alertEvent(item: AlertEvent, node: string, exact?: string) {
   checkObservation(item, node);
   const acknowledged = item.acknowledged_transition_sequence;
   if (
+    (exact !== undefined && item.sequence !== exact) ||
     BigInt(item.episode_id) > BigInt(item.sequence) ||
     (item.transition === "opened" && item.episode_id !== item.sequence) ||
     (acknowledged !== null &&
@@ -36,24 +36,22 @@ function checkEvent(item: AlertEvent, node: string) {
         BigInt(acknowledged) >= BigInt(item.sequence)))
   )
     throw new ApiError("format");
+  return item;
 }
 
-export function alertEvent(
-  event: AlertEvent,
+export function alertEpisode(
+  item: AlertEpisode,
   node: string,
   exact?: string,
-): AlertEvent {
-  checkEvent(event, node);
-  if (exact !== undefined && event.sequence !== exact)
-    throw new ApiError("format");
-  return event;
-}
-
-function checkEpisode(item: AlertEpisode, node: string) {
+  expectedTransition?: string,
+): AlertEpisode {
   checkObservation(item, node);
   const acknowledged = item.acknowledged_transition_sequence;
   const latest = item.latest_transition_sequence;
   if (
+    (exact !== undefined && item.id !== exact) ||
+    (expectedTransition !== undefined &&
+      (!item.is_acknowledged || latest !== expectedTransition)) ||
     BigInt(item.id) > BigInt(latest) ||
     item.is_acknowledged !== (acknowledged === latest) ||
     (acknowledged !== null &&
@@ -63,16 +61,7 @@ function checkEpisode(item: AlertEpisode, node: string) {
         BigInt(item.acknowledgement_event_sequence) <= BigInt(acknowledged)))
   )
     throw new ApiError("format");
-}
-
-export function alertEpisode(
-  episode: AlertEpisode,
-  node: string,
-  exact: string,
-): AlertEpisode {
-  checkEpisode(episode, node);
-  if (episode.id !== exact) throw new ApiError("format");
-  return episode;
+  return item;
 }
 
 export function alertEventPage(
@@ -95,7 +84,7 @@ export function alertEventPage(
     throw new ApiError("format");
   let before = options.before;
   for (const item of items) {
-    checkEvent(item, node);
+    alertEvent(item, node);
     if (
       (before !== undefined && BigInt(item.sequence) >= BigInt(before)) ||
       (options.origin_node_id !== undefined &&
@@ -139,7 +128,7 @@ export function unreadAlertPage(
     throw new ApiError("format");
   let before = options.before;
   for (const item of items) {
-    checkEpisode(item, node);
+    alertEpisode(item, node);
     if (
       item.is_acknowledged ||
       BigInt(item.latest_transition_sequence) > BigInt(through_sequence) ||
@@ -176,14 +165,13 @@ export function alertAcknowledgementResult(
   if (node_id !== input.expected_node_id || items.length !== input.items.length)
     throw new ApiError("format");
   for (const [index, item] of items.entries()) {
-    checkEpisode(item, node_id);
     const intent = input.items[index];
-    if (
-      item.id !== intent.episode_id ||
-      !item.is_acknowledged ||
-      item.latest_transition_sequence !== intent.expected_transition_sequence
-    )
-      throw new ApiError("format");
+    alertEpisode(
+      item,
+      node_id,
+      intent.episode_id,
+      intent.expected_transition_sequence,
+    );
   }
   return items;
 }

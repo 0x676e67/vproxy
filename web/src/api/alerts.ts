@@ -2,9 +2,6 @@ import { queries, type Query, type Schema } from "./contract";
 import { ApiError } from "./error";
 import { validSocket } from "./routing";
 
-export type AlertCode = Schema<"AlertCode">;
-export type AlertKind = Schema<"AlertKind">;
-export type AlertStatus = Schema<"AlertStatus">;
 export type AlertOptions = Query<"/alerts">;
 export type AlertState = NonNullable<AlertOptions["state"]>;
 export type OperationAlert = Schema<"AlertIncident">;

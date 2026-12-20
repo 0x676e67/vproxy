@@ -1,4 +1,3 @@
-import { createMemoryHistory } from "history";
 import { describe, expect, it } from "vitest";
 import { ApiError } from "../api/error";
 import {
@@ -28,11 +27,8 @@ describe("URL-owned management node scope", () => {
       history: true,
       eventId: "1",
     });
-    expect(alertHistoryHref(first, "1")).toBe(
-      `/alerts?view=history&target=${first}&event=1`,
-    );
     expect(checkedScopeHref(alertHistoryHref(first, "1"))).toBe(
-      alertHistoryHref(first, "1"),
+      `/alerts?view=history&target=${first}&event=1`,
     );
     expect(
       menuScopeHref("/users", {
@@ -67,9 +63,6 @@ describe("URL-owned management node scope", () => {
         expect(menuScopeHref(path, { pathname: "/resources", search })).toBe(
           scopeHref(path, peer),
         );
-      expect(scopeHref("/resources", second)).toBe(
-        `/resources?target=${second}`,
-      );
     }
     for (const search of [
       "?address=",
@@ -97,39 +90,21 @@ describe("URL-owned management node scope", () => {
   it("treats absent target as explicit local and preserves only target across workspaces", () => {
     for (const pathname of paths) {
       expect(scopeLocation({ pathname, search: "" })).toBeNull();
-      expect(scopeLocation({ pathname, search: `?target=${first}` })).toBe(
-        first,
-      );
       expect(scopeHref(pathname, null)).toBe(pathname);
-      const source =
-        pathname === "/traffic"
-          ? {
-              pathname,
-              search: trafficHref({ kind: "user", id: subject }, first, {
-                protocol: "socks5",
-                resolution: "day",
-              }).split("?")[1],
-            }
-          : { pathname, search: `?target=${first}` };
+      const source = { pathname, search: `?target=${first}` };
+      expect(scopeLocation(source)).toBe(first);
       for (const destination of paths)
         expect(menuScopeHref(destination, source)).toBe(
           `${destination}?target=${first}`,
         );
       expect(menuScopeHref("/nodes", source)).toBe("/nodes");
+      expect(menuScopeHref("/service", source)).toBe("/service");
     }
-    // Returning from the global node overview never silently restores a peer.
-    expect(menuScopeHref("/users", { pathname: "/nodes", search: "" })).toBe(
-      "/users",
-    );
-    expect(menuScopeHref("/users", { pathname: "/alerts", search: "" })).toBe(
-      "/users",
-    );
-    expect(
-      menuScopeHref("/resources", {
-        pathname: "/nodes",
-        search: `?target=${first}`,
-      }),
-    ).toBe("/resources");
+    // Returning from a global overview never silently restores a peer.
+    for (const pathname of ["/nodes", "/service"])
+      expect(
+        menuScopeHref("/resources", { pathname, search: `?target=${first}` }),
+      ).toBe("/resources");
     expect(
       menuScopeHref("https://outside.invalid", {
         pathname: "/users",
@@ -152,7 +127,7 @@ describe("URL-owned management node scope", () => {
       ]) {
         const current = { pathname, search };
         expect(() => scopeLocation(current)).toThrow(ApiError);
-        for (const destination of paths)
+        for (const destination of [...paths, "/service"])
           expect(menuScopeHref(destination, current)).toBeNull();
         expect(menuScopeHref("/nodes", current)).toBe("/nodes");
       }
@@ -192,52 +167,25 @@ describe("URL-owned management node scope", () => {
       expect(() => scopeHref("/users", target)).toThrow(ApiError);
   });
 
-  it("makes selection, history, reload and copied deep links identify the same node", () => {
-    const history = createMemoryHistory({
-      initialEntries: [scopeHref("/users", first)],
-    });
-    history.push(checkedScopeHref(scopeHref("/users", second)));
-    history.push(checkedScopeHref(scopeHref("/resources", second)));
-    history.push(checkedScopeHref(scopeHref("/resources", null)));
-    expect(scopeLocation(history.location)).toBeNull();
-    history.back();
-    expect(scopeLocation(history.location)).toBe(second);
-    history.back();
-    expect(history.location.pathname).toBe("/users");
-    expect(scopeLocation(history.location)).toBe(second);
-    history.back();
-    expect(scopeLocation(history.location)).toBe(first);
-    history.forward();
-    expect(scopeLocation(history.location)).toBe(second);
-    const copied = history.location.pathname + history.location.search;
-    const reloaded = createMemoryHistory({ initialEntries: [copied] });
-    expect(scopeLocation(reloaded.location)).toBe(second);
-  });
-
-  it("round-trips committed traffic filters and clears entity selection on a node change", () => {
+  it("round-trips traffic filters and drops entity selection across nodes and workspaces", () => {
     const details = { protocol: "http", resolution: "minute" } as const;
-    const history = createMemoryHistory({
-      initialEntries: [
-        trafficHref({ kind: "user", id: subject }, first, details),
-      ],
-    });
-    const original = trafficLocation(history.location.search);
-    expect(original).toEqual({
+    const href = trafficHref({ kind: "user", id: subject }, first, details);
+    const search = checkedScopeHref(href).split("?")[1];
+    expect(trafficLocation(search)).toEqual({
       peer: first,
       scope: { kind: "user", id: subject },
       ...details,
     });
-    history.push(
-      checkedScopeHref(trafficHref({ kind: "node" }, second, details)),
-    );
-    expect(trafficLocation(history.location.search)).toEqual({
+    const next = trafficHref({ kind: "node" }, second, details);
+    expect(trafficLocation(checkedScopeHref(next).split("?")[1])).toEqual({
       peer: second,
       scope: { kind: "node" },
       ...details,
     });
-    history.back();
-    expect(trafficLocation(history.location.search)).toEqual(original);
-    const sidebar = menuScopeHref("/traffic", history.location)!;
+    const source = { pathname: "/traffic", search };
+    for (const path of paths)
+      expect(menuScopeHref(path, source)).toBe(`${path}?target=${first}`);
+    const sidebar = menuScopeHref("/traffic", source)!;
     expect(trafficLocation(sidebar.split("?")[1])).toEqual({
       peer: first,
       scope: { kind: "node" },

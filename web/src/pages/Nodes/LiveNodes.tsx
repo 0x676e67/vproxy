@@ -41,7 +41,7 @@ import {
 } from "../../api/targets";
 import { queries, schemas } from "../../api/contract";
 import { useManagement } from "../../auth/context";
-import type { Intent, Scope } from "../../auth/node-changes";
+import type { Intent, NodeChange, Scope } from "../../auth/node-changes";
 import type { SessionWork } from "../../auth/session";
 import { useMessages } from "../../hooks/useMessages";
 import TargetForm from "./TargetForm";
@@ -52,7 +52,6 @@ import NodeSetupGuide from "./NodeSetupGuide";
 import FirstUse from "./FirstUse";
 import NodeOperations from "./NodeOperations";
 import CertificateStatus from "./CertificateStatus";
-import MaintenanceStatus from "./MaintenanceStatus";
 import RuntimeStatus from "./RuntimeStatus";
 import ChangeReview from "./ChangeReview";
 
@@ -83,6 +82,25 @@ async function readController(
   const policy = await client.policy(null, signal);
   if (policy.node_id !== node.node_id) throw new ApiError("format");
   return { node, policy };
+}
+
+async function readReviewedTarget(
+  client: ManagementClient,
+  id: string,
+  signal: AbortSignal,
+) {
+  try {
+    return await client.target(id, signal);
+  } catch (failure) {
+    const error = apiError(failure);
+    if (
+      error.kind === "server" &&
+      error.status === 404 &&
+      error.code === "resource_not_found"
+    )
+      return null;
+    throw error;
+  }
 }
 
 export default function LiveNodes() {
@@ -160,29 +178,54 @@ export default function LiveNodes() {
     setDialog({ ...selection, epoch, id: ++editorId.current });
   }
   const cursor = search.epoch === epoch ? pages.cursor : undefined;
+  // Listing and explicit review share one read slot. Only a review reads the
+  // exact target and grants permission to acknowledge the corresponding note.
   const refresh = useCallback(
-    (preserveError = false) => {
+    async (review?: NodeChange) => {
       const session = state.session;
-      if (!session || state.busy || write.current) return;
-      if (lastNode.current) {
-        const prior = changes.find({
-          administratorId: session.administrator.id,
-          nodeId: lastNode.current,
-        });
-        if (prior) changes.invalidateObservation(prior.token);
+      if (
+        !session ||
+        state.busy ||
+        write.current ||
+        epoch !== controller.generation()
+      )
+        return;
+      if (review) {
+        if (read.current || review.phase === "pending") return;
+        closeEditor();
       }
+      const invalidate = (nodeId: string) => {
+        const previous = changes.find({
+          administratorId: session.administrator.id,
+          nodeId,
+        });
+        if (previous) changes.invalidateObservation(previous.token);
+      };
+      if (lastNode.current) invalidate(lastNode.current);
       read.current?.abort();
       const request = new AbortController();
       read.current = request;
-      if (!preserveError) {
-        setError(null);
-      }
+      setError(null);
       setView((current) => ({ ...current, loading: true }));
-      void controller
-        .resource(
+      const current = () =>
+        !request.signal.aborted && epoch === controller.generation();
+      const targetId =
+        review?.intent.kind === "target" ? review.intent.targetId : null;
+      try {
+        const result = await controller.resource(
           session,
           async (client, _csrf, signal) => {
-            const { node, policy } = await readController(client, signal);
+            const local = await readController(
+              client,
+              signal,
+              review?.scope.nodeId,
+            );
+            if (review) {
+              const target = targetId
+                ? await readReviewedTarget(client, targetId, signal)
+                : null;
+              return { ...local, review, target };
+            }
             const targets = await client.targets(
               {
                 after: cursor,
@@ -192,37 +235,55 @@ export default function LiveNodes() {
               },
               signal,
             );
-            return { node, policy, targets };
+            return { ...local, review: null, targets };
           },
           request.signal,
-        )
-        .then((result) => {
-          if (!request.signal.aborted && epoch === controller.generation()) {
-            // A remounted page learns its node only after this read. Its ordinary
-            // listing must not preserve an earlier precise review of a change.
-            const prior = changes.find({
-              administratorId: session.administrator.id,
-              nodeId: result.node.node_id,
-            });
-            if (prior) changes.invalidateObservation(prior.token);
-            lastNode.current = result.node.node_id;
-            setView({ ...result, loading: false });
-          }
-        })
-        .catch((error) => {
-          if (!request.signal.aborted && epoch === controller.generation()) {
-            setError(apiError(error));
-            setView({
-              node: null,
-              policy: null,
-              targets: null,
-              loading: false,
-            });
-          }
-        })
-        .finally(() => {
-          if (read.current === request) read.current = null;
-        });
+        );
+        if (!current()) return;
+        const { node, policy } = result;
+        if (!result.review) {
+          // A remount only learns its node after listing it.
+          invalidate(node.node_id);
+          lastNode.current = node.node_id;
+          setView({ node, policy, targets: result.targets, loading: false });
+          return;
+        }
+        const { target } = result;
+        if (
+          !changes.observe(result.review.token, {
+            generation: epoch,
+            owner: policyOwner(policy),
+            target,
+          })
+        ) {
+          setView((previous) => ({ ...previous, loading: false }));
+          return;
+        }
+        setView(({ targets }) => ({
+          node,
+          policy,
+          loading: false,
+          targets:
+            targets && targetId
+              ? {
+                  ...targets,
+                  items: targets.items.flatMap((row) =>
+                    row.node_id !== targetId ? [row] : target ? [target] : [],
+                  ),
+                }
+              : targets,
+        }));
+      } catch (failure) {
+        if (!current()) return;
+        setError(apiError(failure));
+        setView((previous) =>
+          review
+            ? { ...previous, loading: false }
+            : { node: null, policy: null, targets: null, loading: false },
+        );
+      } finally {
+        if (read.current === request) read.current = null;
+      }
     },
     [
       controller,
@@ -353,95 +414,6 @@ export default function LiveNodes() {
       id,
     );
   };
-  const reviewCurrent = async () => {
-    const session = state.session;
-    if (
-      !session ||
-      !scope ||
-      !change ||
-      change.phase === "pending" ||
-      state.busy ||
-      read.current ||
-      write.current ||
-      epoch !== controller.generation()
-    )
-      return;
-    closeEditor();
-    changes.invalidateObservation(change.token);
-    const targetId =
-      change.intent.kind === "target" ? change.intent.targetId : null;
-    const request = new AbortController();
-    read.current = request;
-    setError(null);
-    setView((current) => ({ ...current, loading: true }));
-    try {
-      const observation = await controller.resource(
-        session,
-        async (client, _csrf, signal) => {
-          const { node, policy } = await readController(
-            client,
-            signal,
-            scope.nodeId,
-          );
-          let target: Target | null = null;
-          if (targetId !== null) {
-            try {
-              target = await client.target(targetId, signal);
-            } catch (failure) {
-              const error = apiError(failure);
-              if (!(
-                error.kind === "server" &&
-                error.status === 404 &&
-                error.code === "resource_not_found"
-              ))
-                throw error;
-            }
-          }
-          return {
-            generation: epoch,
-            owner: policyOwner(policy),
-            policy,
-            target,
-            node,
-          };
-        },
-        request.signal,
-      );
-      if (
-        !request.signal.aborted &&
-        epoch === controller.generation() &&
-        changes.find(scope)?.token === change.token
-      ) {
-        changes.observe(change.token, observation);
-        setView((current) => ({
-          ...current,
-          node: observation.node,
-          policy: observation.policy,
-          loading: false,
-          targets:
-            current.targets && targetId !== null
-              ? {
-                  ...current.targets,
-                  items: current.targets.items.flatMap((target) =>
-                    target.node_id !== targetId
-                      ? [target]
-                      : observation.target
-                        ? [observation.target]
-                        : [],
-                  ),
-                }
-              : current.targets,
-        }));
-      }
-    } catch (failure) {
-      if (!request.signal.aborted && epoch === controller.generation()) {
-        setError(apiError(failure));
-        setView((current) => ({ ...current, loading: false }));
-      }
-    } finally {
-      if (read.current === request) read.current = null;
-    }
-  };
   const continueChange = async () => {
     const session = state.session;
     if (
@@ -562,7 +534,7 @@ export default function LiveNodes() {
             reading={view.loading}
             blocked={busy || state.busy}
             readFailed={!!error}
-            read={() => void reviewCurrent()}
+            read={() => void refresh(change)}
             proceed={() => void continueChange()}
           />
         )}
@@ -712,11 +684,6 @@ export default function LiveNodes() {
                   <CertificateStatus
                     disabled={disabled}
                     nodeId={view.node.node_id}
-                  />
-                  <MaintenanceStatus
-                    localNodeId={view.node.node_id}
-                    target={null}
-                    unavailable={busy || state.busy || view.loading || !!error}
                   />
                   <RuntimeStatus
                     localNodeId={view.node.node_id}
@@ -971,15 +938,6 @@ export default function LiveNodes() {
                   <Typography.Text type="secondary">
                     {t("control.egressHint")}
                   </Typography.Text>
-                  {view.node && (
-                    <MaintenanceStatus
-                      localNodeId={view.node.node_id}
-                      target={target}
-                      unavailable={
-                        busy || state.busy || view.loading || !!error
-                      }
-                    />
-                  )}
                   {view.node && (
                     <RuntimeStatus
                       localNodeId={view.node.node_id}

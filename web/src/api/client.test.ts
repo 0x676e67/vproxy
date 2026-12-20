@@ -16,13 +16,16 @@ describe("same-origin management client", () => {
     await expect(
       client.login("operator", "not-a-real-password", signal),
     ).rejects.toMatchObject({ kind: "https" });
+    await expect(
+      client.changePassword("current", "new fixture password", "csrf", signal),
+    ).rejects.toMatchObject({ kind: "https" });
     expect(fetcher).not.toHaveBeenCalled();
   });
 
   it("uses fixed relative endpoints and browser-managed cookies, never a token store", async () => {
-    const fetcher = vi
-      .fn<typeof fetch>()
-      .mockResolvedValue(jsonResponse(sessionFixture()));
+    const fetcher = vi.fn<typeof fetch>(async () =>
+      jsonResponse(sessionFixture()),
+    );
     const client = new ManagementClient(fetcher, () => true);
     await client.login("operator", "not-a-real-password", signal);
     expect(fetcher).toHaveBeenCalledWith("/api/v1/auth/login", {
@@ -50,17 +53,21 @@ describe("same-origin management client", () => {
       await expect(
         responseClient({ ...sessionFixture(), ...patch }).session(signal),
       ).rejects.toMatchObject({ kind: "format" });
-    const fetcher = vi.fn<typeof fetch>().mockResolvedValue(
-      new Response("<html>sensitive detail</html>", {
+    for (const response of [
+      new Response(JSON.stringify(sessionFixture()), {
         headers: { "Content-Type": "text/html" },
       }),
-    );
-    await expect(
-      new ManagementClient(fetcher, () => true).session(signal),
-    ).rejects.toMatchObject({
-      kind: "format",
-      message: "Management request failed",
-    });
+      jsonResponse({ error: "internal secret" }, 500),
+    ]) {
+      const client = new ManagementClient(
+        async () => response,
+        () => true,
+      );
+      await expect(client.session(signal)).rejects.toMatchObject({
+        kind: "format",
+        message: "Management request failed",
+      });
+    }
   });
 
   it("reads node identity without sending a body, authorization or CSRF token", async () => {
@@ -80,15 +87,6 @@ describe("same-origin management client", () => {
       await expect(
         responseClient({ ...fact, ...patch }).node(signal),
       ).rejects.toMatchObject({ kind: "format" });
-  });
-
-  it("rejects malformed error envelopes", async () => {
-    await expect(
-      responseClient({ error: "internal secret" }, 500).session(signal),
-    ).rejects.toMatchObject({
-      kind: "format",
-      message: "Management request failed",
-    });
   });
 
   it("sends in-memory CSRF for logout and accepts only a confirmed 204", async () => {

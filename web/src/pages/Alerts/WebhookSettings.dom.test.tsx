@@ -39,12 +39,20 @@ let posts: {
   credentials?: RequestCredentials;
 }[];
 let currentSession: ReturnType<typeof sessionFixture>;
-let saveResponse: (view: WebhookView) => Promise<Response>;
+const saved = (operation_id: string): WebhookView => ({
+  ...webhookFixture(),
+  revision: "1",
+  operation_id,
+  enabled: true,
+  configured: true,
+  has_bearer: true,
+});
+let saveResponse: (operation: string) => Promise<Response>;
 let checkSession: () => Promise<void>;
 beforeEach(() => {
   server = webhookFixture();
   posts = [];
-  saveResponse = async (view) => jsonResponse(view);
+  saveResponse = async (operation) => jsonResponse(saved(operation));
   currentSession = sessionFixture();
   vi.stubGlobal("fetch", async (url: RequestInfo | URL, init?: RequestInit) => {
     const path = String(url).replace(/^\/api\/v1/, ""),
@@ -66,22 +74,7 @@ beforeEach(() => {
         csrf: new Headers(init?.headers).get("X-CSRF-Token"),
         credentials: init?.credentials,
       });
-      if (path === "/notifications/webhook/retry") {
-        server = {
-          ...server,
-          pending: { ...deliveryFixture(), outcome: "ready" },
-        };
-        return jsonResponse(server);
-      }
-      server = {
-        ...webhookFixture(),
-        revision: "1",
-        operation_id: input.operation_id,
-        enabled: true,
-        configured: true,
-        has_bearer: true,
-      };
-      return saveResponse(server);
+      return saveResponse(input.operation_id);
     }
     throw new Error("Unexpected test resource");
   });
@@ -154,6 +147,9 @@ describe("webhook settings and original unknown results", () => {
     expect(posts).toHaveLength(0);
     expect(notes()).toHaveLength(0);
 
+    fireEvent.click(screen.getByText(messages["notifications.refresh"]));
+    await ready();
+    expect(enabled()).toBe("true");
     fireEvent.change(screen.getByLabelText(messages["notifications.url"]), {
       target: { value: change.url },
     });
@@ -172,7 +168,8 @@ describe("webhook settings and original unknown results", () => {
       expect(screen.getByLabelText(messages[key])).toHaveProperty("value", "");
   });
   it("restores only metadata after a lost answer and never replays the secret write", async () => {
-    saveResponse = async () => {
+    saveResponse = async (operation) => {
+      server = saved(operation);
       throw new TypeError("fixture lost response");
     };
     const view = mount();
@@ -207,7 +204,7 @@ describe("webhook settings and original unknown results", () => {
     fill();
     await confirm("notifications.save");
     await waitFor(() => expect(posts).toHaveLength(1));
-    const original = server;
+    const original = saved((posts[0].input as WebhookChange).operation_id);
     currentSession = {
       ...sessionFixture("another"),
       administrator: { id: "B".repeat(21) + "Q", username: "another" },
@@ -233,14 +230,12 @@ describe("webhook settings and original unknown results", () => {
     expect(posts).toHaveLength(1);
   });
   it("keeps pending delivery protected until explicit discard, and retry carries only original assertions", async () => {
-    server = {
-      ...webhookFixture(),
-      enabled: true,
-      configured: true,
-      revision: "1",
-      operation_id: WEBHOOK_OPERATION,
-      pending: deliveryFixture(),
-    };
+    server = { ...saved(WEBHOOK_OPERATION), pending: deliveryFixture() };
+    saveResponse = async () =>
+      jsonResponse({
+        ...server,
+        pending: { ...deliveryFixture(), outcome: "ready" },
+      });
     mount();
     await screen.findByText(deliveryFixture().id);
     expect(save()).toHaveProperty("disabled", true);

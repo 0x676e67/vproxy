@@ -12,7 +12,10 @@ import { errorMessage } from "../../api/messages";
 import { useManagement } from "../../auth/context";
 import { useMessages } from "../../hooks/useMessages";
 import { alertHistoryHref } from "../../routing/scope";
-import { recordedTime } from "../../pages/Alerts/EpisodeReview";
+import {
+  acknowledgeEpisodes,
+  recordedTime,
+} from "../../pages/Alerts/EpisodeReview";
 
 /** One local inbox. Reads never acknowledge; a bulk action uses bounded,
  * exact-transition batches and the same durable unknown-result fences as the
@@ -107,72 +110,17 @@ export default function UnreadNotifications({
         if (!valid()) return;
         if (completed + batch.items.length > maximum)
           throw new ApiError("format");
-        const tokens: object[] = [];
-        let admitted = false,
-          accepted = false,
-          rejected = false;
-        const interrupted = () => {
-          if (admitted) tokens.forEach((token) => reviews.unknown(token));
-        };
-        request.signal.addEventListener("abort", interrupted, { once: true });
-        try {
-          for (const row of batch.items) {
-            const token = await reviews.begin(
-              {
-                administratorId: session.administrator.id,
-                nodeId: row.node_id,
-                episodeId: row.id,
-                transitionSequence: row.latest_transition_sequence,
-              },
-              valid,
-            );
-            if (!token)
-              throw new ApiError("server", "alert_history_capacity", 503);
-            tokens.push(token);
-          }
-          if (!valid()) return;
-          if (batch.items.length) {
-            await controller.resource(
-              session,
-              async (client, csrf, signal) => {
-                admitted = true;
-                signal.addEventListener("abort", interrupted, { once: true });
-                try {
-                  return await client.acknowledgeAlertBatch(
-                    {
-                      expected_node_id: original.node_id,
-                      items: batch.items.map((row) => ({
-                        episode_id: row.id,
-                        expected_transition_sequence:
-                          row.latest_transition_sequence,
-                      })),
-                    },
-                    csrf,
-                    signal,
-                  );
-                } finally {
-                  signal.removeEventListener("abort", interrupted);
-                }
-              },
-              request.signal,
-            );
-            accepted = valid();
-            if (!accepted) return;
-            completed += batch.items.length;
-            setProgress(completed);
-          }
-        } catch (failure) {
-          const problem = apiError(failure);
-          rejected =
-            problem.status === 409 && problem.code === "alert_history_conflict";
-          throw failure;
-        } finally {
-          request.signal.removeEventListener("abort", interrupted);
-          for (const token of tokens) {
-            if (accepted || rejected || !admitted) reviews.complete(token);
-            else reviews.unknown(token);
-            reviews.release(token);
-          }
+        if (batch.items.length) {
+          const result = await acknowledgeEpisodes(
+            controller,
+            session,
+            batch,
+            request.signal,
+            valid,
+          );
+          if (!result || !valid()) return;
+          completed += result.length;
+          setProgress(completed);
         }
         if (!batch.next_cursor) break;
         batch = await readPage(session, request.signal, {

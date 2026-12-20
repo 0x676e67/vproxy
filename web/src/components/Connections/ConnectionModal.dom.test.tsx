@@ -68,15 +68,16 @@ const savedPassword = () =>
 let permission: RoutePermission;
 let revision: string;
 let reads: string[];
-let endpointDelay: Promise<Response> | null;
-let endpointSignal: AbortSignal | null;
-let passwordReply: () => Response | Promise<Response>;
-let passwordSignal: AbortSignal | null;
+type ReadReply = (
+  key: string,
+  signal: AbortSignal,
+) => Response | Promise<Response>;
+const endpointRead = vi.fn<ReadReply>();
+const passwordRead = vi.fn<ReadReply>();
 let remoteOwner: string | null;
 let proxyRunning: boolean;
 let publicAddress: string;
-const settingsReads = () =>
-  reads.filter((path) => path === "/proxy/endpoint-settings").length;
+const settingsReads = () => endpointRead.mock.calls.length;
 function endpointSettings(node = NODE, running = proxyRunning) {
   const settings = settingsFixture(node);
   settings.proxy_running = running;
@@ -86,7 +87,7 @@ function endpointSettings(node = NODE, running = proxyRunning) {
   return settings;
 }
 let unexpectedWrites: string[];
-let passwordReads: string[];
+const passwordReads = () => passwordRead.mock.calls.map(([path]) => path);
 let clipboard: ReturnType<typeof vi.fn<(value: string) => Promise<void>>>;
 let createObjectUrl: ReturnType<typeof vi.fn<(value: Blob) => string>>;
 let revokeObjectUrl: ReturnType<typeof vi.fn<(value: string) => void>>;
@@ -101,16 +102,18 @@ beforeEach(() => {
     pools: [],
   };
   reads = [];
-  endpointDelay = null;
-  endpointSignal = null;
-  passwordReply = () =>
-    jsonResponse({ error: { code: "credential_secret_not_saved" } }, 409);
-  passwordSignal = null;
+  endpointRead
+    .mockReset()
+    .mockImplementation((node) => jsonResponse(endpointSettings(node)));
+  passwordRead
+    .mockReset()
+    .mockImplementation(() =>
+      jsonResponse({ error: { code: "credential_secret_not_saved" } }, 409),
+    );
   remoteOwner = NODE;
   proxyRunning = false;
   publicAddress = "proxy.example:8080";
   unexpectedWrites = [];
-  passwordReads = [];
   clipboard = vi.fn(async () => {});
   let sequence = 0;
   createObjectUrl = vi.fn(() => `blob:https://localhost/export-${++sequence}`);
@@ -129,35 +132,21 @@ beforeEach(() => {
   vi.stubGlobal(
     "fetch",
     async (input: RequestInfo | URL, init?: RequestInit) => {
-      let path = String(input).replace(/^\/api\/v1/, "");
-      reads.push(path);
-      const remote = path.startsWith(`/targets/${outside}`);
+      const url = String(input).replace(/^\/api\/v1/, "");
+      reads.push(url);
+      const remote = url.startsWith(`/targets/${outside}`);
+      const path = remote ? url.slice(`/targets/${outside}`.length) : url;
       if (init?.method !== "GET") {
         if (
           init?.method === "POST" &&
-          [
-            `/proxy/credentials/${POOL}/secret`,
-            `/targets/${outside}/proxy/credentials/${POOL}/secret`,
-          ].includes(path)
-        ) {
-          passwordReads.push(path);
-          passwordSignal = init.signal ?? null;
-          return passwordReply();
-        }
-        unexpectedWrites.push(path);
+          path === `/proxy/credentials/${POOL}/secret`
+        )
+          return passwordRead(url, init.signal!);
+        unexpectedWrites.push(url);
         throw new Error("unexpected mutation");
       }
-      if (remote) {
-        path = path.slice(`/targets/${outside}`.length);
-        if (path === "")
-          return jsonResponse(
-            targetFixture({
-              node_id: outside,
-              revision: "3",
-              observed: { epoch: "2", policy_revision: revision },
-            }),
-          );
-      }
+      if (remote && !path)
+        return jsonResponse(targetFixture({ node_id: outside, revision: "3" }));
       const node = remote ? outside : NODE;
       if (path === "/auth/session") return jsonResponse(sessionFixture());
       if (path === "/node") return jsonResponse(nodeFixture(NODE));
@@ -186,10 +175,8 @@ beforeEach(() => {
         });
       if (path === `/proxy/users/${USER}/routing`)
         return jsonResponse({ revision, item: permission });
-      if (path === "/proxy/endpoint-settings") {
-        endpointSignal = init?.signal ?? null;
-        return endpointDelay ?? jsonResponse(endpointSettings(node));
-      }
+      if (path === "/proxy/endpoint-settings")
+        return endpointRead(node, init.signal!);
       if (path === "/proxy/addresses?limit=50")
         return jsonResponse({
           revision,
@@ -216,12 +203,7 @@ beforeEach(() => {
 function mount(initialSecret?: string, initialPeer: string | null = null) {
   const close = vi.fn();
   const onBusy = vi.fn();
-  let props: {
-    user?: ProxyUser;
-    credential?: ProxyCredential;
-    readBlocked?: boolean;
-    peer?: string | null;
-  } = {};
+  let props = { user, credential, peer: initialPeer, readBlocked: false };
   let recheck = async () => {};
   function ObserveSession() {
     const { controller } = useManagement();
@@ -234,13 +216,10 @@ function mount(initialSecret?: string, initialPeer: string | null = null) {
         <ObserveSession />
         <ConnectionModal
           inline={initialSecret === undefined}
-          user={props.user ?? user}
-          credential={props.credential ?? credential}
-          peer={props.peer === undefined ? initialPeer : props.peer}
+          {...props}
           initialSecret={initialSecret}
           close={close}
           onBusy={onBusy}
-          readBlocked={props.readBlocked}
         />
       </ManagementProvider>
     </MemoryRouter>
@@ -251,7 +230,7 @@ function mount(initialSecret?: string, initialPeer: string | null = null) {
     close,
     onBusy,
     recheck: () => recheck(),
-    update: (changed: typeof props) => {
+    update: (changed: Partial<typeof props>) => {
       props = { ...props, ...changed };
       rendered.rerender(content());
     },
@@ -259,7 +238,7 @@ function mount(initialSecret?: string, initialPeer: string | null = null) {
 }
 describe("saved password connection workspace", () => {
   it("reads the selected node once and withdraws its password if ownership changes", async () => {
-    passwordReply = savedPassword;
+    passwordRead.mockImplementation(savedPassword);
     mount(undefined, outside);
     await ready();
     expect(screen.queryByRole("dialog")).toBeNull();
@@ -280,7 +259,7 @@ describe("saved password connection workspace", () => {
     remoteOwner = null;
     fireEvent.click(namedButton("users.readPassword"));
     await screen.findByText("control.denied");
-    expect(passwordReads).toEqual([
+    expect(passwordReads()).toEqual([
       `/targets/${outside}/proxy/credentials/${POOL}/secret`,
     ]);
     expect(passwordField().value).toBe("");
@@ -298,15 +277,15 @@ describe("saved password connection workspace", () => {
     "cancels a late password when the $reason changes",
     async ({ peer, change }) => {
       const reply = Promise.withResolvers<Response>();
-      passwordReply = () => reply.promise;
+      passwordRead.mockReturnValueOnce(reply.promise);
       const mounted = mount(undefined, peer);
-      await waitFor(() => expect(passwordSignal).not.toBeNull());
+      await waitFor(() => expect(passwordRead).toHaveBeenCalledOnce());
       mounted.update({ ...change, readBlocked: true });
-      expect(passwordSignal!.aborted).toBe(true);
+      expect(passwordRead.mock.calls[0][1].aborted).toBe(true);
       await act(async () => reply.resolve(savedPassword()));
       await ready();
       expect(passwordField().value).toBe("");
-      expect(passwordReads).toHaveLength(1);
+      expect(passwordReads()).toHaveLength(1);
       expect(clipboard).not.toHaveBeenCalled();
       expect(mounted.onBusy).toHaveBeenLastCalledWith(false);
     },
@@ -319,7 +298,7 @@ describe("saved password connection workspace", () => {
     const read = namedButton("users.readPassword");
     expect(read).toHaveProperty("disabled", true);
     fireEvent.click(read);
-    expect(passwordReads).toHaveLength(0);
+    expect(passwordReads()).toHaveLength(0);
   });
 });
 // Keep the role, accessible-name and visibility checks while limiting their
@@ -379,6 +358,10 @@ async function select(label: string, option: string) {
       expect(input.getAttribute("aria-expanded")).toBe("false");
   });
 }
+async function openDiagnostic() {
+  fireEvent.click(namedButton(/connections.diagnostic$/));
+  return waitFor(() => namedButton("connections.downloadDiagnostic"));
+}
 async function expectBlocked(field: "endpoint" | "protocol") {
   const before = settingsReads();
   fireEvent.click(namedButton(/presets\.generate$/));
@@ -396,7 +379,7 @@ describe(
   () => {
     it("offers service setup only once the local proxy stops and leaves without sending the password", async () => {
       proxyRunning = true;
-      passwordReply = savedPassword;
+      passwordRead.mockImplementation(savedPassword);
       const mounted = mount();
       await ready();
       expect(screen.getByText("users.running")).toBeTruthy();
@@ -404,11 +387,23 @@ describe(
         screen.queryByRole("link", { name: "connections.openService" }),
       ).toBeNull();
       proxyRunning = false;
+      endpointRead.mockReturnValueOnce(
+        jsonResponse(endpointSettings(NODE, true)),
+      );
+      fireEvent.click(namedButton("users.refresh"));
+      await ready();
+      expect(screen.getByText("connections.stateChanged")).toBeTruthy();
+      expect(screen.queryByText("users.proxyNotStarted")).toBeNull();
+      expect(screen.queryByText("users.running")).toBeNull();
+      expect(
+        screen.queryByRole("link", { name: "connections.openService" }),
+      ).toBeNull();
+
       fireEvent.click(namedButton("users.refresh"));
       await ready();
       expect(screen.getByText("users.proxyNotStarted")).toBeTruthy();
       expect(passwordField().value).toBe(secret);
-      expect(passwordReads).toEqual([`/proxy/credentials/${POOL}/secret`]);
+      expect(passwordReads()).toEqual([`/proxy/credentials/${POOL}/secret`]);
       const action = screen.getByRole("link", {
         name: "connections.openService",
       });
@@ -460,14 +455,11 @@ describe(
       expect(clipboard).toHaveBeenCalledTimes(1);
     });
 
-    it("downloads only public diagnostic fields even from a password-bearing preview", async () => {
-      mount(secret);
+    it("downloads only public diagnostics and withdraws the preview on credential change", async () => {
+      const mounted = mount(secret);
       await ready();
       expect(passwordField().value).toBe(secret);
-      fireEvent.click(namedButton(/connections.diagnostic$/));
-      const download = await waitFor(() =>
-        namedButton("connections.downloadDiagnostic"),
-      );
+      const download = await openDiagnostic();
       expect(screen.getByText("connections.diagnosticMetadata")).toBeTruthy();
       const command = screen.getByLabelText(
         "connections.diagnosticCommand",
@@ -495,6 +487,17 @@ describe(
       expect(document.querySelector("a[download]")).toBeNull();
       expect(reads).toEqual(before);
       expect(clipboard).not.toHaveBeenCalled();
+
+      mounted.update({ credential: { ...credential, id: outside } });
+      expect(download.isConnected).toBe(false);
+      expect(
+        screen.queryByRole("button", {
+          name: "connections.downloadDiagnostic",
+        }),
+      ).toBeNull();
+      expect(passwordField().value).toBe("");
+      fireEvent.click(download);
+      expect(createObjectUrl).toHaveBeenCalledTimes(1);
     });
 
     it("expires only the diagnostic preview using a monotonic deadline without reading again", async () => {
@@ -528,32 +531,10 @@ describe(
       ).toHaveProperty("disabled", false);
     });
 
-    it("removes the old diagnostic preview when the credential changes", async () => {
-      const mounted = mount(secret);
-      await ready();
-      fireEvent.click(namedButton(/connections.diagnostic$/));
-      const old = await waitFor(() =>
-        namedButton("connections.downloadDiagnostic"),
-      );
-      mounted.update({ credential: { ...credential, id: outside } });
-      expect(old.isConnected).toBe(false);
-      expect(
-        screen.queryByRole("button", {
-          name: "connections.downloadDiagnostic",
-        }),
-      ).toBeNull();
-      expect(passwordField().value).toBe("");
-      fireEvent.click(old);
-      expect(createObjectUrl).not.toHaveBeenCalled();
-    });
-
     it("blocks exports for invalid credentials, parent reads and a session change before React renders", async () => {
       const mounted = mount(secret);
       await ready();
-      fireEvent.click(namedButton(/connections.diagnostic$/));
-      const diagnostic = await waitFor(() =>
-        namedButton("connections.downloadDiagnostic"),
-      );
+      const diagnostic = await openDiagnostic();
       const copy = namedButton("connections.copyAuthenticatedUrl");
       const download = namedButton("connections.downloadAuthenticatedUrl");
       const before = reads.slice();
@@ -575,9 +556,8 @@ describe(
       expect(reads).toEqual(before);
       mounted.update({ readBlocked: false });
       await ready();
-      fireEvent.click(namedButton(/connections.diagnostic$/));
       const actions = [
-        await waitFor(() => namedButton("connections.downloadDiagnostic")),
+        await openDiagnostic(),
         namedButton("connections.copyAuthenticatedUrl"),
         namedButton("connections.downloadAuthenticatedUrl"),
         namedButton("connections.copyExample"),
@@ -735,10 +715,12 @@ describe(
       publicAddress = "changed.example:9090";
       fireEvent.click(namedButton("users.refresh"));
       await screen.findByText("connections.endpointChanged");
-      expect((document.getElementById("host") as HTMLInputElement).value).toBe(
+      expect(screen.getByLabelText("presets.host")).toHaveProperty(
+        "value",
         "proxy.example",
       );
-      expect((document.getElementById("port") as HTMLInputElement).value).toBe(
+      expect(screen.getByLabelText("presets.port")).toHaveProperty(
+        "value",
         "8080",
       );
       expect(
@@ -803,20 +785,6 @@ describe(
       },
     );
 
-    it("does not report an atomic running state when policy and endpoint observations disagree", async () => {
-      endpointDelay = Promise.resolve(
-        jsonResponse(endpointSettings(NODE, true)),
-      );
-      mount();
-      await ready();
-      expect(screen.getByText("connections.stateChanged")).toBeTruthy();
-      expect(screen.queryByText("users.proxyNotStarted")).toBeNull();
-      expect(screen.queryByText("users.running")).toBeNull();
-      expect(
-        screen.queryByRole("link", { name: "connections.openService" }),
-      ).toBeNull();
-    });
-
     it("warns when browser storage rejects a preference but still generates a checked connection", async () => {
       vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
         throw new DOMException("Full", "QuotaExceededError");
@@ -832,7 +800,7 @@ describe(
         selector: "code",
       });
       expect(localStorage.length).toBe(0);
-      expect(passwordReads).toEqual([`/proxy/credentials/${POOL}/secret`]);
+      expect(passwordReads()).toEqual([`/proxy/credentials/${POOL}/secret`]);
       expect(
         namedButton("connections.downloadAuthenticatedUrl"),
       ).toHaveProperty("disabled", true);
@@ -885,11 +853,11 @@ describe(
 
     it("aborts pending observations and releases parent busy state on unmount, even when the transport responds late", async () => {
       const { promise, resolve: release } = Promise.withResolvers<Response>();
-      endpointDelay = promise;
+      endpointRead.mockReturnValueOnce(promise);
       const rendered = mount(secret);
-      await waitFor(() => expect(endpointSignal).not.toBeNull());
+      await waitFor(() => expect(endpointRead).toHaveBeenCalledOnce());
       rendered.unmount();
-      expect(endpointSignal!.aborted).toBe(true);
+      expect(endpointRead.mock.calls[0][1].aborted).toBe(true);
       release(jsonResponse({ ...settingsFixture(NODE), listeners: [] }));
       await Promise.resolve();
       expect(rendered.onBusy).toHaveBeenLastCalledWith(false);

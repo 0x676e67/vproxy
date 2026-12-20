@@ -16,15 +16,18 @@ import { useId } from "react";
 import { renderClient } from "@umijs/renderer-react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  credential,
+  LOCAL,
+  PEER,
   policyFixture,
   nodeFixture,
   targetFixture,
   jsonResponse,
   sessionFixture,
+  user as fixtureUser,
 } from "../../api/client.fixtures";
 import type { ProxyCredential, ProxyUser } from "../../api/proxy";
 import type { UserOperation } from "../../api/userOperations";
-import { LOCAL, PEER } from "../../api/endpointSettings.fixtures";
 import { ManagementProvider, useManagement } from "../../auth/context";
 import ManagementGate from "../../components/ManagementGate";
 import { useScopeNavigation } from "../../routing/ScopeNavigation";
@@ -49,32 +52,13 @@ vi.mock("../../hooks/useMessages", () => ({
   useMessages: () => ({ t: (key: string) => key, intl: { locale: "en-US" } }),
 }));
 
-const USER = "AgICAgICAgICAgICAgICAg";
+const USER = fixtureUser.id;
 const OTHER_USER = "BgYGBgYGBgYGBgYGBgYGBg";
-const CREDENTIAL = "AwMDAwMDAwMDAwMDAwMDAw";
 const remoteProxy = `/targets/${PEER}/proxy`;
 const changes = `${remoteProxy}/changes`;
-const user: ProxyUser = {
-  id: USER,
-  name: "Existing user",
-  active: true,
-  deleted: false,
-  protocols: ["http"],
-  concurrent_limit: 8,
-  revision: "9",
-};
-const credential: ProxyCredential = {
-  id: CREDENTIAL,
-  user_id: USER,
-  login: `vp2_${"03".repeat(16)}`,
-  syntax_version: 2,
-  active: true,
-  revoked: false,
-  verifier_revision: "1",
-};
+const user = { ...fixtureUser, name: "Existing user", revision: "9" };
 const target = () =>
   targetFixture({
-    node_id: PEER,
     name: "Remote fixture",
     origin: "https://child.example:9443",
     revision: targetRevision,
@@ -84,7 +68,6 @@ let revision: string;
 let targetRevision: string;
 let controllerNodeId: string | null;
 let users: ProxyUser[];
-let readFailure: boolean;
 let requests: {
   path: string;
   query: URLSearchParams;
@@ -92,7 +75,7 @@ let requests: {
   body: unknown;
   signal: AbortSignal | null;
 }[];
-let onWrite: () => Promise<Response>;
+let onWrite: () => Response | Promise<Response>;
 let onRead: (path: string) => Response | Promise<Response> | undefined;
 let onSearch: () => Response | Promise<Response>;
 
@@ -125,9 +108,8 @@ beforeEach(() => {
   targetRevision = "3";
   controllerNodeId = LOCAL;
   users = [user];
-  readFailure = false;
   requests = [];
-  onWrite = async () => {
+  onWrite = () => {
     throw new Error("Unexpected fixture mutation");
   };
   onRead = () => undefined;
@@ -158,8 +140,6 @@ beforeEach(() => {
           controller_available: true,
         });
       if (path === `/targets/${PEER}`) return jsonResponse(target());
-      if (readFailure && path.endsWith("/policy"))
-        return jsonResponse({ error: { code: "policy_busy" } }, 503);
       if (path === "/proxy/policy") return jsonResponse(policy());
       if (path === `${remoteProxy}/policy`) return jsonResponse(policy(true));
       if (path === "/proxy/users" || path === `${remoteProxy}/users`)
@@ -179,6 +159,9 @@ beforeEach(() => {
   );
 });
 
+const busy = () => jsonResponse({ error: { code: "policy_busy" } }, 503);
+const busyPolicy = (path: string) =>
+  path.endsWith("/policy") ? busy() : undefined;
 const requestsAt = (path: string) =>
   requests.filter((request) => request.path === path);
 const searchRequests = () =>
@@ -203,7 +186,7 @@ async function listingReady() {
 it("keeps writes disabled after local retries stop and recovers from transient busy on explicit read", async () => {
   onRead = (path) =>
     path === "/proxy/policy" && requestsAt(path).length <= 4
-      ? jsonResponse({ error: { code: "policy_busy" } }, 503)
+      ? busy()
       : undefined;
   mount();
   await screen.findByText("users.busy", {}, { timeout: 2500 });
@@ -616,9 +599,10 @@ describe("node-scoped user search", () => {
   );
 
   it("keeps the active node and unknown write locked through search and clear", async () => {
-    onWrite = async () => jsonResponse({}, 201);
+    onWrite = () => jsonResponse({}, 201);
     onSearch = () =>
       page([{ ...user, id: OTHER_USER, name: "Search fixture" }]);
+    await openList();
     await createUser();
     await screen.findByText("change.unknown");
     const cross = namedButton("users.crossOpen");
@@ -805,8 +789,7 @@ async function returnedFocus(source: HTMLElement, region: HTMLElement) {
     expect(focused === source || focused === region).toBe(true);
   });
 }
-async function createUser(remote = false) {
-  await openList(remote);
+async function createUser() {
   const create = namedButton("users.create");
   expect(create.disabled).toBe(false);
   fireEvent.click(create);
@@ -883,14 +866,12 @@ describe("safe next steps after user and credential mutations", () => {
     async (remote) => {
       const prefix = remote ? remoteProxy : "/proxy";
       const credentialReply = Promise.withResolvers<Response>();
-      onWrite = async () => {
-        if (mutations().length > 1) return credentialReply.promise;
-        revision = created.revision;
-        return savedUser(remote);
-      };
+      await openList(remote);
+      revision = created.revision;
+      onWrite = () => savedUser(remote);
       onRead = (path) =>
         path === `${prefix}/credentials` ? page([]) : undefined;
-      await createUser(remote);
+      await createUser();
       const drawer = await screen.findByRole("dialog", {
         name: "users.credentialsFor",
       });
@@ -917,6 +898,7 @@ describe("safe next steps after user and credential mutations", () => {
       const confirm = within(review).getByRole("button", {
         name: "users.createCredential",
       });
+      onWrite = () => credentialReply.promise;
       await act(async () => {
         fireEvent.click(confirm);
         fireEvent.click(confirm);
@@ -934,22 +916,33 @@ describe("safe next steps after user and credential mutations", () => {
         path: prefix + "/changes",
         body: remote ? { request } : request,
       });
+      await act(async () => {
+        credentialReply.resolve(
+          new Response("{", {
+            headers: { "Content-Type": "application/json" },
+          }),
+        );
+      });
+      await within(drawer).findByText("users.operationSecretMissing");
+      expect(namedButton("users.createCredentialAndConnect").disabled).toBe(
+        true,
+      );
+      expect(screen.queryByText("users.secretTitle")).toBeNull();
+      expect(mutations()).toHaveLength(2);
     },
   );
 
   it("retains a known save after a failed read and blocks stale credentials and changed authority", async () => {
-    onWrite = async () => {
-      readFailure = true;
-      revision = created.revision;
-      return savedUser();
-    };
-    onRead = (path) =>
-      path === `${remoteProxy}/credentials` ? page([], "9") : undefined;
-    await createUser(true);
+    await openList(true);
+    onWrite = () => savedUser();
+    onRead = busyPolicy;
+    await createUser();
     await screen.findByText("users.busy");
     expect(screen.getByText("change.saved")).toBeTruthy();
     expect(screen.queryByText("change.unknown")).toBeNull();
-    readFailure = false;
+    revision = created.revision;
+    onRead = (path) =>
+      path === `${remoteProxy}/credentials` ? page([], "9") : undefined;
     fireEvent.click(namedButton("users.readAgain"));
     await screen.findByText("users.deliveryCreated");
     expect(mutations().map(({ path }) => path)).toEqual([changes]);
@@ -969,49 +962,40 @@ describe("safe next steps after user and credential mutations", () => {
     expect(mutations()).toHaveLength(1);
   });
 
-  it("keeps remote reads available without a grant but denies writes", async () => {
+  it("recovers from an offline node with read-only access and never queues or repeats the write", async () => {
+    await openList(true);
+    onWrite = () => jsonResponse({ error: { code: "node_unavailable" } }, 502);
+    await createUser();
+    await screen.findByText("control.unavailable");
+    expect(screen.queryByText("change.unknown")).toBeNull();
     controllerNodeId = OTHER_USER;
-    mount(true);
-    await userRow();
+    fireEvent.click(namedButton("users.readLatest"));
+    await listingReady();
     expect(namedButton("users.create").disabled).toBe(true);
     const drawer = await openRowDialog("users.credentials");
     await within(drawer).findByText(credential.login);
     expect(namedButton("users.rotate").disabled).toBe(true);
-    expect(mutations()).toHaveLength(0);
-  });
-
-  it("reports an offline node without a receipt, queue or replay", async () => {
-    onWrite = async () =>
-      jsonResponse({ error: { code: "node_unavailable" } }, 502);
-    await createUser(true);
-    await screen.findByText("control.unavailable");
-    expect(screen.queryByText("change.unknown")).toBeNull();
-    fireEvent.click(namedButton("users.readLatest"));
-    await listingReady();
     expect(mutations().map(({ path }) => path)).toEqual([changes]);
     expect(requests.some(({ path }) => path.includes("command"))).toBe(false);
   });
 
   it("keeps a failed publication locked through a failed read and requires review even after a same-name match", async () => {
-    onWrite = async () => {
-      revision = created.revision;
-      users = [created];
-      readFailure = true;
-      return jsonResponse(
-        { error: { code: "policy_publication_failed" } },
-        503,
-      );
-    };
-    await createUser(true);
+    await openList(true);
+    onWrite = () =>
+      jsonResponse({ error: { code: "policy_publication_failed" } }, 503);
+    await createUser();
     await screen.findByText("change.unknown");
     expect(screen.getByText("users.create New fixture user")).toBeTruthy();
     expect(namedButton("users.create").disabled).toBe(true);
+    onRead = busyPolicy;
     fireEvent.click(namedButton("users.readLatest"));
     await screen.findByText("users.readFailedHint");
     expect(screen.getByText("change.unknown")).toBeTruthy();
     expect(namedButton("users.create").disabled).toBe(true);
     expect(screen.queryByText("users.reviewNewOperation")).toBeNull();
-    readFailure = false;
+    revision = created.revision;
+    users = [created];
+    onRead = () => undefined;
     fireEvent.click(namedButton("users.readAgain"));
     await userRow(OTHER_USER);
     expect(screen.getByText("change.unknown")).toBeTruthy();
@@ -1021,71 +1005,13 @@ describe("safe next steps after user and credential mutations", () => {
     expect(mutations().map(({ path }) => path)).toEqual([changes]);
   });
 
-  it("locks credential creation, rotation and state changes after losing a one-time result", async () => {
-    onWrite = async () => {
-      revision = "10";
-      return new Response("{", {
-        status: 200,
-        headers: { "Content-Type": "application/json" },
-      });
-    };
-    mount();
-    const drawer = await openRowDialog("users.credentials");
-    const confirmation = await openCredentialReview(
-      drawer,
-      "users.createCredential",
-    );
-    fireEvent.click(
-      within(confirmation).getByRole("button", {
-        name: "users.createCredential",
-      }),
-    );
-    const unknown = await screen.findByText("change.unknown");
-    expect(mutations()).toHaveLength(1);
-    const before = requests.length;
-    fireEvent.click(
-      namedButton(
-        "users.readLatest",
-        unknown.closest<HTMLElement>(".ant-alert")!,
-      ),
-    );
-    // Wait for the replacement drawer and its own list before testing the lock.
-    await waitFor(() => expect(drawer.isConnected).toBe(false));
-    const currentDrawer = await screen.findByRole("dialog", {
-      name: "users.credentialsFor",
-    });
-    await within(currentDrawer).findByText(credential.login);
-    expect(requests.slice(before).map(({ path }) => path)).toEqual([
-      "/proxy/policy",
-      "/proxy/users",
-      "/proxy/credentials",
-    ]);
-    expect(namedButton("users.readLatest", currentDrawer).disabled).toBe(false);
-    expect(
-      namedButton("users.refresh", currentDrawer).classList.contains(
-        "ant-btn-loading",
-      ),
-    ).toBe(false);
-    for (const name of [
-      "users.createCredential",
-      "users.rotate",
-      "users.disable",
-    ]) {
-      const button = namedButton(name, currentDrawer);
-      expect(button.disabled).toBe(true);
-      fireEvent.click(button);
-    }
-    expect(screen.queryByText("users.secretTitle")).toBeNull();
-    expect(screen.getAllByRole("dialog")).toHaveLength(1);
-    expect(mutations()).toHaveLength(1);
-  });
-
   it.each(["node", "session"])(
     "ignores a late mutation response after %s changes",
     async (change) => {
       const pending = Promise.withResolvers<Response>();
-      onWrite = async () => pending.promise;
-      await createUser(true);
+      await openList(true);
+      onWrite = () => pending.promise;
+      await createUser();
       await waitFor(() => expect(mutations()).toHaveLength(1));
       const signal = mutations()[0].signal;
       fireEvent.click(
@@ -1105,11 +1031,8 @@ describe("safe next steps after user and credential mutations", () => {
 
 describe("review the exact operation before dispatch", () => {
   it("confirms removing all routes and reloads authority after a lost reply without replaying", async () => {
-    onRead = (path) =>
-      path.endsWith("/routing")
-        ? jsonResponse({ error: { code: "policy_busy" } }, 503)
-        : undefined;
-    onWrite = async () =>
+    onRead = (path) => (path.endsWith("/routing") ? busy() : undefined);
+    onWrite = () =>
       jsonResponse({ error: { code: "node_change_unknown" } }, 502);
     mount(true);
     const drawer = await openRowDialog("resources.permission");
@@ -1180,11 +1103,23 @@ describe("review the exact operation before dispatch", () => {
     expect(mutations()).toHaveLength(0);
   });
 
-  it("identifies the remote credential and reports a missing password when rotation is unconfirmed", async () => {
-    onWrite = async () =>
+  it("reviews the selected credential and keeps writes locked after an unconfirmed rotation and refresh", async () => {
+    const path = `${remoteProxy}/credentials`;
+    const first = {
+      ...credential,
+      id: "A".repeat(22),
+      login: `vp2_${"00".repeat(16)}`,
+    };
+    onRead = (url) => (url === path ? page([first], "9", first.id) : undefined);
+    onWrite = () =>
       jsonResponse({ error: { code: "node_change_unknown" } }, 502);
     mount(true);
     const drawer = await openRowDialog("users.credentials");
+    await within(drawer).findByText(first.login);
+    onRead = () => undefined;
+    fireEvent.click(namedButton("users.next", drawer));
+    await within(drawer).findByText(credential.login);
+    expect(requestsAt(path).at(-1)?.query.get("after")).toBe(first.id);
     const dialog = await openCredentialReview(drawer, "users.rotate");
     const node = reviewField(dialog, "users.reviewNode");
     expect(node.getByText("Remote fixture")).toBeTruthy();
@@ -1194,7 +1129,7 @@ describe("review the exact operation before dispatch", () => {
     expect(parent.getByText(USER)).toBeTruthy();
     const identity = reviewField(dialog, "users.reviewCredential");
     expect(identity.getByText(credential.login)).toBeTruthy();
-    expect(identity.getByText(CREDENTIAL)).toBeTruthy();
+    expect(identity.getByText(credential.id)).toBeTruthy();
     expect(within(dialog).getByText("users.rotateHint")).toBeTruthy();
     expect(within(dialog).queryByText("users.secretTitle")).toBeNull();
     expect(dialog.querySelector('input[type="password"]')).toBeNull();
@@ -1202,9 +1137,37 @@ describe("review the exact operation before dispatch", () => {
     fireEvent.click(
       within(dialog).getByRole("button", { name: "users.rotate" }),
     );
-    await screen.findByText("change.unknown");
+    await within(drawer).findByText("change.unknown");
     expect(screen.getByText("users.operationSecretMissing")).toBeTruthy();
     expect(screen.queryByText("users.secretTitle")).toBeNull();
+    const before = requests.length;
+    revision = "10";
+    fireEvent.click(namedButton("users.readLatest", drawer));
+    await waitFor(() => expect(drawer.isConnected).toBe(false));
+    const refreshed = await screen.findByRole("dialog", {
+      name: "users.credentialsFor",
+    });
+    await within(refreshed).findByText(credential.login);
+    expect(requestsAt(path).at(-1)?.query.has("after")).toBe(false);
+    expect(requests.slice(before).map(({ path }) => path)).toEqual([
+      "/node",
+      `/targets/${PEER}`,
+      `${remoteProxy}/policy`,
+      `${remoteProxy}/users`,
+      `${remoteProxy}/credentials`,
+    ]);
+    expect(namedButton("users.readLatest", refreshed).disabled).toBe(false);
+    for (const name of [
+      "users.createCredential",
+      "users.rotate",
+      "users.disable",
+    ]) {
+      const button = namedButton(name, refreshed);
+      expect(button.disabled).toBe(true);
+      fireEvent.click(button);
+    }
+    expect(screen.queryByText("users.secretTitle")).toBeNull();
+    expect(screen.getAllByRole("dialog")).toHaveLength(1);
     expect(mutations().map(({ path }) => path)).toEqual([changes]);
   });
 
@@ -1216,7 +1179,7 @@ describe("review the exact operation before dispatch", () => {
     });
     const dialog = await openCredentialReview(drawer, "users.revoke");
     expect(
-      reviewField(dialog, "users.reviewCredential").getByText(CREDENTIAL),
+      reviewField(dialog, "users.reviewCredential").getByText(credential.id),
     ).toBeTruthy();
     expect(
       reviewField(dialog, "users.reviewUser").getByText(USER),

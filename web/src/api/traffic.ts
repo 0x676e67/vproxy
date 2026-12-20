@@ -26,7 +26,6 @@ export type CheckpointStage = NonNullable<
   TrafficTotals["checkpoint_failure_stage"]
 >;
 export type BucketTotal = Schema<"TrafficBucketTotal">;
-export type TrafficBucket = Schema<"TrafficBucket">;
 export type TrafficHistory = Schema<"TrafficBuckets">;
 type RemoteTraffic = ReadResult<
   "/targets/{id}/proxy/traffic" | "/targets/{id}/proxy/traffic/buckets"
@@ -64,14 +63,16 @@ export function trafficTotals(
   scope: TrafficScope,
   selected?: TrafficProtocol,
 ): TrafficTotals {
-  const expected = selected ? [selected] : trafficProtocols;
+  // The wire schema fixes the order of a full set. A single row must match the filter.
+  const { items } = totals;
   const idle = totals.active_run_id === null;
   if (
     !sameScope(totals.scope, scope) ||
-    totals.items.length !== expected.length ||
-    totals.items.some(
-      (item, index) =>
-        item.protocol !== expected[index] ||
+    (selected === undefined
+      ? items.length !== trafficProtocols.length
+      : items.length !== 1 || items[0].protocol !== selected) ||
+    items.some(
+      (item) =>
         (item.live_upload_bytes === null) !== idle ||
         (item.live_download_bytes === null) !== idle ||
         (item.live_saturated === null) !== idle,

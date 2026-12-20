@@ -1,6 +1,6 @@
 import { ManagementClient, type NodeView, type SessionView } from "./client";
 import type { Target } from "./targets";
-import type { PolicyStatus } from "./proxy";
+import type { PolicyStatus, ProxyCredential, ProxyUser } from "./proxy";
 
 /** Test-only JSON transport fixtures; production entry points do not import this module. */
 export const sessionFixture = (username = "operator"): SessionView => ({
@@ -56,6 +56,25 @@ export function policyFixture(
 export const LOCAL = "AAECAwQFBgcICQoLDA0ODw";
 export const PEER = "EBESExQVFhcYGRobHB0eHw";
 export const JOB = "ICEiIyQlJicoKSorLC0uLw";
+export const user: ProxyUser = {
+  id: "AQEBAQEBAQEBAQEBAQEBAQ",
+  name: "用户 + / %_",
+  active: true,
+  deleted: false,
+  protocols: ["http"],
+  concurrent_limit: 8,
+  revision: "1",
+};
+export const credential: ProxyCredential = {
+  id: "AgICAgICAgICAgICAgICAg",
+  user_id: user.id,
+  login: `vp2_${"02".repeat(16)}`,
+  syntax_version: 2,
+  active: true,
+  revoked: false,
+  verifier_revision: "1",
+};
+
 export const targetFixture = (fields: Partial<Target> = {}): Target => ({
   node_id: PEER,
   name: "Child",

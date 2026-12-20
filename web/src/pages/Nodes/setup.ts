@@ -90,12 +90,9 @@ export function setupCommands(controllerId: string, childId?: string) {
   };
 }
 
-function sameDestination(current: Target, expected: Target): void {
-  if (
-    current.node_id !== expected.node_id ||
-    current.origin !== expected.origin ||
-    current.revision !== expected.revision
-  )
+function sameDestination(current: Target, { origin, revision }: Target): void {
+  // ManagementClient.target already binds the response to the requested ID.
+  if (current.origin !== origin || current.revision !== revision)
     throw new SetupIssue("setup.changed");
   if (!targetEligible(current)) throw new SetupIssue("setup.inactive");
 }
@@ -109,19 +106,16 @@ export async function verifySetup(
 ): Promise<PolicyStatus> {
   if (!canonicalId(controllerId) || expected.node_id === controllerId)
     throw new ApiError("format");
-  const active = () => {
-    if (signal.aborted) throw new DOMException("Aborted", "AbortError");
-  };
-  active();
+  signal.throwIfAborted();
   const before = await client.target(expected.node_id, signal);
-  active();
+  signal.throwIfAborted();
   sameDestination(before, expected);
   const policy = await client.policy(expected.node_id, signal);
-  active();
+  signal.throwIfAborted();
   if (policy.controller_node_id !== controllerId)
     throw new SetupIssue("setup.ownerMismatch");
   const after = await client.target(expected.node_id, signal);
-  active();
+  signal.throwIfAborted();
   sameDestination(after, expected);
   return policy;
 }

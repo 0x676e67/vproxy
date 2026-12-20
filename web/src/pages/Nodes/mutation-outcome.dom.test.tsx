@@ -19,7 +19,6 @@ import {
 import { ConfigProvider } from "antd";
 import { createMemoryRouter, RouterProvider } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { Owner, Target } from "../../api/targets";
 import { ManagementProvider, useManagement } from "../../auth/context";
 import ManagementGate from "../../components/ManagementGate";
 import { drainFixture } from "../../api/runtime.fixtures";
@@ -42,19 +41,18 @@ const CHILD = "AQEBAQEBAQEBAQEBAQEBAQ";
 const OTHER_CHILD = "AgICAgICAgICAgICAgICAg";
 const CHANGED_ORIGIN = "https://changed.example:9443";
 const NEXT_ORIGIN = "https://next.example:9443";
-const target = (): Target =>
-  targetFixture({
-    node_id: CHILD,
-    name: "Remote fixture",
-    origin: "https://child.example:9443",
-    revision: "3",
-  });
+const target = targetFixture({
+  node_id: CHILD,
+  name: "Remote fixture",
+  origin: "https://child.example:9443",
+  revision: "3",
+});
+const changed = { ...target, origin: CHANGED_ORIGIN, revision: "4" };
+const directory = (item = target, next_cursor: string | null = null) =>
+  jsonResponse({ items: [item], next_cursor, controller_available: true });
 type RequestRecord = { path: string; method: string; body: unknown };
 let requests: RequestRecord[];
 let unexpected: string[];
-let saved: Target;
-let controllerAvailable: boolean;
-let currentOwner: Owner;
 let onRead: (
   path: string,
   signal: AbortSignal | null,
@@ -76,11 +74,6 @@ const originalEdit = {
     server_ip: null,
   },
 };
-const changed = (): Target => ({
-  ...target(),
-  origin: CHANGED_ORIGIN,
-  revision: "4",
-});
 const lostReply = () =>
   new Response("{", { headers: { "Content-Type": "application/json" } });
 const readsAt = (path: string) =>
@@ -94,17 +87,8 @@ const targetReview = [
 beforeEach(() => {
   requests = [];
   unexpected = [];
-  saved = target();
-  controllerAvailable = true;
-  currentOwner = {
-    controller_node_id: null,
-    epoch: "1",
-  };
   onRead = () => undefined;
-  onWrite = () => {
-    saved = changed();
-    return lostReply();
-  };
+  onWrite = lostReply;
   lastWriteSignal = null;
   targetQueries = [];
   vi.stubGlobal("__VPROXY_DEMO__", false);
@@ -125,20 +109,9 @@ beforeEach(() => {
         if (path === "/auth/session") return jsonResponse(sessionFixture());
         if (path === "/node") return jsonResponse(nodeFixture(LOCAL));
         if (path === "/proxy/policy")
-          return jsonResponse(
-            policyFixture(LOCAL, {
-              saved_revision: "9",
-              controller_node_id: currentOwner.controller_node_id,
-              controller_epoch: currentOwner.epoch,
-            }),
-          );
-        if (path === "/targets")
-          return jsonResponse({
-            items: [saved],
-            next_cursor: null,
-            controller_available: controllerAvailable,
-          });
-        if (path === targetPath) return jsonResponse(saved);
+          return jsonResponse(policyFixture(LOCAL, { saved_revision: "9" }));
+        if (path === "/targets") return directory();
+        if (path === targetPath) return jsonResponse(target);
       } else {
         lastWriteSignal = init?.signal ?? null;
         return onWrite();
@@ -223,14 +196,14 @@ async function openDetails() {
 function dialog(caption: string) {
   return screen.findByLabelText(caption, { selector: '[role="dialog"]' });
 }
-async function edit(origin = CHANGED_ORIGIN) {
+async function edit(origin = CHANGED_ORIGIN, previous = target) {
   const card = await openDetails();
   fireEvent.click(button("control.editTarget", card));
   const form = await dialog("control.editTarget");
   const field = within(form).getByLabelText(
     "control.origin",
   ) as HTMLInputElement;
-  expect(field.value).toBe(saved.origin);
+  expect(field.value).toBe(previous.origin);
   fireEvent.change(field, { target: { value: origin } });
   const submit = button("users.save", form);
   await act(async () => fireEvent.click(submit));
@@ -283,8 +256,14 @@ describe("control verification from a registered node", () => {
   ] as const)(
     "blocks verification for %j with outbound TLS %s",
     async (patch, available) => {
-      saved = { ...saved, ...patch };
-      controllerAvailable = available;
+      onRead = (path) =>
+        path === "/targets"
+          ? jsonResponse({
+              items: [{ ...target, ...patch }],
+              next_cursor: null,
+              controller_available: available,
+            })
+          : undefined;
       mount();
       const guide = await openGuide();
       expect(
@@ -307,18 +286,28 @@ describe("control verification from a registered node", () => {
     const verify = button("setup.verifyAction", guide);
     expect(readsAt(policyPath)).toHaveLength(0);
     expect(screen.queryByText("setup.verified")).toBeNull();
+    const before = requests.length;
     fireEvent.click(verify);
     await screen.findByText("setup.verified");
+    expect(requests.slice(before).map(({ path }) => path)).toEqual([
+      targetPath,
+      policyPath,
+      targetPath,
+    ]);
     expect(within(guide).getByText("users.apiOnly")).toBeTruthy();
     expect(
       within(guide)
         .getByRole("link", { name: "control.manageUsers" })
         .getAttribute("href"),
     ).toBe(`/users?target=${CHILD}`);
+    await waitFor(() =>
+      expect(verify.classList).not.toContain("ant-btn-loading"),
+    );
     onRead = (path) => {
-      if (path !== policyPath) return;
-      saved = changed();
-      return jsonResponse(policy);
+      if (path === policyPath) return jsonResponse(policy);
+      if (path === targetPath && readsAt(path).length === 4)
+        return jsonResponse({ ...target, revision: changed.revision });
+      return undefined;
     };
     await act(async () => fireEvent.click(button("setup.verifyAction", guide)));
     expect(readsAt(policyPath)).toHaveLength(2);
@@ -384,20 +373,17 @@ describe("control verification from a registered node", () => {
 
 describe("node mutations with an unavailable first result", () => {
   it("searches the registry on submit, resets pagination, retains filters and only performs reads", async () => {
-    const found = { ...target(), node_id: OTHER_CHILD, name: "Elsewhere node" };
-    onRead = (path) => {
-      if (path !== "/targets") return;
-      const query = targetQueries.at(-1)!;
-      return jsonResponse({
-        items: query.has("after") ? [] : query.get("q") ? [found] : [saved],
-        next_cursor: query.get("after")
-          ? null
-          : query.get("q")
-            ? OTHER_CHILD
-            : CHILD,
-        controller_available: true,
-      });
-    };
+    const found = { ...target, node_id: OTHER_CHILD, name: "Elsewhere node" };
+    const empty = { items: [], next_cursor: null, controller_available: true };
+    const lists = [
+      directory(target, CHILD),
+      jsonResponse(empty),
+      directory(found, OTHER_CHILD),
+      jsonResponse(empty),
+      directory(found),
+      directory(),
+    ];
+    onRead = (path) => (path === "/targets" ? lists.shift() : undefined);
     mount();
     await ready();
     fireEvent.click(button("users.next"));
@@ -455,23 +441,18 @@ describe("node mutations with an unavailable first result", () => {
     );
     changes.runtimeAccepted(token!);
     changes.release(token!);
-    saved = { ...saved, state: "retired" };
-    onRead = (path) => {
-      if (path !== "/targets") return;
-      const query = targetQueries.at(-1)!;
-      return jsonResponse({
-        items:
-          query.get("q") === CHILD && query.get("include_retired") === "true"
-            ? [saved]
-            : [],
+    const active = { ...target, revision: "4" };
+    const lists = [
+      jsonResponse({
+        items: [],
         next_cursor: null,
         controller_available: true,
-      });
-    };
-    onWrite = () => {
-      saved = { ...saved, state: "active", revision: "4" };
-      return jsonResponse(saved);
-    };
+      }),
+      directory({ ...target, state: "retired" }),
+      directory(active),
+    ];
+    onRead = (path) => (path === "/targets" ? lists.shift() : undefined);
+    onWrite = () => jsonResponse(active);
 
     mount();
     const locate = await screen.findByRole("button", {
@@ -480,6 +461,8 @@ describe("node mutations with an unavailable first result", () => {
     expect(screen.queryByText("Remote fixture")).toBeNull();
     fireEvent.click(locate);
     const card = await openDetails();
+    expect(targetQueries.at(-1)?.get("q")).toBe(CHILD);
+    expect(targetQueries.at(-1)?.get("include_retired")).toBe("true");
     expect(within(card).getByText("runtime.lookup")).toBeTruthy();
     fireEvent.click(button("control.reactivate", card));
     const confirmation = await dialog("control.reactivate");
@@ -498,10 +481,6 @@ describe("node mutations with an unavailable first result", () => {
   });
 
   it("does not redispatch an uncertain pause from its original confirmation", async () => {
-    onWrite = () => {
-      saved = { ...target(), revision: "4", state: "paused" };
-      return lostReply();
-    };
     mount();
     const card = await openDetails();
     fireEvent.click(button("control.pause", card));
@@ -597,6 +576,7 @@ describe("node mutations with an unavailable first result", () => {
   it("does not dispatch a stale editor when authentication changes during journal admission", async () => {
     mount();
     await ready();
+    const persisted = vi.spyOn(Storage.prototype, "setItem");
     const lockRequests = vi.spyOn(navigator.locks, "request");
     const entered = Promise.withResolvers<void>();
     const held = Promise.withResolvers<void>();
@@ -629,17 +609,20 @@ describe("node mutations with an unavailable first result", () => {
     await waitFor(() =>
       expect(screen.queryByText("control.changePending")).toBeNull(),
     );
+    await ready();
+    expect(screen.queryByText("control.changeStorageBlocked")).toBeNull();
     expect(mutations()).toEqual([]);
+    expect(persisted).not.toHaveBeenCalled();
     expect(window.localStorage.length).toBe(0);
   });
 
   it("requires an exact target and owner read before acknowledgement, then uses a fresh editor and revision", async () => {
     onWrite = () => {
-      saved = changed();
       throw new TypeError("Network unavailable after dispatch");
     };
     mount();
     await unknownEdit();
+    onRead = (path) => (path === "/targets" ? directory(changed) : undefined);
     const before = readsAt("/targets").length;
     fireEvent.click(button("nodes.refresh"));
     await waitFor(() => expect(readsAt("/targets")).toHaveLength(before + 1));
@@ -661,7 +644,7 @@ describe("node mutations with an unavailable first result", () => {
       expect(button("control.continueChange").disabled).toBe(true);
       expect(mutations()).toHaveLength(1);
     } finally {
-      await act(async () => exact.resolve(jsonResponse(saved)));
+      await act(async () => exact.resolve(jsonResponse(changed)));
     }
     await ready();
     expect(
@@ -672,12 +655,10 @@ describe("node mutations with an unavailable first result", () => {
     expect(mutations()).toHaveLength(1);
     expect(screen.queryByText("control.readChangeState")).toBeNull();
 
-    onRead = () => undefined;
-    onWrite = () => {
-      saved = { ...saved, origin: NEXT_ORIGIN, revision: "5" };
-      return jsonResponse(saved);
-    };
-    await edit(NEXT_ORIGIN);
+    const next = { ...target, origin: NEXT_ORIGIN, revision: "5" };
+    onRead = (path) => (path === "/targets" ? directory(next) : undefined);
+    onWrite = () => jsonResponse(next);
+    await edit(NEXT_ORIGIN, changed);
     await waitFor(() => expect(mutations()).toHaveLength(2));
     await ready();
     expect(mutations()[1]).toEqual({
@@ -695,10 +676,6 @@ describe("node mutations with an unavailable first result", () => {
 
   it("retains an unknown owner grant and reviews the owner without another grant", async () => {
     onWrite = () => {
-      currentOwner = {
-        controller_node_id: OTHER_CHILD,
-        epoch: "2",
-      };
       throw new TypeError("Synthetic owner reply unavailable after dispatch");
     };
     mount();
@@ -725,7 +702,14 @@ describe("node mutations with an unavailable first result", () => {
     ]);
     await closeEditor(form);
     expect(button("control.continueChange").disabled).toBe(true);
+    const delegated = policyFixture(LOCAL, {
+      controller_node_id: OTHER_CHILD,
+      controller_epoch: "2",
+    });
+    onRead = (path) =>
+      path === "/proxy/policy" ? jsonResponse(delegated) : undefined;
     const reads = await review();
+    expect(screen.getByText("control.locallyManaged")).toBeTruthy();
     expect(reads.map(({ path, method }) => [method, path])).toEqual([
       ["GET", "/node"],
       ["GET", "/proxy/policy"],
@@ -785,10 +769,7 @@ describe("node mutations with an unavailable first result", () => {
     "retains an admitted write as unknown after %s cancellation and ignores its late success",
     async (boundary) => {
       const late = Promise.withResolvers<Response>();
-      onWrite = () => {
-        saved = changed();
-        return late.promise;
-      };
+      onWrite = () => late.promise;
       const view = mount();
       const first = await edit();
       await screen.findByText("control.changePending");
@@ -810,7 +791,7 @@ describe("node mutations with an unavailable first result", () => {
       } finally {
         // Even a failed assertion releases the synthetic transport before the
         // session/provider fixture is cleaned up. It deliberately ignores abort.
-        await act(async () => late.resolve(jsonResponse(saved)));
+        await act(async () => late.resolve(jsonResponse(changed)));
       }
       expect(
         screen.queryAllByText("users.mutationUncertain").length,

@@ -1,3 +1,4 @@
+import { isRecord } from "../api/contract";
 import { ApiError, changeUnknown } from "../api/error";
 import { canonicalId, canonicalRevision, shape } from "../api/proxy";
 import { drainRequest, type DrainRequest } from "../api/runtime";
@@ -14,6 +15,15 @@ export type Scope = Readonly<{
   nodeId: string;
 }>;
 
+const targetActions = [
+  "configure",
+  "register",
+  "pause",
+  "resume",
+  "reactivate",
+  "retire",
+] as const;
+
 export type Intent = Readonly<
   | { kind: "proxy-service"; operation: Readonly<ServiceOperation> }
   | {
@@ -24,8 +34,7 @@ export type Intent = Readonly<
     }
   | {
       kind: "target";
-      action:
-        "configure" | "register" | "pause" | "resume" | "reactivate" | "retire";
+      action: (typeof targetActions)[number];
       targetId: string;
       expectedRevision: string | null;
     }
@@ -81,21 +90,12 @@ function copyIntent(intent: Intent): Intent {
       targetRevision: intent.targetRevision,
       request: Object.freeze(drainRequest(intent.request)),
     });
-  return Object.freeze(
-    intent.kind === "target"
-      ? {
-          kind: intent.kind,
-          action: intent.action,
-          targetId: intent.targetId,
-          expectedRevision: intent.expectedRevision,
-        }
-      : {
-          kind: intent.kind,
-          action: intent.action,
-          controllerId: intent.controllerId,
-          expectedEpoch: intent.expectedEpoch,
-        },
-  );
+  if (intent.kind === "target") {
+    const { kind, action, targetId, expectedRevision } = intent;
+    return Object.freeze({ kind, action, targetId, expectedRevision });
+  }
+  const { kind, action, controllerId, expectedEpoch } = intent;
+  return Object.freeze({ kind, action, controllerId, expectedEpoch });
 }
 
 /** Browser data is a reminder, not authority. Reject unknown fields rather
@@ -106,101 +106,61 @@ const codec: JournalCodec<Note> = {
     try {
       shape(value, ["scope", "intent"]);
       shape(value.scope, ["administratorId", "nodeId"]);
+      const { administratorId, nodeId } = value.scope;
+      const { intent } = value;
       if (
-        !canonicalId(value.scope.administratorId) ||
-        !canonicalId(value.scope.nodeId)
+        !canonicalId(administratorId) ||
+        !canonicalId(nodeId) ||
+        !isRecord(intent)
       )
         return null;
-      const intent = value.intent;
-      if (typeof intent !== "object" || intent === null) return null;
-      let decoded: NodeChange["intent"];
-      if ("kind" in intent && intent.kind === "proxy-service") {
-        shape(value.intent, ["kind", "operation"]);
-        const operation = serviceOperation(value.intent.operation);
-        if (operation.expected_node_id !== value.scope.nodeId) return null;
-        decoded = Object.freeze({
-          kind: "proxy-service",
-          operation: Object.freeze(operation),
-        });
-      } else if ("kind" in intent && intent.kind === "runtime-drain") {
-        shape(value.intent, ["kind", "targetId", "targetRevision", "request"]);
-        const runtime = value.intent;
-        const request = drainRequest(runtime.request);
-        if (
-          runtime.targetId === null
-            ? runtime.targetRevision !== null ||
-              request.expected_node_id !== value.scope.nodeId
-            : !canonicalId(runtime.targetId) ||
-              !canonicalRevision(runtime.targetRevision) ||
-              runtime.targetId !== request.expected_node_id
+      const { kind } = intent;
+      let decoded: Intent;
+      if (kind === "proxy-service") {
+        shape(intent, ["kind", "operation"]);
+        const operation = serviceOperation(intent.operation);
+        if (operation.expected_node_id !== nodeId) return null;
+        decoded = { kind, operation: Object.freeze(operation) };
+      } else if (kind === "runtime-drain") {
+        shape(intent, ["kind", "targetId", "targetRevision", "request"]);
+        const { targetId, targetRevision } = intent;
+        const request = drainRequest(intent.request);
+        if (targetId === null) {
+          if (targetRevision !== null || request.expected_node_id !== nodeId)
+            return null;
+        } else if (
+          !canonicalId(targetId) ||
+          !canonicalRevision(targetRevision) ||
+          targetId !== request.expected_node_id
         )
           return null;
-        decoded = Object.freeze({
-          kind: "runtime-drain",
-          targetId: runtime.targetId as string | null,
-          targetRevision: runtime.targetRevision as string | null,
+        decoded = {
+          kind,
+          targetId,
+          targetRevision,
           request: Object.freeze(request),
-        });
-      } else if ("kind" in intent && intent.kind === "target") {
-        shape(value.intent, ["kind", "action", "targetId", "expectedRevision"]);
-        const target = value.intent;
-        const action = target.action;
-        if (
-          !canonicalId(target.targetId) ||
-          (action !== "configure" &&
-            action !== "register" &&
-            action !== "pause" &&
-            action !== "resume" &&
-            action !== "reactivate" &&
-            action !== "retire")
-        )
-          return null;
-        let expectedRevision: string | null;
+        };
+      } else if (kind === "target") {
+        shape(intent, ["kind", "action", "targetId", "expectedRevision"]);
+        const action = targetActions.find((name) => name === intent.action);
+        const { targetId, expectedRevision } = intent;
+        if (!action || !canonicalId(targetId)) return null;
         if (action === "register") {
-          if (target.expectedRevision !== null) return null;
-          expectedRevision = null;
-        } else {
-          if (!canonicalRevision(target.expectedRevision)) return null;
-          expectedRevision = target.expectedRevision;
-        }
-        decoded = Object.freeze({
-          kind: "target",
-          action,
-          targetId: target.targetId,
-          expectedRevision,
-        });
-      } else {
-        shape(value.intent, [
-          "kind",
-          "action",
-          "controllerId",
-          "expectedEpoch",
-        ]);
-        const owner = value.intent;
-        if (owner.kind !== "owner" || !canonicalRevision(owner.expectedEpoch))
-          return null;
-        if (owner.action === "grant" && canonicalId(owner.controllerId)) {
-          decoded = Object.freeze({
-            kind: "owner",
-            action: "grant",
-            controllerId: owner.controllerId,
-            expectedEpoch: owner.expectedEpoch,
-          });
-        } else if (owner.action === "takeover" && owner.controllerId === null) {
-          decoded = Object.freeze({
-            kind: "owner",
-            action: "takeover",
-            controllerId: null,
-            expectedEpoch: owner.expectedEpoch,
-          });
-        } else return null;
-      }
+          if (expectedRevision !== null) return null;
+        } else if (!canonicalRevision(expectedRevision)) return null;
+        decoded = { kind, action, targetId, expectedRevision };
+      } else if (kind === "owner") {
+        shape(intent, ["kind", "action", "controllerId", "expectedEpoch"]);
+        const { action, controllerId, expectedEpoch } = intent;
+        if (!canonicalRevision(expectedEpoch)) return null;
+        if (action === "grant") {
+          if (!canonicalId(controllerId)) return null;
+        } else if (action !== "takeover" || controllerId !== null) return null;
+        decoded = { kind, action, controllerId, expectedEpoch };
+      } else return null;
       return Object.freeze({
-        scope: Object.freeze({
-          administratorId: value.scope.administratorId,
-          nodeId: value.scope.nodeId,
-        }),
-        intent: decoded,
+        scope: Object.freeze({ administratorId, nodeId }),
+        intent: Object.freeze(decoded),
       });
     } catch {
       return null;

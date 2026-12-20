@@ -24,7 +24,7 @@ import type {
   AlertEventPage,
   AlertEpisode,
 } from "../../api/alertEvents";
-import { apiError, ApiError, type ManagementClient } from "../../api/client";
+import { apiError, type ApiError } from "../../api/client";
 import { schemas } from "../../api/contract";
 import { canonicalRevision } from "../../api/proxy";
 import { errorMessage } from "../../api/messages";
@@ -49,23 +49,17 @@ export default function EventHistory({
     () => ({ epoch, session, origin, initialEvent }),
     [epoch, session, origin, initialEvent],
   );
-  type MissingRead = {
-    binding: typeof binding;
-    serial: number;
-    nodeId: string;
-    episodeId: string;
-    reviewToken: object;
-  };
+  type MissingRead = { review: AckReview };
   const latest = useRef(binding);
   latest.current = binding;
-  const mounted = useRef(false),
-    pending = useRef<AbortController | null>(null),
-    serial = useRef(0);
+  const mounted = useRef(false);
+  const pending = useRef<AbortController | null>(null);
   const local = useRef<{ epoch: number; node: string } | null>(null);
-  const missingReadRef = useRef<MissingRead | null>(null);
+  const missingRead = useRef<MissingRead | null>(null);
   const [view, setView] = useState<{
     binding: typeof binding;
     node: string | null;
+    missing: MissingRead | null;
     page: AlertEventPage | null;
     event: AlertEvent | null;
     episode: AlertEpisode | null;
@@ -77,11 +71,7 @@ export default function EventHistory({
   const [writeBinding, setWriteBinding] = useState<typeof binding | null>(null),
     [idInput, setIdInput] = useState(initialEvent ?? ""),
     [invalid, setInvalid] = useState(false),
-    [missingRead, setMissingRead] = useState<MissingRead | null>(null),
-    [finishMissing, setFinishMissing] = useState<{
-      proof: MissingRead;
-      review: AckReview;
-    } | null>(null);
+    [finishMissing, setFinishMissing] = useState<MissingRead | null>(null);
   const writing = writeBinding === binding;
   const current = view?.binding === binding ? view : null;
   const reviews = controller.alertAcknowledgements;
@@ -96,186 +86,111 @@ export default function EventHistory({
     latest.current === binding &&
     controller.generation() === epoch &&
     controller.snapshot().session === session;
-  const validMissing = (proof: MissingRead, review: AckReview) =>
+  const validMissing = (proof: MissingRead) =>
     belongs() &&
-    !!session &&
-    missingReadRef.current === proof &&
-    proof.binding === binding &&
-    proof.serial === serial.current &&
-    local.current?.epoch === epoch &&
-    local.current.node === proof.nodeId &&
-    review.intent.nodeId === proof.nodeId &&
-    review.intent.episodeId === proof.episodeId &&
-    review.intent.administratorId === session.administrator.id &&
-    review.token === proof.reviewToken &&
-    reviews.find(review.intent)?.token === review.token &&
-    review.phase === "unknown";
-  type ReadResult = {
-    page?: AlertEventPage;
-    event?: AlertEvent;
-    episode?: AlertEpisode;
-  };
-  const read = async (
-    work: (
-      client: ManagementClient,
-      node: string,
-      signal: AbortSignal,
-    ) => Promise<ReadResult>,
-    path?: (string | undefined)[],
-    requestedEpisode?: string,
-  ) => {
+    current?.missing === proof &&
+    missingRead.current === proof &&
+    reviews.find(proof.review.intent) === proof.review;
+
+  type Query =
+    | { path: (string | undefined)[] }
+    | { sequence: string }
+    | { episodeId: string };
+  const read = async (query: Query) => {
     if (!session || readBlocked || pending.current || !belongs()) return;
-    const request = new AbortController(),
-      number = ++serial.current;
+    const request = new AbortController();
     pending.current = request;
-    missingReadRef.current = null;
-    setMissingRead(null);
+    missingRead.current = null;
     setFinishMissing(null);
-    const valid = () =>
-      belongs() && !request.signal.aborted && serial.current === number;
-    const original = { review: null as AckReview | null };
-    setView((previous) => ({
+    const valid = () => belongs() && pending.current === request;
+    const start = {
       binding,
       node: local.current?.epoch === epoch ? local.current.node : null,
-      page: previous?.binding === binding ? previous.page : null,
-      event: previous?.binding === binding ? previous.event : null,
-      episode: previous?.binding === binding ? previous.episode : null,
+      page: current?.page ?? null,
+      event: current?.event ?? null,
+      episode: current?.episode ?? null,
+      path: "path" in query ? query.path : (current?.path ?? [undefined]),
+      missing: null,
       fresh: false,
-      path:
-        path ?? (previous?.binding === binding ? previous.path : [undefined]),
       loading: true,
       error: null,
-    }));
+    };
+    setView(start);
+    // Only the original episode's own typed 404 can end an unknown review.
+    const original =
+      "episodeId" in query && start.node
+        ? reviews.find({
+            administratorId: session.administrator.id,
+            nodeId: start.node,
+            episodeId: query.episodeId,
+          })
+        : null;
     try {
-      const { node, result } = await controller.resource(
+      const result = await controller.resource(
         session,
         async (client, _csrf, signal) => {
-          const node =
-            local.current?.epoch === epoch
-              ? local.current.node
-              : (await client.node(signal)).node_id;
+          const node = start.node ?? (await client.node(signal)).node_id;
           if (valid()) local.current = { epoch, node };
-          if (requestedEpisode) {
-            const review = reviews.find({
-              administratorId: session.administrator.id,
-              nodeId: node,
-              episodeId: requestedEpisode,
-            });
-            if (review?.phase === "unknown") original.review = review;
+          if ("episodeId" in query) {
+            const episode = await client.alertEpisode(
+              node,
+              query.episodeId,
+              signal,
+            );
+            return { node, episode, fresh: true };
           }
-          return { node, result: await work(client, node, signal) };
+          if ("sequence" in query) {
+            const event = await client.alertEvent(node, query.sequence, signal);
+            return { node, event, page: null, episode: null };
+          }
+          const page = await client.alertEvents(
+            node,
+            {
+              before: query.path.at(-1),
+              limit: 10,
+              origin_node_id: origin ?? undefined,
+            },
+            signal,
+          );
+          return { node, page, event: null, episode: null };
         },
         request.signal,
       );
-      if (valid()) {
-        local.current = { epoch, node };
-        setView((previous) => ({
-          binding,
-          node,
-          page:
-            result.page ??
-            (result.episode && previous?.binding === binding
-              ? previous.page
-              : null),
-          event:
-            result.event ??
-            (result.episode && previous?.binding === binding
-              ? previous.event
-              : null),
-          episode: result.episode ?? null,
-          fresh: result.episode !== undefined,
-          path: path ?? previous?.path ?? [undefined],
-          loading: false,
-          error: null,
-        }));
-      }
+      if (valid()) setView({ ...start, ...result, loading: false });
     } catch (error) {
-      if (valid()) {
-        const problem = apiError(error),
-          node = local.current?.epoch === epoch ? local.current.node : null;
-        // Only the original exact-ID read supplies this local review evidence.
-        // A list failure or a generic 404 cannot establish an episode's absence.
-        if (
-          requestedEpisode &&
-          original.review &&
-          node &&
-          problem.status === 404 &&
-          problem.code === "alert_history_not_queryable"
-        ) {
-          const proof = {
-            binding,
-            serial: number,
-            nodeId: node,
-            episodeId: requestedEpisode,
-            reviewToken: original.review.token,
-          };
-          missingReadRef.current = proof;
-          setMissingRead(proof);
-        }
-        setView((previous) =>
-          previous
-            ? {
-                ...previous,
-                node:
-                  local.current?.epoch === epoch
-                    ? local.current.node
-                    : previous.node,
-                loading: false,
-                fresh: false,
-                error: problem,
-              }
-            : null,
-        );
-      }
+      if (!valid()) return;
+      const problem = apiError(error);
+      if (
+        original?.phase === "unknown" &&
+        problem.status === 404 &&
+        problem.code === "alert_history_not_queryable"
+      )
+        missingRead.current = { review: original };
+      setView({
+        ...start,
+        node: local.current?.epoch === epoch ? local.current.node : null,
+        missing: missingRead.current,
+        loading: false,
+        error: problem,
+      });
     } finally {
       if (pending.current === request) pending.current = null;
     }
   };
-  const page = (path: (string | undefined)[]) =>
-    read(
-      async (client, node, signal) => ({
-        page: await client.alertEvents(
-          node,
-          {
-            before: path.at(-1),
-            limit: 10,
-            origin_node_id: origin ?? undefined,
-          },
-          signal,
-        ),
-      }),
-      path,
-    );
   const exact = (id: string) => {
     if (!canonicalRevision(id)) {
       setInvalid(true);
       return;
     }
     setInvalid(false);
-    return read(async (client, node, signal) => ({
-      event: await client.alertEvent(node, id, signal),
-    }));
+    return read({ sequence: id });
   };
-  const episode = (id: string) =>
-    read(
-      async (client, node, signal) => ({
-        episode: await client.alertEpisode(node, id, signal),
-      }),
-      undefined,
-      id,
-    );
   const finishMissingReview = async () => {
-    const snapshot = finishMissing;
-    if (
-      !snapshot ||
-      readBlocked ||
-      !validMissing(snapshot.proof, snapshot.review)
-    )
-      return;
+    if (!finishMissing || readBlocked || !validMissing(finishMissing)) return;
     setWriteBinding(binding);
     try {
-      await reviews.reviewed(snapshot.review.token, () =>
-        validMissing(snapshot.proof, snapshot.review),
+      await reviews.reviewed(finishMissing.review.token, () =>
+        validMissing(finishMissing),
       );
     } finally {
       if (belongs()) {
@@ -287,10 +202,9 @@ export default function EventHistory({
   useEffect(() => {
     mounted.current = true;
     if (initialEvent) void exact(initialEvent);
-    else void page([undefined]);
+    else void read({ path: [undefined] });
     return () => {
       mounted.current = false;
-      serial.current++;
       pending.current?.abort();
       pending.current = null;
     };
@@ -343,7 +257,7 @@ export default function EventHistory({
         <Button
           size="small"
           disabled={readBlocked}
-          onClick={() => void episode(row.episode_id)}
+          onClick={() => void read({ episodeId: row.episode_id })}
         >
           {t("alertEvents.openEpisode")}
         </Button>
@@ -370,7 +284,7 @@ export default function EventHistory({
           aria-busy={!!current?.loading}
           loading={!!current?.loading}
           disabled={readBlocked}
-          onClick={() => void page([undefined])}
+          onClick={() => void read({ path: [undefined] })}
         >
           {t("alertEvents.refresh")}
         </Button>
@@ -428,20 +342,18 @@ export default function EventHistory({
               </Typography.Text>
               <Button
                 disabled={readBlocked}
-                onClick={() => void episode(note.intent.episodeId)}
+                onClick={() => void read({ episodeId: note.intent.episodeId })}
               >
                 {t("alertEvents.readOriginal")}
               </Button>
-              {missingRead && validMissing(missingRead, note) && (
+              {current?.missing?.review === note && (
                 <Space orientation="vertical" size={8}>
                   <Typography.Text>
                     {t("alertEvents.missingReview")}
                   </Typography.Text>
                   <Button
                     disabled={readBlocked}
-                    onClick={() =>
-                      setFinishMissing({ proof: missingRead, review: note })
-                    }
+                    onClick={() => setFinishMissing(current.missing)}
                   >
                     {t("alertEvents.finish")}
                   </Button>
@@ -536,7 +448,8 @@ export default function EventHistory({
             <Button
               disabled={readBlocked}
               onClick={() => {
-                if (current.event) void episode(current.event.episode_id);
+                if (current.event)
+                  void read({ episodeId: current.event.episode_id });
               }}
             >
               {t("alertEvents.openEpisode")}
@@ -545,17 +458,14 @@ export default function EventHistory({
         </Card>
       )}
       {current?.episode &&
-        !(
-          missingRead?.binding === binding &&
-          missingRead.episodeId === current.episode.id
-        ) && (
+        current.missing?.review.intent.episodeId !== current.episode.id && (
           <EpisodeReview
             key={`${epoch}:${current.episode.node_id}:${current.episode.id}`}
             value={current.episode}
             fresh={current.fresh}
             blocked={!!current.loading}
             current={belongs}
-            onRead={(id) => void episode(id)}
+            onRead={(id) => void read({ episodeId: id })}
             onValue={(value) =>
               setView((previous) =>
                 previous?.binding === binding
@@ -574,10 +484,7 @@ export default function EventHistory({
           />
         )}
       <Modal
-        open={
-          finishMissing !== null &&
-          validMissing(finishMissing.proof, finishMissing.review)
-        }
+        open={finishMissing !== null && validMissing(finishMissing)}
         title={t("alertEvents.finish")}
         okText={t("alertEvents.finish")}
         cancelText={t("users.cancel")}
@@ -609,7 +516,7 @@ export default function EventHistory({
           <Space wrap>
             <Button
               disabled={readBlocked || current.path.length <= 1}
-              onClick={() => void page(current.path.slice(0, -1))}
+              onClick={() => void read({ path: current.path.slice(0, -1) })}
             >
               {t("users.previous")}
             </Button>
@@ -621,7 +528,9 @@ export default function EventHistory({
               }
               onClick={() => {
                 if (current.page?.next_cursor)
-                  void page([...current.path, current.page.next_cursor]);
+                  void read({
+                    path: [...current.path, current.page.next_cursor],
+                  });
               }}
             >
               {t("users.next")}

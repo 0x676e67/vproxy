@@ -15,10 +15,9 @@ import {
   Steps,
   Typography,
 } from "antd";
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { apiError, type ApiError, type NodeView } from "../../api/client";
 import { errorMessage } from "../../api/messages";
-import type { PolicyStatus } from "../../api/proxy";
 import {
   targetEligible,
   type Target,
@@ -26,6 +25,7 @@ import {
 } from "../../api/targets";
 import { useManagement } from "../../auth/context";
 import { useMessages } from "../../hooks/useMessages";
+import { useSessionRead } from "../../hooks/useSessionRead";
 import { TargetFields } from "./TargetForm";
 import { SetupIssue, setupCommands, verifySetup } from "./setup";
 
@@ -56,23 +56,25 @@ export default function NodeSetupGuide({
   const [form] = Form.useForm<TargetInput>();
   const [step, setStep] = useState(target ? 4 : 0);
   const [saved, setSaved] = useState(target);
-  const [busy, setBusy] = useState<"save" | "verify" | null>(null);
+  const [saving, setSaving] = useState(false);
   const [uncertain, setUncertain] = useState(false);
   const [preparation, setPreparation] = useState<"new" | "existing">(
     target ? "existing" : "new",
   );
-  const [error, setError] = useState<ApiError | SetupIssue | null>(null);
-  const [verified, setVerified] = useState<{
-    policy: PolicyStatus;
-    generation: number;
-    controllerId: string;
-    nodeId: string;
-    revision: string;
-    origin: string;
-  } | null>(null);
+  const [saveError, setSaveError] = useState<ApiError | null>(null);
   const pending = useRef<AbortController | null>(null);
-  const serial = useRef(0);
-  const mounted = useRef(false);
+  const [verificationRequested, setVerificationRequested] = useState(false);
+  const verificationBlocked = !saved || !targetEligible(saved);
+  const verification = useSessionRead(
+    useCallback(
+      (client, signal) => verifySetup(client, saved!, node.node_id, signal),
+      [saved, node.node_id],
+    ),
+    { enabled: verificationRequested && !!saved },
+  );
+  const error = saveError ?? verification.error;
+  const proof =
+    controllerAvailable && !verificationBlocked ? verification.value : null;
   const heading = useRef<HTMLDivElement | null>(null);
   const commands = setupCommands(node.node_id, saved?.node_id);
   // An instruction choice never clears a saved or unconfirmed registration.
@@ -86,59 +88,38 @@ export default function NodeSetupGuide({
     t("setup.save"),
     t("setup.verify"),
   ];
-  useEffect(() => {
-    mounted.current = true;
-    return () => {
-      mounted.current = false;
-      serial.current++;
-      pending.current?.abort();
-    };
-  }, [generation, state.session]);
+  useEffect(() => () => pending.current?.abort(), []);
   useEffect(() => heading.current?.focus(), [step]);
-  const current = (request: AbortController, operation: number) =>
-    mounted.current &&
-    !request.signal.aborted &&
-    operation === serial.current &&
-    generation === controller.generation();
-  const cancel = () => {
-    serial.current++;
-    pending.current?.abort();
-    pending.current = null;
-    setBusy(null);
-    setVerified(null);
-  };
   const dismiss = () => {
-    if (busy === "save") return;
-    cancel();
+    if (pending.current) return;
+    verification.cancel();
     close();
   };
   const selectStep = (next: number) => {
-    if (busy === "save" || (next === 4 && !saved)) return;
-    cancel();
-    setError(null);
+    if (pending.current || (next === 4 && !saved)) return;
+    verification.cancel();
+    setVerificationRequested(false);
+    setSaveError(null);
     setStep(next);
   };
   const save = async (value: TargetInput) => {
     const session = state.session;
     if (!session || state.busy || pending.current || saved || uncertain) return;
     if (value.node_id === node.node_id) {
-      setError(new SetupIssue("setup.changed"));
+      setSaveError(new SetupIssue("setup.changed"));
       return;
     }
     const request = new AbortController();
-    const operation = ++serial.current;
     pending.current = request;
-    setBusy("save");
-    setError(null);
-    setVerified(null);
+    setSaving(true);
+    setSaveError(null);
+    const current = () =>
+      !request.signal.aborted && generation === controller.generation();
     try {
       // The page owns registration admission and its uncertain result. Closing
       // this guide must not discard that note or admit a second registration.
-      const result = await register(
-        { ...value, server_ip: value.server_ip || null },
-        request.signal,
-      );
-      if (!current(request, operation)) return;
+      const result = await register(value, request.signal);
+      if (!current()) return;
       if (!result) {
         setUncertain(true);
         return;
@@ -147,60 +128,15 @@ export default function NodeSetupGuide({
       setStep(4);
       registered();
     } catch (failure) {
-      if (current(request, operation)) {
+      if (current()) {
         // Even a malformed/lost response may follow a committed registration.
         // This mounted guide cannot issue another POST; recover from the list.
         setUncertain(true);
-        setError(failure instanceof SetupIssue ? failure : apiError(failure));
+        setSaveError(apiError(failure));
       }
     } finally {
-      if (pending.current === request) {
-        pending.current = null;
-        if (mounted.current) setBusy(null);
-      }
-    }
-  };
-  const verificationBlocked = !saved || !targetEligible(saved);
-  const verify = async () => {
-    const session = state.session;
-    if (
-      !session ||
-      state.busy ||
-      pending.current ||
-      verificationBlocked ||
-      !controllerAvailable
-    )
-      return;
-    const request = new AbortController();
-    const operation = ++serial.current;
-    pending.current = request;
-    setBusy("verify");
-    setVerified(null);
-    setError(null);
-    try {
-      const result = await controller.resource(
-        session,
-        (client, _csrf, signal) =>
-          verifySetup(client, saved, node.node_id, signal),
-        request.signal,
-      );
-      if (current(request, operation))
-        setVerified({
-          policy: result,
-          generation,
-          controllerId: node.node_id,
-          nodeId: saved.node_id,
-          revision: saved.revision,
-          origin: saved.origin,
-        });
-    } catch (failure) {
-      if (current(request, operation))
-        setError(failure instanceof SetupIssue ? failure : apiError(failure));
-    } finally {
-      if (pending.current === request) {
-        pending.current = null;
-        if (mounted.current) setBusy(null);
-      }
+      pending.current = null;
+      if (current()) setSaving(false);
     }
   };
   const details = (text: string, title = t("setup.commands")) => (
@@ -228,17 +164,6 @@ export default function NodeSetupGuide({
       ]}
     />
   );
-  const proof =
-    verified &&
-    !verificationBlocked &&
-    controllerAvailable &&
-    verified.generation === generation &&
-    verified.controllerId === node.node_id &&
-    verified.nodeId === saved?.node_id &&
-    verified.revision === saved.revision &&
-    verified.origin === saved.origin
-      ? verified.policy
-      : null;
   if (state.busy || !state.session) return null;
   return (
     <Modal
@@ -247,8 +172,8 @@ export default function NodeSetupGuide({
       width={880}
       style={{ top: 16 }}
       maskClosable={false}
-      closable={busy !== "save"}
-      keyboard={busy !== "save"}
+      closable={!saving}
+      keyboard={!saving}
       onCancel={dismiss}
       destroyOnHidden
       styles={{
@@ -259,14 +184,11 @@ export default function NodeSetupGuide({
       }}
       footer={
         <Space wrap>
-          <Button onClick={dismiss} disabled={busy === "save"}>
+          <Button onClick={dismiss} disabled={saving}>
             {t("setup.close")}
           </Button>
           {step > 0 && (
-            <Button
-              disabled={busy === "save"}
-              onClick={() => selectStep(step - 1)}
-            >
+            <Button disabled={saving} onClick={() => selectStep(step - 1)}>
               {t("setup.previous")}
             </Button>
           )}
@@ -278,7 +200,7 @@ export default function NodeSetupGuide({
           {step === 3 && !saved && (
             <Button
               type="primary"
-              loading={busy === "save"}
+              loading={saving}
               disabled={uncertain || state.busy}
               onClick={() => form.submit()}
             >
@@ -293,11 +215,12 @@ export default function NodeSetupGuide({
           {step === 4 && (
             <Button
               type="primary"
-              loading={busy === "verify"}
-              disabled={
-                verificationBlocked || !controllerAvailable || state.busy
-              }
-              onClick={() => void verify()}
+              loading={verification.loading}
+              disabled={verificationBlocked || !controllerAvailable}
+              onClick={() => {
+                if (!verificationRequested) setVerificationRequested(true);
+                else if (!verification.isPending()) void verification.refresh();
+              }}
             >
               {t("setup.verifyAction")}
             </Button>
@@ -321,7 +244,7 @@ export default function NodeSetupGuide({
             items={titles.map((title, index) => ({
               title,
               status: index === step ? "process" : "wait",
-              disabled: busy === "save" || (index === 4 && !saved),
+              disabled: saving || (index === 4 && !saved),
             }))}
           />
         ) : (
@@ -329,7 +252,7 @@ export default function NodeSetupGuide({
             aria-label={t("setup.stepNavigation")}
             className="full-width"
             value={step}
-            disabled={busy === "save"}
+            disabled={saving}
             onChange={selectStep}
             options={titles.map((title, index) => ({
               value: index,
@@ -654,7 +577,7 @@ export default function NodeSetupGuide({
           <div hidden={step !== 3}>
             <TargetFields
               form={form}
-              disabled={!!busy || uncertain}
+              disabled={saving || uncertain}
               submit={save}
             />
           </div>

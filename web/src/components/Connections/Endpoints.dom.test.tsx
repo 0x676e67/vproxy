@@ -32,13 +32,9 @@ vi.mock("../../hooks/useMessages", () => ({
   useMessages: () => ({ t: (key: string) => key }),
 }));
 let settings: ReturnType<typeof settingsFixture>;
-let write: ReturnType<
-  typeof vi.fn<(path: string, init: RequestInit) => Promise<Response>>
->;
+const write = vi.fn<(path: string, init: RequestInit) => Promise<Response>>();
+const catalog = vi.fn<(signal: AbortSignal) => Response | Promise<Response>>();
 let paths: string[];
-let settingsDelay: Promise<Response> | null;
-let settingsSignal: AbortSignal | null;
-let settingsDenied: boolean;
 
 function savedEndpoint(listener_id: string) {
   return jsonResponse({
@@ -51,11 +47,9 @@ function savedEndpoint(listener_id: string) {
 
 beforeEach(() => {
   settings = settingsFixture();
-  write = vi.fn();
+  write.mockReset();
+  catalog.mockReset().mockImplementation(() => jsonResponse(settings));
   paths = [];
-  settingsDelay = null;
-  settingsSignal = null;
-  settingsDenied = false;
   vi.stubGlobal(
     "fetch",
     async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -83,12 +77,8 @@ beforeEach(() => {
             controller_epoch: "2",
           }),
         );
-      if (path.endsWith("/proxy/endpoint-settings")) {
-        settingsSignal = init?.signal ?? null;
-        if (settingsDenied)
-          return jsonResponse({ error: { code: "node_control_denied" } }, 403);
-        return settingsDelay ?? jsonResponse(settings);
-      }
+      if (path.endsWith("/proxy/endpoint-settings"))
+        return catalog(init.signal!);
       throw new Error("unexpected test read");
     },
   );
@@ -129,10 +119,8 @@ async function openEndpoints() {
   fireEvent.click(open);
 }
 async function edit() {
-  const name = "connections.editAddress";
-  const editButton = (await screen.findByText(name)).closest("button")!;
   fireEvent.click(
-    within(editButton.parentElement!).getByRole("button", { name }),
+    await screen.findByRole("button", { name: "connections.editAddress" }),
   );
   return screen.findByLabelText("connections.mode.hidden");
 }
@@ -198,32 +186,25 @@ describe("persistent selected-node endpoint modal", () => {
     });
     expect(button("connections.editAddress").disabled).toBe(true);
     const { promise, resolve: finish } = Promise.withResolvers<Response>();
-    settingsSignal = null;
-    settingsDelay = promise;
+    catalog.mockClear().mockReturnValueOnce(promise);
     const readLatest = button("connections.readLatest");
     const beginNew = button("connections.beginNewDeclaration");
     const readStart = paths.length;
-    try {
-      // Prove the read claimed its slot before this old button can start intent.
-      act(() => {
-        fireEvent.click(readLatest);
-        expect(paths.slice(readStart)).toEqual(["/proxy/policy"]);
-        expect(beginNew.disabled).toBe(false);
-        fireEvent.click(beginNew);
-      });
-      await waitFor(() => expect(settingsSignal).not.toBeNull());
-      expect(settingsSignal!.aborted).toBe(false);
-      expect(screen.getByText("connections.writeUnknown")).toBeTruthy();
-      expect(button("connections.beginNewDeclaration").disabled).toBe(true);
-      expect(button("connections.editAddress").disabled).toBe(true);
-      expectAddressesNotCopyable();
-      expect(write).toHaveBeenCalledTimes(1);
-    } finally {
-      settingsDelay = null;
-      await act(async () => {
-        finish(jsonResponse(settings));
-      });
-    }
+    // A click on the still enabled button in the same render cannot start a new intent.
+    act(() => {
+      fireEvent.click(readLatest);
+      expect(paths.slice(readStart)).toEqual(["/proxy/policy"]);
+      expect(beginNew.disabled).toBe(false);
+      fireEvent.click(beginNew);
+    });
+    await waitFor(() => expect(catalog).toHaveBeenCalledTimes(1));
+    expect(catalog.mock.calls[0][0].aborted).toBe(false);
+    expect(screen.getByText("connections.writeUnknown")).toBeTruthy();
+    expect(button("connections.beginNewDeclaration").disabled).toBe(true);
+    expect(button("connections.editAddress").disabled).toBe(true);
+    expectAddressesNotCopyable();
+    expect(write).toHaveBeenCalledTimes(1);
+    await act(async () => finish(jsonResponse(settings)));
     await waitFor(() =>
       expect(button("connections.beginNewDeclaration").disabled).toBe(false),
     );
@@ -254,7 +235,9 @@ describe("persistent selected-node endpoint modal", () => {
         change: { data: { listener_id: LISTENER, generation: GENERATION } },
       },
     });
-    settingsDenied = true;
+    catalog.mockReturnValueOnce(
+      jsonResponse({ error: { code: "node_control_denied" } }, 403),
+    );
     fireEvent.click(button("connections.readLatest"));
     await screen.findByText("control.denied");
     expect(screen.getByText("connections.writeUnknown")).toBeTruthy();
@@ -265,36 +248,27 @@ describe("persistent selected-node endpoint modal", () => {
     expect(paths).not.toContain("/proxy/endpoint-settings");
   });
 
-  it("cancels a read on close and ignores an abort-insensitive late response", async () => {
-    const { promise, resolve: finish } = Promise.withResolvers<Response>();
-    settingsDelay = promise;
-    mount();
-    await openEndpoints();
-    await waitFor(() => expect(settingsSignal).not.toBeNull());
-    fireEvent.click(button("connections.close"));
-    expect(settingsSignal!.aborted).toBe(true);
-    await act(async () => {
-      finish(jsonResponse(settingsFixture()));
-    });
-    expect(screen.queryByRole("dialog")).toBeNull();
-    expect(write).not.toHaveBeenCalled();
-  });
-
-  it("discards an old node's late read when the target changes without remounting auth", async () => {
-    const { promise, resolve: finish } = Promise.withResolvers<Response>();
-    settingsDelay = promise;
+  it("cancels reads on close and node change without remounting auth", async () => {
+    const closed = Promise.withResolvers<Response>();
+    const previous = Promise.withResolvers<Response>();
+    catalog
+      .mockReturnValueOnce(closed.promise)
+      .mockReturnValueOnce(previous.promise);
     const mounted = mount();
     await openEndpoints();
-    await waitFor(() => expect(settingsSignal).not.toBeNull());
-    const oldSignal = settingsSignal!;
-    settingsDelay = null;
+    await waitFor(() => expect(catalog).toHaveBeenCalledTimes(1));
+    fireEvent.click(button("connections.close"));
+    expect(catalog.mock.calls[0][0].aborted).toBe(true);
+    await act(async () => closed.resolve(jsonResponse(settings)));
+    expect(screen.queryByRole("dialog")).toBeNull();
+
+    await openEndpoints();
+    await waitFor(() => expect(catalog).toHaveBeenCalledTimes(2));
     settings = settingsFixture(PEER);
     mounted.changeTarget(PEER);
     await screen.findByRole("button", { name: "connections.editAddress" });
-    expect(oldSignal.aborted).toBe(true);
-    await act(async () => {
-      finish(jsonResponse(settingsFixture()));
-    });
+    expect(catalog.mock.calls[1][0].aborted).toBe(true);
+    await act(async () => previous.resolve(jsonResponse(settingsFixture())));
     expect(within(screen.getByRole("dialog")).queryByText(LOCAL)).toBeNull();
     expect(within(screen.getByRole("dialog")).getByText(PEER)).toBeTruthy();
     expect(write).not.toHaveBeenCalled();

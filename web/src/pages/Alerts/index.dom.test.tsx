@@ -48,14 +48,10 @@ const remoteReads = () => readsAt("/operations-alerts");
 let onRead: (url: URL) => Promise<Response>;
 let onRemoteRead: (url: URL) => Promise<Response>;
 const OTHER_PEER = "BAQEBAQEBAQEBAQEBAQEBA";
-const registeredTarget = (node_id: string) =>
-  targetFixture({
-    node_id,
-    name: node_id === ALERT_PEER ? "Remote fixture" : "Other fixture",
-    origin: "https://child.example:9443",
-    revision: "1",
-    observed: { epoch: "1", policy_revision: "1" },
-  });
+const targets = [
+  targetFixture({ node_id: ALERT_PEER, name: "Remote fixture" }),
+  targetFixture({ node_id: OTHER_PEER, name: "Other fixture" }),
+];
 function SessionControl() {
   const { controller, state } = useManagement();
   return (
@@ -122,18 +118,16 @@ beforeEach(() => {
         : jsonResponse({ error: { code: "authentication_required" } }, 403);
     if (url.pathname === "/api/v1/targets")
       return jsonResponse({
-        items: [registeredTarget(ALERT_PEER), registeredTarget(OTHER_PEER)],
+        items: targets,
         next_cursor: null,
         controller_available: true,
       });
     if (url.pathname === "/api/v1/node")
       return jsonResponse(nodeFixture(ALERT_NODE, { name: "Observer" }));
-    if (
-      [ALERT_PEER, OTHER_PEER].some(
-        (peer) => url.pathname === `/api/v1/targets/${peer}`,
-      )
-    )
-      return jsonResponse(registeredTarget(url.pathname.split("/")[4]));
+    const target = targets.find(
+      (item) => url.pathname === `/api/v1/targets/${item.node_id}`,
+    );
+    if (target) return jsonResponse(target);
     if (/^\/api\/v1\/targets\/[^/]+\/operations-alerts$/.test(url.pathname))
       return onRemoteRead(url);
     if (url.pathname !== "/api/v1/alerts")
@@ -344,13 +338,26 @@ describe("explicit selected-node operations alert reads", () => {
 });
 
 describe("alert observation and lifecycle display", () => {
-  it("routes preserved sources locally and distinguishes disabled collection from a healthy empty page", async () => {
+  it("routes local and remote evidence and distinguishes disabled collection from a healthy empty page", async () => {
+    const actions = [
+      ["proxy_not_running", "/nodes"],
+      ["proxy_drain_failed", "/nodes"],
+      ["proxy_drain_interrupted", "/nodes"],
+      ["policy_not_applied", "/users"],
+      ["policy_publication_unavailable", "/users"],
+    ] as const;
     const page = alertPageFixture({
-      active_count: 2,
+      active_count: 2 + actions.length,
       coverage: { ...alertPageFixture().coverage, remote_observation: true },
       items: [
         alertFixture({ origin_node_id: ALERT_PEER }),
         remoteObservationFixture(OTHER_PEER),
+        ...actions.map(([code], index) => ({
+          ...alertEvidence,
+          id: String(index + 3),
+          kind: "policy" as const,
+          code,
+        })),
       ],
     });
     onRead = async () => jsonResponse(page);
@@ -379,6 +386,11 @@ describe("alert observation and lifecycle display", () => {
         .getAttribute("href"),
     ).toBe("/nodes");
     expect(within(failedRow).getAllByText(OTHER_PEER)).toHaveLength(2);
+    for (const [code, path] of actions) {
+      const reason = messages[`alerts.code.${code}`];
+      const row = screen.getByText(reason).closest("tr");
+      expect(within(row!).getByRole("link").getAttribute("href")).toBe(path);
+    }
 
     onRead = async () =>
       jsonResponse(
@@ -397,35 +409,6 @@ describe("alert observation and lifecycle display", () => {
     expect(screen.queryByText(messages["alerts.status.recovered"])).toBeNull();
     expect(activeCount()).toBe("—");
     expect(screen.queryByText(messages["alerts.emptyActive"])).toBeNull();
-    expect(remoteReads()).toHaveLength(0);
-  });
-  it("links forwarding faults to Nodes and policy faults to Users", async () => {
-    const actions = [
-      ["proxy_not_running", "/nodes"],
-      ["proxy_drain_failed", "/nodes"],
-      ["proxy_drain_interrupted", "/nodes"],
-      ["policy_not_applied", "/users"],
-      ["policy_publication_unavailable", "/users"],
-    ] as const;
-    onRead = async () =>
-      jsonResponse(
-        alertPageFixture({
-          active_count: actions.length,
-          items: actions.map(([code], index) => ({
-            ...alertEvidence,
-            id: String(index + 1),
-            kind: "policy",
-            code,
-          })),
-        }),
-      );
-    mount();
-    await screen.findByText(messages["alerts.code.proxy_drain_failed"]);
-    for (const [code, path] of actions) {
-      const reason = messages[`alerts.code.${code}`];
-      const row = screen.getByText(reason).closest("tr");
-      expect(within(row!).getByRole("link").getAttribute("href")).toBe(path);
-    }
     expect(remoteReads()).toHaveLength(0);
   });
   it("links local certificates to Nodes and separates stale failures, recovery and stopped monitoring", async () => {
@@ -635,14 +618,10 @@ describe("alert observation and lifecycle display", () => {
     ).toBeTruthy();
     const late = Promise.withResolvers<Response>();
     onRead = () => late.promise;
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(ALERT_POLL_MS);
-    });
-    expect(localReads()).toHaveLength(2);
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(ALERT_POLL_MS);
-    });
-    expect(localReads()).toHaveLength(2);
+    for (let interval = 0; interval < 2; interval++) {
+      await act(async () => vi.advanceTimersByTimeAsync(ALERT_POLL_MS));
+      expect(localReads()).toHaveLength(2);
+    }
     const hiddenSignal = localReads()[1][1]?.signal;
     await setVisibility("hidden");
     expect(hiddenSignal?.aborted).toBe(true);

@@ -49,39 +49,36 @@ describe("durable local events and acknowledgement assertions", () => {
   });
 
   it("requires a single acknowledged episode for each requested identity", async () => {
-    const input = {
-      expected_node_id: EVENT_NODE,
-      items: [{ episode_id: "1", expected_transition_sequence: "3" }],
+    const first = { episode_id: "1", expected_transition_sequence: "3" };
+    const second = { episode_id: "2", expected_transition_sequence: "2" };
+    const input = { expected_node_id: EVENT_NODE, items: [first, second] };
+    const other = {
+      ...episodeFixture(true),
+      id: "2",
+      latest_transition_sequence: "2",
+      acknowledged_transition_sequence: "2",
+      acknowledgement_event_sequence: "5",
     };
-    const value = { node_id: EVENT_NODE, items: [acknowledgedAtThree] };
+    const value = { node_id: EVENT_NODE, items: [acknowledgedAtThree, other] };
     const fetcher = vi.fn(async () => jsonResponse(value));
     const client = new ManagementClient(fetcher, () => true);
+    const duplicate = { ...input, items: [first, first] };
     await expect(
-      client.acknowledgeAlertBatch(
-        { ...input, items: [...input.items, ...input.items] },
-        "csrf",
-        signal,
-      ),
+      client.acknowledgeAlertBatch(duplicate, "csrf", signal),
     ).rejects.toMatchObject({ kind: "format" });
     expect(fetcher).not.toHaveBeenCalled();
     expect(await client.acknowledgeAlertBatch(input, "csrf", signal)).toEqual(
       value.items,
     );
-    const second = { episode_id: "2", expected_transition_sequence: "2" };
-    await expect(
-      client.acknowledgeAlertBatch(
-        { ...input, items: [...input.items, second] },
-        "csrf",
-        signal,
-      ),
-    ).rejects.toMatchObject({ kind: "format" });
+    const pending = { ...episodeFixture(), latest_transition_sequence: "3" };
     for (const patch of [
-      { items: [{ ...acknowledgedAtThree, id: "2" }] },
-      { items: [episodeFixture(true)] },
-      { items: [{ ...episodeFixture(), latest_transition_sequence: "3" }] },
+      { items: [acknowledgedAtThree] },
+      { items: [{ ...acknowledgedAtThree, id: "2" }, other] },
+      { items: [episodeFixture(true), other] },
+      { items: [pending, other] },
       {
         node_id: EVENT_OTHER,
-        items: [{ ...acknowledgedAtThree, node_id: EVENT_OTHER }],
+        items: value.items.map((item) => ({ ...item, node_id: EVENT_OTHER })),
       },
     ])
       await expect(
@@ -108,7 +105,7 @@ describe("durable local events and acknowledgement assertions", () => {
     ).toEqual(foreign);
     for (const patch of [
       { node_id: EVENT_OTHER },
-      { sequence: "2" },
+      { sequence: "2", episode_id: "2" },
       { episode_id: "2" },
       { kind: "remote_observation", code: "remote_observation_stale" },
       { administrator_id: EVENT_ACTOR },
@@ -159,7 +156,7 @@ describe("durable local events and acknowledgement assertions", () => {
       { acknowledgement_event_sequence: "1" },
       { latest_transition_sequence: "3" },
       { is_acknowledged: false },
-      { id: "2" },
+      { ...acknowledgedAtThree, id: "2" },
     ])
       await expect(
         responseClient({ ...value, ...patch }).alertEpisode(

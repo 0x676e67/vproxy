@@ -1,19 +1,16 @@
 import { describe, expect, it, vi } from "vitest";
 import { ManagementClient } from "./client";
-import { jsonResponse, policyFixture, targetFixture } from "./client.fixtures";
-import type { ProxyCredential } from "./proxy";
+import {
+  credential,
+  jsonResponse,
+  LOCAL,
+  PEER,
+  policyFixture,
+  targetFixture,
+} from "./client.fixtures";
 
-const credential: ProxyCredential = {
-  id: "A".repeat(22),
-  user_id: "B".repeat(21) + "A",
-  login: "vp2_" + "0".repeat(32),
-  syntax_version: 2,
-  active: true,
-  revoked: false,
-  verifier_revision: "1",
-};
 const input = {
-  expected_node_id: "C".repeat(21) + "A",
+  expected_node_id: PEER,
   controller_epoch: "1",
   verifier_revision: "1",
   user_id: credential.user_id,
@@ -29,15 +26,13 @@ describe("current credential secret", () => {
   it("binds each disclosure to the inspected node, user and credential without fallback", async () => {
     const local = {
       target: null,
-      localNodeId: input.expected_node_id,
-      policy: policyFixture(input.expected_node_id),
+      localNodeId: PEER,
+      policy: policyFixture(PEER),
     };
     const remote = {
-      localNodeId: credential.user_id,
-      policy: policyFixture(input.expected_node_id, {
-        controller_node_id: credential.user_id,
-      }),
-      target: targetFixture({ node_id: input.expected_node_id, revision: "3" }),
+      localNodeId: LOCAL,
+      policy: policyFixture(PEER, { controller_node_id: LOCAL }),
+      target: targetFixture({ revision: "3" }),
     };
     const fetcher = vi.fn<typeof fetch>(async () => jsonResponse(output));
     const client = new ManagementClient(fetcher, () => true);
@@ -50,7 +45,7 @@ describe("current credential secret", () => {
       [local, "", input],
       [
         remote,
-        `/targets/${input.expected_node_id}`,
+        `/targets/${PEER}`,
         { expected_target_revision: "3", request: input },
       ],
     ] as const) {

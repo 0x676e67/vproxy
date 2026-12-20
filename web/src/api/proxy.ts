@@ -1,6 +1,7 @@
 import {
   decode,
   enums,
+  isRecord,
   matches,
   queries,
   reads,
@@ -28,10 +29,6 @@ export type UserInput = Omit<
   Extract<UserChange, { action: "create_user" }>,
   "action"
 >;
-export type CredentialChange = Extract<
-  ProxyEdit,
-  { kind: "credential" }
->["data"];
 export type IdentityChange = Extract<
   ProxyEdit,
   { kind: "user" | "credential" }
@@ -59,8 +56,7 @@ export function targetFilter(value: string): string {
   decode(reads["/targets"].query, { q: value });
   return trimSearch(value);
 }
-export const isRecord = (value: unknown): value is Record<string, unknown> =>
-  typeof value === "object" && value !== null && !Array.isArray(value);
+
 export function shape<Key extends string>(
   value: unknown,
   keys: readonly Key[],

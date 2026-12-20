@@ -1,6 +1,6 @@
 import { limits, schemas, type Query, type Schema } from "./contract";
 import { ApiError } from "./error";
-import { canonicalIp, validIp } from "./routing";
+import { validIp } from "./routing";
 import { targetFilter, type PolicyStatus } from "./proxy";
 
 export type Owner = Schema<"UserPolicyOwner">;
@@ -44,7 +44,7 @@ export function validServerIp(value: unknown): value is string {
   if (!validIp(value)) return false;
   let ipv4: number;
   if (value.includes(":")) {
-    const normalized = canonicalIp(value);
+    const normalized = new URL(`http://[${value}]/`).hostname;
     if (normalized === "[::]" || normalized.startsWith("[ff")) return false;
     // URL normalization accepts expanded/mixed IPv6 and exposes mapped IPv4
     // as two hexadecimal groups. Only mapped addresses inherit IPv4 exclusions.
@@ -66,8 +66,9 @@ export function validServerIp(value: unknown): value is string {
   );
 }
 
-export function target(item: Target): Target {
+export function target(item: Target, expectedNode?: string): Target {
   if (
+    (expectedNode !== undefined && item.node_id !== expectedNode) ||
     !canonicalOrigin(item.origin) ||
     (item.server_ip !== null && !validServerIp(item.server_ip))
   )

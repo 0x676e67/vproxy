@@ -1,11 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { ApiError, ManagementClient } from "./client";
 import { jsonResponse, responseClient } from "./client.fixtures";
-import {
-  healthSnapshot,
-  type HealthCheck,
-  type HealthSnapshot,
-} from "./health";
+import type { HealthCheck, HealthSnapshot } from "./health";
 
 const cursor = "A".repeat(22);
 const signal = new AbortController().signal;
@@ -73,20 +69,19 @@ describe("scoped health observations", () => {
       outcome: "address_unavailable",
       observed_at_unix_ms: null,
     };
-    const page = { ...snapshot, entries: [{ ...entry, checks: [failure] }] };
+    const page = {
+      ...snapshot,
+      entries: [
+        { ...entry, address_id: cursor },
+        { ...entry, checks: [failure] },
+      ],
+    };
     const client = responseClient(page);
     await expect(client.health(null, {}, signal)).resolves.toEqual(page);
-    await expect(
-      client.health(null, { after: entry.address_id }, signal),
-    ).rejects.toMatchObject({ kind: "format" });
-
-    await expect(
-      responseClient({ ...page, catalog_revision: "1" }).health(
-        null,
-        {},
-        signal,
-      ),
-    ).rejects.toMatchObject({ kind: "format" });
+    for (const options of [{ after: cursor }, { limit: 1 }])
+      await expect(client.health(null, options, signal)).rejects.toMatchObject({
+        kind: "format",
+      });
 
     const scoped: HealthCheck = {
       ...bind,
@@ -95,10 +90,14 @@ describe("scoped health observations", () => {
     };
     for (const patch of [
       { catalog_loaded: false },
+      { catalog_revision: "1" },
       { next_cursor: cursor },
+      { entries: [...page.entries].reverse() },
       { entries: [{ ...entry, checks: [bind, scoped] }] },
       { entries: [{ ...entry, checks: [bind, bind] }] },
     ])
-      expect(() => healthSnapshot({ ...snapshot, ...patch })).toThrow(ApiError);
+      await expect(
+        responseClient({ ...snapshot, ...patch }).health(null, {}, signal),
+      ).rejects.toMatchObject({ kind: "format" });
   });
 });

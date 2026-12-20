@@ -1,16 +1,13 @@
 import { decode, matches, type ReadResult, type Schema } from "./contract";
 import { ApiError } from "./error";
-import type { Page } from "./proxy";
 
 export const resourceKinds = ["prefixes", "addresses", "pools"] as const;
 export type ResourceKind = (typeof resourceKinds)[number];
-export type ResourceState = Schema<"ResourceState">;
 export type AddressFamily = Schema<"AddressFamily">;
 export type Prefix = Schema<"Prefix">;
 export type Address = Schema<"Address">;
 export type Pool = Schema<"Pool">;
 export type Resource = Prefix | Address | Pool;
-export type RoutingPage<T> = Page<T>;
 export type RoutePermission = Schema<"RoutePermission">;
 export type PermissionView = ReadResult<"/proxy/users/{resource}/routing">;
 export type RoutingEntity = Schema<"RoutingEntity">;
@@ -40,10 +37,6 @@ export function validCidr(value: unknown): value is string {
     /^(0|[1-9][0-9]{0,2})$/.test(bits ?? "") &&
     Number(bits) <= (ip.includes(":") ? 128 : 32)
   );
-}
-export function canonicalIp(value: string): string {
-  if (!validIp(value)) throw new ApiError("format");
-  return value.includes(":") ? new URL(`http://[${value}]/`).hostname : value;
 }
 function prefixCidr(value: unknown): string {
   if (validCidr(value)) return value;

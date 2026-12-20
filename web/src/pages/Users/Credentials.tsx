@@ -1,23 +1,20 @@
 import { trafficHref } from "../../routing/scope";
 import { Button, Drawer, Empty, Space, Tag, Typography, Alert } from "antd";
 import type { ColumnsType } from "antd/es/table";
-import CursorPager, { useCursorPages } from "../../components/CursorPager";
+import CursorPager, { type useCursorPages } from "../../components/CursorPager";
 import Table from "../../components/DataTable";
 import {
-  useCallback,
   useEffect,
-  useLayoutEffect,
   useRef,
   useState,
   type ReactNode,
   type RefObject,
 } from "react";
 import { Link } from "@umijs/max";
-import { queries } from "../../api/contract";
 import type { Page, ProxyCredential, ProxyUser } from "../../api/proxy";
 import { errorMessage } from "../../api/messages";
 import { useMessages } from "../../hooks/useMessages";
-import { useSessionRead } from "../../hooks/useSessionRead";
+import type { useSessionRead } from "../../hooks/useSessionRead";
 import ConnectionModal from "../../components/Connections/ConnectionModal";
 import type { Confirmation } from "./Review";
 
@@ -33,7 +30,8 @@ export default function Credentials({
   notice,
   peer,
   onReadBusy,
-  onPage,
+  pages,
+  view,
   focusRegion,
 }: {
   user: ProxyUser;
@@ -47,39 +45,16 @@ export default function Credentials({
   notice: ReactNode;
   peer: string | null;
   onReadBusy: (busy: boolean) => void;
-  onPage: (value: Page<ProxyCredential> | null) => void;
+  pages: ReturnType<typeof useCursorPages>;
+  view: ReturnType<typeof useSessionRead<Page<ProxyCredential>>>;
   focusRegion: RefObject<HTMLElement | null>;
 }) {
   const { t } = useMessages();
-  const pages = useCursorPages();
-  const { cursor } = pages;
   const [generator, setGenerator] = useState<ProxyCredential | null>(null);
   const generatorTrigger = useRef<HTMLElement | null>(null);
   useEffect(() => {
     if (!generator) generatorTrigger.current?.focus();
   }, [generator]);
-  const view = useSessionRead(
-    useCallback(
-      (client, signal) =>
-        client.credentials(
-          peer,
-          {
-            user_id: user.id,
-            after: cursor,
-            limit: queries["/proxy/credentials"].limit.default,
-          },
-          signal,
-        ),
-      [cursor, peer, user.id],
-    ),
-    { retain: "loading" },
-  );
-  // A visible previous page may not authorize a new confirmation while refreshing.
-  useLayoutEffect(() => {
-    if (view.loading || !view.value) return;
-    onPage(view.value);
-    return () => onPage(null);
-  }, [onPage, view.loading, view.value]);
   const revision = view.value?.revision;
   const changed = !!revision && revision !== policyRevision;
   const disabled = busy || view.loading || !revision || changed || user.deleted;
