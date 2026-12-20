@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { apiError, type ApiError } from "../../api/client";
 import type { AlertOptions, AlertPage, NodeAlertPage } from "../../api/alerts";
 import { useManagement } from "../../auth/context";
@@ -25,24 +25,24 @@ const empty: View = {
   interrupted: false,
 };
 
-interface Scope {
+interface SessionRead {
   epoch: number;
-  peer: string | null;
 }
 
 /** Local observations resume on visibility. Each remote read requires its own
- * explicit request, including after a tab switch interrupted the last read. */
+ * explicit request, including after a tab switch interrupted the last read.
+ * AlertList remounts for every peer and list change. */
 export function useAlerts(options: AlertOptions, peer: string | null = null) {
   const { controller, state } = useManagement();
   const session = state.session;
   const epoch = controller.generation();
-  const [request, setRequest] = useState<Scope | null>(null);
-  const issued = useRef<Scope | null>(null);
+  const [request, setRequest] = useState<SessionRead | null>(null);
+  const issued = useRef<SessionRead | null>(null);
   const localIdentity = useRef<{ epoch: number; node: string } | null>(null);
   const [paused, setPaused] = useState(
     () => document.visibilityState === "hidden",
   );
-  const [view, setView] = useState<View & Scope>({ ...empty, epoch, peer });
+  const [view, setView] = useState<View & SessionRead>({ ...empty, epoch });
   useEffect(() => {
     if (!session || state.busy) return;
     const interrupt = () =>
@@ -57,11 +57,7 @@ export function useAlerts(options: AlertOptions, peer: string | null = null) {
       );
     const read = async (signal: AbortSignal) => {
       if (peer !== null) {
-        if (
-          request?.epoch !== epoch ||
-          request.peer !== peer ||
-          request === issued.current
-        ) {
+        if (request?.epoch !== epoch || request === issued.current) {
           interrupt();
           return null;
         }
@@ -70,11 +66,8 @@ export function useAlerts(options: AlertOptions, peer: string | null = null) {
       const current = () =>
         !signal.aborted && controller.generation() === epoch;
       setView((previous) => ({
-        ...(previous.epoch === epoch && previous.peer === peer
-          ? previous
-          : empty),
+        ...(previous.epoch === epoch ? previous : empty),
         epoch,
-        peer,
         loading: true,
         interrupted: false,
       }));
@@ -105,7 +98,6 @@ export function useAlerts(options: AlertOptions, peer: string | null = null) {
           ...empty,
           ...result,
           epoch,
-          peer,
           received: Date.now(),
           receivedMonotonic: performance.now(),
         });
@@ -126,11 +118,10 @@ export function useAlerts(options: AlertOptions, peer: string | null = null) {
       }
     });
   }, [controller, session, epoch, state.busy, options, request, peer]);
-  const reload = useCallback(() => setRequest({ epoch, peer }), [epoch, peer]);
   return {
-    ...(view.epoch === epoch && view.peer === peer ? view : empty),
+    ...(view.epoch === epoch ? view : empty),
     paused,
     blocked: state.busy || !session,
-    reload,
+    reload: () => setRequest({ epoch }),
   };
 }

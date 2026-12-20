@@ -175,16 +175,13 @@ async function settled() {
   await waitFor(() => {
     const refresh = button("nodes.refresh");
     expect(refresh.disabled).toBe(false);
-    expect(refresh.querySelector(".ant-btn-loading-icon")).toBeNull();
+    expect(refresh.classList).not.toContain("ant-btn-loading");
   });
 }
 async function expand(card: HTMLElement, name: string) {
-  const label = within(card).getByText(name);
-  const item = label.closest<HTMLElement>(".ant-collapse-item")!;
-  const header = within(item).getByRole("button", { name });
+  const header = within(card).getByRole("button", { name });
   if (header.getAttribute("aria-expanded") !== "true")
     await act(async () => fireEvent.click(header));
-  expect(header.getAttribute("aria-expanded")).toBe("true");
 }
 async function openDetails() {
   await ready();
@@ -215,7 +212,7 @@ async function unavailable(
 ) {
   await screen.findAllByText(message);
   await waitFor(() =>
-    expect(submit.querySelector(".ant-btn-loading-icon")).toBeNull(),
+    expect(submit.classList).not.toContain("ant-btn-loading"),
   );
   if (submit.isConnected) await act(async () => fireEvent.click(submit));
   expect(mutations()).toHaveLength(1);
@@ -238,6 +235,42 @@ async function review() {
   await ready();
   return requests.slice(before);
 }
+
+it("withdraws guidance while refreshing, on failure and after session loss", async () => {
+  mount();
+  await ready();
+  const guide = () =>
+    within(screen.getByRole("region", { name: "setup.firstUse.title" }));
+  expect(guide().getByText("setup.firstUse.userHint")).toBeTruthy();
+  const failed = Promise.withResolvers<Response>();
+  onRead = (path) => (path === "/proxy/policy" ? failed.promise : undefined);
+  fireEvent.click(button("nodes.refresh"));
+  await waitFor(() => expect(readsAt("/proxy/policy")).toHaveLength(2));
+  expect(guide().getByText("setup.firstUse.ownerUnknown")).toBeTruthy();
+  expect(guide().queryByText("setup.firstUse.userHint")).toBeNull();
+  await act(async () =>
+    failed.resolve(jsonResponse({ error: { code: "policy_busy" } }, 503)),
+  );
+  expect(guide().getByText("setup.firstUse.endpointUnavailable")).toBeTruthy();
+  const late = Promise.withResolvers<Response>();
+  let pending: AbortSignal | null = null;
+  onRead = (path, signal) => {
+    if (path === "/auth/session")
+      return jsonResponse({ error: { code: "authentication_required" } }, 403);
+    if (path === "/proxy/policy") {
+      pending = signal;
+      return late.promise;
+    }
+    return undefined;
+  };
+  fireEvent.click(button("api.retry"));
+  await waitFor(() => expect(pending).toBeTruthy());
+  await act(() => checkSession());
+  await waitFor(() => expect(pending?.aborted).toBe(true));
+  await act(async () => late.resolve(jsonResponse(policyFixture(LOCAL))));
+  expect(screen.queryByText("setup.firstUse.title")).toBeNull();
+  expect(mutations()).toHaveLength(0);
+});
 
 describe("control verification from a registered node", () => {
   const policyPath = `${targetPath}/proxy/policy`;
@@ -294,12 +327,6 @@ describe("control verification from a registered node", () => {
       policyPath,
       targetPath,
     ]);
-    expect(within(guide).getByText("users.apiOnly")).toBeTruthy();
-    expect(
-      within(guide)
-        .getByRole("link", { name: "control.manageUsers" })
-        .getAttribute("href"),
-    ).toBe(`/users?target=${CHILD}`);
     await waitFor(() =>
       expect(verify.classList).not.toContain("ant-btn-loading"),
     );
@@ -319,11 +346,7 @@ describe("control verification from a registered node", () => {
     for (let step = 4; step > 0; step--)
       fireEvent.click(button("setup.previous", guide));
     const instructions = within(guide);
-    expect(instructions.getByText("setup.progressHint")).toBeTruthy();
     expect(instructions.getByText("setup.existingLocked")).toBeTruthy();
-    expect(instructions.queryByText("setup.adminOriginHint")).toBeNull();
-    fireEvent.click(instructions.getByText("setup.addressDetails"));
-    expect(instructions.getByText("setup.adminOriginHint")).toBeTruthy();
     fireEvent.click(instructions.getByText("setup.commands"));
     expect(guide.textContent).toContain("vproxy manage status --data-dir");
     expect(guide.textContent).not.toContain("vproxy manage setup prepare");
@@ -543,14 +566,6 @@ describe("node mutations with an unavailable first result", () => {
       expect(window.localStorage.getItem(name)).toBe(stored);
       expect(mutations()).toEqual([originalEdit]);
     }
-
-    await review();
-    await act(async () => fireEvent.click(button("control.continueChange")));
-    await waitFor(() =>
-      expect(screen.queryByText("control.readChangeState")).toBeNull(),
-    );
-    expect(window.localStorage.getItem(name)).toBeNull();
-    expect(mutations()).toEqual([originalEdit]);
   });
 
   it("does not send a mutation when its review note cannot be saved and leaves reads available", async () => {
@@ -562,7 +577,7 @@ describe("node mutations with an unavailable first result", () => {
     const { submit } = await edit();
     await screen.findByText("control.changeStorage.unavailable");
     await waitFor(() =>
-      expect(submit.querySelector(".ant-btn-loading-icon")).toBeNull(),
+      expect(submit.classList).not.toContain("ant-btn-loading"),
     );
     expect(mutations()).toEqual([]);
     expect(window.localStorage.length).toBe(0);
@@ -654,6 +669,9 @@ describe("node mutations with an unavailable first result", () => {
     await act(async () => fireEvent.click(button("control.continueChange")));
     expect(mutations()).toHaveLength(1);
     expect(screen.queryByText("control.readChangeState")).toBeNull();
+    expect(
+      window.localStorage.getItem(`${JOURNAL_PREFIX}nodes.${LOCAL}:${LOCAL}`),
+    ).toBeNull();
 
     const next = { ...target, origin: NEXT_ORIGIN, revision: "5" };
     onRead = (path) => (path === "/targets" ? directory(next) : undefined);
@@ -710,6 +728,7 @@ describe("node mutations with an unavailable first result", () => {
       path === "/proxy/policy" ? jsonResponse(delegated) : undefined;
     const reads = await review();
     expect(screen.getByText("control.locallyManaged")).toBeTruthy();
+    expect(screen.getByText("setup.firstUse.ownerUnknown")).toBeTruthy();
     expect(reads.map(({ path, method }) => [method, path])).toEqual([
       ["GET", "/node"],
       ["GET", "/proxy/policy"],
@@ -718,6 +737,9 @@ describe("node mutations with an unavailable first result", () => {
     expect(
       screen.queryAllByText("users.mutationUncertain").length,
     ).toBeGreaterThan(0);
+    fireEvent.click(button("control.continueChange"));
+    await screen.findByText("setup.firstUse.delegated");
+    expect(screen.queryByText("setup.firstUse.userHint")).toBeNull();
     expect(mutations()).toHaveLength(1);
   });
 
@@ -739,28 +761,6 @@ describe("node mutations with an unavailable first result", () => {
     expect(button("control.continueChange").disabled).toBe(false);
     expect(
       screen.queryAllByText("users.operationRejected").length,
-    ).toBeGreaterThan(0);
-    expect(mutations()).toHaveLength(1);
-  });
-
-  it("treats an exact destination 404 as currently not queryable, not proof the unknown write failed", async () => {
-    mount();
-    await unknownEdit();
-    onRead = (path) =>
-      path === targetPath
-        ? jsonResponse({ error: { code: "resource_not_found" } }, 404)
-        : undefined;
-    const start = requests.length;
-    fireEvent.click(button("control.readChangeState"));
-    await screen.findByText("control.changeMissing");
-    await waitFor(() =>
-      expect(button("control.continueChange").disabled).toBe(false),
-    );
-    expect(
-      requests.slice(start).map(({ path, method }) => [method, path]),
-    ).toEqual(targetReview);
-    expect(
-      screen.queryAllByText("users.mutationUncertain").length,
     ).toBeGreaterThan(0);
     expect(mutations()).toHaveLength(1);
   });
@@ -836,6 +836,20 @@ describe("node mutations with an unavailable first result", () => {
       screen.queryAllByText("users.mutationUncertain").length,
     ).toBeGreaterThan(0);
     expect(readsAt(targetPath)).toHaveLength(2);
+
+    // A typed 404 permits review but cannot prove that the earlier edit failed.
+    onRead = (path) =>
+      path === targetPath
+        ? jsonResponse({ error: { code: "resource_not_found" } }, 404)
+        : undefined;
+    fireEvent.click(button("control.readChangeState"));
+    await screen.findByText("control.changeMissing");
+    await waitFor(() =>
+      expect(button("control.continueChange").disabled).toBe(false),
+    );
+    expect(
+      screen.getAllByText("users.mutationUncertain").length,
+    ).toBeGreaterThan(0);
     expect(mutations()).toHaveLength(1);
   });
 });

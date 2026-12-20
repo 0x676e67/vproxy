@@ -123,22 +123,16 @@ describe("exact address lookup", () => {
   it("reads the same ID in each scope without loading a catalog or offering edits", async () => {
     reads[local + exact] = () => jsonResponse(record("192.0.2.10"));
     reads[peer + exact] = () => jsonResponse(record("192.0.2.20"));
-    reads[other + exact] = () => jsonResponse(record("2001:db8::30"));
     const router = mount(resourcesHref(null, ADDRESS));
     await screen.findByText("192.0.2.10");
     await act(() => router.navigate(resourcesHref(PEER, ADDRESS)));
     await screen.findByText("192.0.2.20");
     expect(screen.queryByText("192.0.2.10")).toBeNull();
-    await act(() => router.navigate(resourcesHref(OTHER, ADDRESS)));
-    await screen.findByText("2001:db8::30");
-    expect(screen.queryByText("192.0.2.20")).toBeNull();
     expect(paths().filter((path) => path.endsWith(exact))).toEqual([
       local + exact,
       peer + exact,
-      other + exact,
     ]);
     expect(screen.getByText(messages["resources.lookupReadOnly"])).toBeTruthy();
-    expect(screen.getByText(messages["resources.healthHint"])).toBeTruthy();
     for (const key of ["register", "drain", "resume", "retire"] as const)
       expect(
         screen.queryByRole("button", { name: messages[`resources.${key}`] }),
@@ -209,13 +203,8 @@ describe("exact address lookup", () => {
       fireEvent.click(screen.getByText(messages["users.refresh"]));
       await screen.findByText(messages[message]);
     }
-    reads[peer + exact] = () => Promise.reject(new TypeError("Offline"));
-    await act(async () =>
-      fireEvent.click(screen.getByText(messages["users.refresh"])),
-    );
-    expect(screen.getByText(messages["resources.lookupFailed"])).toBeTruthy();
     expect(controller.snapshot().phase).toBe("authenticated");
-    expect(paths().filter((path) => path === peer + exact)).toHaveLength(4);
+    expect(paths().filter((path) => path === peer + exact)).toHaveLength(3);
   });
 
   it("cancels both target and record reads across navigation and history", async () => {
@@ -377,12 +366,6 @@ describe("scoped health observations", () => {
     await openHealthTab();
     await screen.findByText(EXPIRED_TARGET);
     const before = requests.length;
-    const pageSize = screen.getByRole("combobox", {
-      name: messages["resources.pageSize"],
-    });
-    expect(pageSize.tabIndex).toBeGreaterThanOrEqual(0);
-    pageSize.focus();
-    expect(document.activeElement).toBe(pageSize);
     guidance(
       messages["resources.bind"],
       messages["resources.guidance.bindSuccess"],

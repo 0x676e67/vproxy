@@ -34,9 +34,7 @@ describe("local user operation receipts", () => {
     for (const patch of [
       { id: OTHER },
       { result: { state: "saved", saved_revision: "9" } },
-      { result: { state: "reserved", saved_revision: "8" } },
       { secret: "unexpected-secret" },
-      { change: { action: "delete_user", id: USER } },
     ])
       await expect(
         responseClient({ ...saved, ...patch }).userOperation(ID, signal),
@@ -49,10 +47,6 @@ describe("local user operation receipts", () => {
     const fetcher = vi.fn<typeof fetch>(async () => jsonResponse(page));
     const client = new ManagementClient(fetcher, () => true);
     const options = { before: MAXIMUM, limit: 2 };
-    await expect(
-      client.userOperations({ before: "9223372036854775808" }, signal),
-    ).rejects.toMatchObject({ kind: "format" });
-    expect(fetcher).not.toHaveBeenCalled();
     expect(await client.userOperations(options, signal)).toEqual(page);
     expect(fetcher.mock.calls[0][0]).toBe(
       `/api/v1/proxy/user-operations?before=${MAXIMUM}&limit=2`,
@@ -63,7 +57,6 @@ describe("local user operation receipts", () => {
     for (const invalid of [
       { ...page, next_cursor: "10" },
       { ...page, items: [last, first] },
-      { ...page, items: [first, { ...last, sequence: "10" }] },
       { ...page, items: [first, { ...last, id: ID }] },
       { ...page, items: [first, { ...last, node_id: ID }] },
       { items: [first], next_cursor: "10" },

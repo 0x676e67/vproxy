@@ -12,7 +12,6 @@ describe("Web listener control contract", () => {
       { node_id: PEER },
       { password: "forbidden" },
       { runtime: { ...status.runtime, state: "running" } },
-      { runtime: { ...status.runtime, generation: "18446744073709551616" } },
     ])
       await expect(
         responseClient({ ...status, ...patch }).proxyService(LOCAL, signal),

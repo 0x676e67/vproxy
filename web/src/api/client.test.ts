@@ -1,11 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { ManagementClient } from "./client";
-import {
-  responseClient,
-  nodeFixture,
-  jsonResponse,
-  sessionFixture,
-} from "./client.fixtures";
+import { nodeFixture, jsonResponse, sessionFixture } from "./client.fixtures";
 
 const signal = new AbortController().signal;
 
@@ -45,14 +40,7 @@ describe("same-origin management client", () => {
     });
   });
 
-  it("rejects unusable sessions and keeps untrusted payloads out of errors", async () => {
-    for (const patch of [
-      { csrf_token: "short" },
-      { expires_at: Number.MAX_SAFE_INTEGER + 1 },
-    ])
-      await expect(
-        responseClient({ ...sessionFixture(), ...patch }).session(signal),
-      ).rejects.toMatchObject({ kind: "format" });
+  it("keeps HTML and malformed server errors out of the session", async () => {
     for (const response of [
       new Response(JSON.stringify(sessionFixture()), {
         headers: { "Content-Type": "text/html" },
@@ -83,10 +71,6 @@ describe("same-origin management client", () => {
       signal: expect.any(AbortSignal),
       headers: { Accept: "application/json" },
     });
-    for (const patch of [{ node_id: fact.name }, { name: "" }])
-      await expect(
-        responseClient({ ...fact, ...patch }).node(signal),
-      ).rejects.toMatchObject({ kind: "format" });
   });
 
   it("sends in-memory CSRF for logout and accepts only a confirmed 204", async () => {

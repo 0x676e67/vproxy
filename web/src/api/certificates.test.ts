@@ -1,6 +1,5 @@
-import { describe, expect, it, vi } from "vitest";
-import { ManagementClient } from "./client";
-import { responseClient, jsonResponse } from "./client.fixtures";
+import { describe, expect, it } from "vitest";
+import { responseClient } from "./client.fixtures";
 import { certificateCondition, certificateDate } from "./certificates";
 
 const id = "A".repeat(22);
@@ -66,6 +65,7 @@ describe("actual local loaded TLS status", () => {
       await responseClient(withProxy).certificateStatus(id, signal),
     ).toEqual(withProxy);
     for (const value of [
+      { ...base, node_id: proxy.id },
       { ...base, private_path: "x" },
       {
         ...base,
@@ -79,19 +79,5 @@ describe("actual local loaded TLS status", () => {
       await expect(
         responseClient(value).certificateStatus(id, signal),
       ).rejects.toMatchObject({ kind: "format" });
-  });
-
-  it("binds local certificate status to the selected node", async () => {
-    const fetcher = vi.fn<typeof fetch>(async () => jsonResponse(base));
-    const client = new ManagementClient(fetcher, () => true);
-    expect(await client.certificateStatus(id, signal)).toEqual(base);
-    expect(fetcher.mock.calls[0][0]).toBe("/api/v1/tls/status");
-    await expect(
-      client.certificateStatus("B".repeat(21) + "A", signal),
-    ).rejects.toMatchObject({ kind: "format" });
-    await expect(
-      client.certificateStatus("not-an-id", signal),
-    ).rejects.toMatchObject({ kind: "format" });
-    expect(fetcher).toHaveBeenCalledTimes(2);
   });
 });

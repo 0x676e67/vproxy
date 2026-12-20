@@ -133,9 +133,9 @@ export function LiveService() {
   const [error, setError] = useState<ApiError | null>(null);
   const [invalid, setInvalid] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [following, setFollowing] = useState(false);
   const [reading, setReading] = useState(false);
   const [receipt, setReceipt] = useState<ServiceReceipt | null>(null);
+  const following = busy && receipt?.state === "pending";
   const [confirmation, setConfirmation] = useState<ServiceChange | null>(null);
   const [form] = Form.useForm<Fields>();
   const watchedListeners = Form.useWatch("listeners", form) as
@@ -152,7 +152,9 @@ export function LiveService() {
       ? { administratorId: session.administrator.id, nodeId: view.node.node_id }
       : null;
   const change = scope ? changes.find(scope) : null;
-  const own = change?.intent.kind === "proxy-service" ? change : null;
+  const operation =
+    change?.intent.kind === "proxy-service" ? change.intent.operation : null;
+  const own = operation ? change : null;
   const editable =
     !!view &&
     view.status.mode === "web" &&
@@ -190,8 +192,7 @@ export function LiveService() {
         setBase(next.status.saved.revision);
         setInvalid(false);
       }
-      if (inspect && own?.intent.kind === "proxy-service") {
-        const operation = own.intent.operation;
+      if (inspect && own && operation) {
         setReceipt(null);
         try {
           const original = await controller.resource(
@@ -271,7 +272,6 @@ export function LiveService() {
     setReceipt(null);
     setConfirmation(null);
     const { configuration: _, ...operation } = input;
-    let dispatched = false;
     let token: Token | null = null;
     try {
       token = await changes.begin(
@@ -279,8 +279,11 @@ export function LiveService() {
         { kind: "proxy-service", operation },
         () => current() && !request.signal.aborted,
       );
-      if (!token || !current() || request.signal.aborted) return;
-      dispatched = true;
+      if (!token) return;
+      if (!current() || request.signal.aborted) {
+        changes.notStarted(token);
+        return;
+      }
       const result = await controller.resource(
         session,
         (client, csrf, signal) => client.setProxyService(input, csrf, signal),
@@ -303,7 +306,6 @@ export function LiveService() {
       if (input.enabled || base === input.expected_revision)
         setBase(observedReceipt.revision);
       if (observedReceipt.state === "pending") {
-        setFollowing(true);
         // Retain this submission's journal lease until an exact terminal
         // receipt or uncertainty. Never poll restored/lost-response intents.
         // Both the count and wall-clock budget bound automatic work.
@@ -340,14 +342,10 @@ export function LiveService() {
       if (token) changes.fail(token, apiError(cause));
       if (current() && !request.signal.aborted) setError(apiError(cause));
     } finally {
-      if (token) {
-        if (!dispatched) changes.notStarted(token);
-        changes.release(token);
-      }
-      if (write.current === request) write.current = null;
+      if (token) changes.release(token);
+      write.current = null;
       if (current()) {
         setBusy(false);
-        setFollowing(false);
         void refresh(false);
       }
     }

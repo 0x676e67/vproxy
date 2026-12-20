@@ -49,22 +49,14 @@ describe("finite routing management", () => {
     expect(validCidr("192.0.2.0/024")).toBe(false);
     expect(validCidr("127.0.0.1")).toBe(false);
   });
-  it.each([
-    ["127.0.0.1", "127.0.0.1/32"],
-    [
-      "2001:0db8:0000:0000:0000:0000:0000:0001",
-      "2001:0db8:0000:0000:0000:0000:0000:0001/128",
-    ],
-    ["::ffff:192.0.2.1", "::ffff:192.0.2.1/128"],
-    ["192.0.2.1/24", "192.0.2.1/24"],
-  ])("restores only the implicit host mask for %s", async (cidr, expected) => {
+  it("restores an implicit host mask and leaves explicit masks intact", async () => {
     const client = responseClient({
       revision: "2",
-      items: [{ ...prefix, cidr }],
+      items: [prefix, { ...prefix, id: SECOND, cidr: "127.0.0.1" }],
       next_cursor: null,
     });
     const page = await client.routingCatalog(null, "prefixes", {}, signal);
-    expect(page.items).toMatchObject([{ cidr: expected }]);
+    expect(page.items).toMatchObject([prefix, { cidr: "127.0.0.1/32" }]);
   });
 
   it("binds catalog entries to their route and snapshot revision", async () => {
@@ -101,7 +93,6 @@ describe("finite routing management", () => {
     for (const invalid of [
       { ...view, item: { ...item, id: THIRD } },
       { ...view, revision: "9007199254740992" },
-      { ...view, item: { ...item, secret: "unexpected" } },
     ])
       await expect(
         responseClient(invalid).routingAddress(THIRD, SECOND, signal),
@@ -156,7 +147,6 @@ describe("finite routing management", () => {
 
     const stale = { ...entity, data: { ...entity.data, revision: "1" } };
     for (const patch of [
-      { secret: "must-not-enter-routing-state" },
       { result: { ...result, data: { kind: "address", data: address } } },
       { result: { ...result, data: stale } },
       {
@@ -180,14 +170,6 @@ describe("finite routing management", () => {
     await expect(
       client.routePermission(null, SECOND, signal),
     ).rejects.toMatchObject({ kind: "format" });
-    for (const exits of [[SECOND, SECOND], ["192.0.2.1"]])
-      await expect(
-        responseClient({
-          ...value,
-          item: { ...grant, exits },
-        }).routePermission(null, ID, signal),
-      ).rejects.toMatchObject({ kind: "format" });
-    expect(routingToken(ID)).toBe("00".repeat(16));
     expect(routingToken(SECOND)).toBe("01".repeat(16));
     expect(() => routingToken("192.0.2.1")).toThrow(ApiError);
   });

@@ -166,18 +166,17 @@ export function userSearchPage(
   const limit = options.limit ?? queries["/proxy/users/search"].limit.default;
   if (
     items.length > limit ||
-    (next_cursor !== null && next_cursor === options.after) ||
+    (next_cursor !== null &&
+      (next_cursor === options.after ||
+        items.length !== limit ||
+        options.mode === "id")) ||
     items.some(
       (item, index) =>
         (index > 0 && items[index - 1].id >= item.id) ||
         BigInt(item.revision) > BigInt(revision) ||
-        (!options.include_deleted && item.deleted),
-    ) ||
-    (next_cursor !== null && items.length !== limit) ||
-    (options.mode === "id" &&
-      (items.length > 1 ||
-        items.some((item) => item.id !== options.q) ||
-        next_cursor !== null))
+        (!options.include_deleted && item.deleted) ||
+        (options.mode === "id" && item.id !== options.q),
+    )
   )
     throw new ApiError("format");
   return result;

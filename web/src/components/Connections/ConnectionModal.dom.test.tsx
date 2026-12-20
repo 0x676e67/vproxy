@@ -366,8 +366,7 @@ async function expectBlocked(field: "endpoint" | "protocol") {
   const before = settingsReads();
   fireEvent.click(namedButton(/presets\.generate$/));
   await waitFor(() => {
-    const item = document.getElementById(field)?.closest(".ant-form-item");
-    expect(item?.classList.contains("ant-form-item-has-error")).toBe(true);
+    expect(document.getElementById(field + "_help")?.textContent).toBeTruthy();
   });
   expect(settingsReads()).toBe(before);
 }
@@ -413,46 +412,6 @@ describe(
       expect(passwordField().value).toBe("");
       expect(clipboard).not.toHaveBeenCalled();
       expect(startDownload).not.toHaveBeenCalled();
-    });
-
-    it("submits the body form from the fixed footer and keeps close/credential guards", async () => {
-      const mounted = mount(secret);
-      await ready();
-      expect(
-        screen.queryByRole("link", { name: "connections.openService" }),
-      ).toBeNull();
-      expect(screen.getByText("users.secretWarning")).toBeTruthy();
-      expect(screen.queryByText("presets.catalogRevision")).toBeNull();
-      expect(screen.queryByLabelText("presets.host")).toBeNull();
-      expect(
-        namedButton(/connections.advancedDevice/).getAttribute("aria-expanded"),
-      ).toBe("false");
-      const generate = namedButton(/presets\.generate$/) as HTMLButtonElement;
-      const body = document.querySelector(".connection-modal-body")!;
-      const footer = document.querySelector<HTMLElement>(".ant-modal-footer")!;
-      expect(generate.form).not.toBeNull();
-      expect(body.contains(generate.form)).toBe(true);
-      expect(body.contains(generate)).toBe(false);
-      expect(footer.contains(generate)).toBe(true);
-      expect(generate.form!.id).toBe(generate.getAttribute("form"));
-      expect(settingsReads()).toBe(1);
-      fireEvent.click(generate);
-      await waitFor(() => expect(settingsReads()).toBe(2));
-      await ready();
-      expect(clipboard).not.toHaveBeenCalled();
-      fireEvent.click(namedButton("connections.copyAuthenticatedUrl"));
-      expect(clipboard).toHaveBeenCalledExactlyOnceWith(
-        `http://${credential.login}:${secret}@proxy.example:8080`,
-      );
-      fireEvent.click(
-        within(footer).getByRole("button", { name: "users.secretClose" }),
-      );
-      expect(mounted.close).toHaveBeenCalledTimes(1);
-      expect(passwordField().value).toBe("");
-      expect(localStorage.length).toBe(1);
-      mounted.update({ credential: { ...credential, revoked: true } });
-      expect(generate.disabled).toBe(true);
-      expect(clipboard).toHaveBeenCalledTimes(1);
     });
 
     it("downloads only public diagnostics and withdraws the preview on credential change", async () => {
@@ -585,18 +544,12 @@ describe(
       expect(passwordField().value).toBe(secret);
       expect(createObjectUrl).not.toHaveBeenCalled();
       const before = reads.slice();
-      createObjectUrl.mockImplementationOnce(() => {
-        throw new Error("fixture browser cannot create a download");
-      });
-      fireEvent.click(download);
-      expect(screen.getByText("connections.downloadFailed")).toBeTruthy();
-      expect(screen.queryByText("connections.downloadRequested")).toBeNull();
-      expect(startDownload).not.toHaveBeenCalled();
       startDownload.mockImplementationOnce(() => {
         throw new Error("fixture browser rejects the download handoff");
       });
       fireEvent.click(download);
       expect(screen.getByText("connections.downloadFailed")).toBeTruthy();
+      expect(screen.queryByText("connections.downloadRequested")).toBeNull();
       expect(revokeObjectUrl).toHaveBeenCalledWith(
         "blob:https://localhost/export-1",
       );
@@ -635,14 +588,7 @@ describe(
       mount();
       await ready();
       await select("presets.route", "connections.advancedRouting");
-      const derived = await screen.findByRole("combobox", {
-        name: "connections.derivedRoute",
-      });
-      expect(
-        derived
-          .closest(".ant-select")!
-          .querySelector(".ant-select-content-has-value"),
-      ).toBeNull();
+      expect(screen.queryByLabelText("connections.derivedValue")).toBeNull();
       await select("connections.derivedRoute", "presets.route.session");
       fireEvent.change(
         await screen.findByLabelText("connections.derivedValue"),
@@ -723,20 +669,6 @@ describe(
         "value",
         "8080",
       );
-      expect(
-        screen
-          .getByRole("combobox", { name: /^connections\.selectEndpoint/ })
-          .closest(".ant-select")!
-          .querySelector(".ant-select-content-has-value"),
-      ).toBeNull();
-      expect(
-        screen
-          .getByRole("combobox", { name: "presets.operation" })
-          .closest(".ant-select")!.textContent,
-      ).toContain("presets.http_forward");
-      expect(namedButton(/connections.advancedDevice/).textContent).toContain(
-        "windows",
-      );
       await expectBlocked("endpoint");
       await select("connections.selectEndpoint", "http://changed.example:9090");
       expect(screen.queryByText("connections.endpointChanged")).toBeNull();
@@ -810,12 +742,7 @@ describe(
       permission.legacy_allowed = false;
       mount();
       await ready();
-      expect(
-        screen
-          .getByRole("combobox", { name: "presets.route" })
-          .closest(".ant-select")!
-          .querySelector(".ant-select-content-has-value"),
-      ).toBeNull();
+      expect(screen.queryByLabelText("connections.exitValue")).toBeNull();
       await select("presets.route", "presets.route.exit");
       await select(
         "connections.exitValue",

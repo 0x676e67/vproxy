@@ -9,7 +9,7 @@ import { enums, schemas, type Schema } from "./contract";
 import { ApiError } from "./error";
 import { shape, validCredentialSecret } from "./proxy";
 import { validIp } from "./routing";
-import { validServerIp } from "./targets";
+import { usableServerIp } from "./targets";
 
 export type ListenerProtocol = Schema<"ListenerProtocol">;
 export type EndpointProtocol = Exclude<ListenerProtocol, "auto">;
@@ -41,7 +41,7 @@ function publicHost(value: string): string {
   const host = connectionHost(value);
   if (/[\[\]]/.test(value) && !host.includes(":")) return invalid();
   if (validIp(host)) {
-    if (!validServerIp(host)) return invalid();
+    if (!usableServerIp(host)) return invalid();
   } else {
     try {
       if (new URL(`http://${host}/`).hostname !== host) return invalid();
@@ -153,8 +153,6 @@ function connectionAddress(endpoint: ConnectionEndpoint) {
   if (
     !endpoint ||
     !endpointProtocols.includes(endpoint.protocol) ||
-    typeof endpoint.host !== "string" ||
-    /[^\x21-\x7e]/.test(endpoint.host) ||
     typeof endpoint.port !== "number" ||
     !validConnectionPort(String(endpoint.port))
   )

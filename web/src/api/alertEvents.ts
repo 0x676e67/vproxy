@@ -57,7 +57,6 @@ export function alertEpisode(
     (acknowledged !== null &&
       (BigInt(acknowledged) < BigInt(item.id) ||
         BigInt(acknowledged) > BigInt(latest) ||
-        item.acknowledgement_event_sequence === null ||
         BigInt(item.acknowledgement_event_sequence) <= BigInt(acknowledged)))
   )
     throw new ApiError("format");

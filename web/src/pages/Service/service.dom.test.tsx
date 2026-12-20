@@ -123,11 +123,10 @@ async function mount() {
 }
 
 const button = (key: keyof typeof messages) =>
-  screen.getByRole("button", { name: messages[key] });
+  screen.getByText(messages[key]).closest("button")!;
 
 async function refresh() {
-  const name = messages["service.refresh"];
-  fireEvent.click(await screen.findByRole("button", { name }));
+  await act(async () => fireEvent.click(button("service.refresh")));
 }
 
 async function confirm(action: "start" | "stop" = "start") {
@@ -436,7 +435,7 @@ describe("local service setup", () => {
     expect(button("service.apply")).toHaveProperty("disabled", false);
     expect(button("service.stop")).toHaveProperty("disabled", false);
     expect(
-      screen.getByRole("link", { name: messages["service.users"] }),
+      screen.getByText(messages["service.users"]).closest("a"),
     ).toHaveProperty("pathname", "/users");
 
     delegated = true;

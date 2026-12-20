@@ -97,23 +97,27 @@ function Probe() {
   checkSession = () => controller.check();
   return null;
 }
-const save = () =>
-  screen.getByRole("button", { name: messages["notifications.save"] });
+const button = (key: keyof typeof messages) =>
+  screen.getByText(messages[key], { selector: "button *" }).closest("button")!;
 const enabled = () =>
   screen
-    .getByRole("switch", { name: messages["notifications.enable"] })
+    .getByLabelText(messages["notifications.enable"])
     .getAttribute("aria-checked");
 const notes = () =>
   Object.keys(localStorage).filter((key) =>
     key.startsWith(JOURNAL_PREFIX + "notifications."),
   );
 async function ready() {
-  await waitFor(() => expect(save()).toHaveProperty("disabled", false));
+  await waitFor(() =>
+    expect(button("notifications.save")).toHaveProperty("disabled", false),
+  );
 }
 async function confirm(title: keyof typeof messages) {
   const before = posts.length;
-  fireEvent.click(screen.getByRole("button", { name: messages[title] }));
-  const modal = await screen.findByRole("dialog", { name: messages[title] });
+  fireEvent.click(button(title));
+  const modal = await screen.findByLabelText(messages[title], {
+    selector: '[role="dialog"]',
+  });
   expect(posts).toHaveLength(before);
   fireEvent.click(
     within(modal).getByRole("button", {
@@ -122,11 +126,7 @@ async function confirm(title: keyof typeof messages) {
   );
 }
 function fill(url = change.url) {
-  fireEvent.click(
-    screen.getByRole("switch", {
-      name: messages["notifications.enable"],
-    }),
-  );
+  fireEvent.click(screen.getByLabelText(messages["notifications.enable"]));
   fireEvent.change(screen.getByLabelText(messages["notifications.url"]), {
     target: { value: url },
   });
@@ -147,8 +147,8 @@ describe("webhook settings and original unknown results", () => {
     expect(posts).toHaveLength(0);
     expect(notes()).toHaveLength(0);
 
-    fireEvent.click(screen.getByText(messages["notifications.refresh"]));
-    await ready();
+    await act(async () => fireEvent.click(button("notifications.refresh")));
+    expect(button("notifications.save").disabled).toBe(false);
     expect(enabled()).toBe("true");
     fireEvent.change(screen.getByLabelText(messages["notifications.url"]), {
       target: { value: change.url },
@@ -190,7 +190,7 @@ describe("webhook settings and original unknown results", () => {
     mount();
     await screen.findByText(messages["notifications.result.saved"]);
     expect(posts).toHaveLength(1);
-    expect(save()).toHaveProperty("disabled", true);
+    expect(button("notifications.save")).toHaveProperty("disabled", true);
     await confirm("notifications.finishReview");
     await ready();
     expect(localStorage.getItem(note)).toBeNull();
@@ -238,7 +238,7 @@ describe("webhook settings and original unknown results", () => {
       });
     mount();
     await screen.findByText(deliveryFixture().id);
-    expect(save()).toHaveProperty("disabled", true);
+    expect(button("notifications.save")).toHaveProperty("disabled", true);
     fireEvent.click(
       screen.getByLabelText(messages["notifications.discardHint"]),
     );

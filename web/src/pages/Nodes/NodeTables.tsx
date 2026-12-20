@@ -39,7 +39,7 @@ export default function NodeTables({
       ),
     },
     {
-      title: t(__VPROXY_DEMO__ ? "node.control" : "node.adminApi"),
+      title: t("node.control"),
       width: 160,
       render: (_, node) => <ControlStatus node={node} />,
     },

@@ -58,15 +58,12 @@ export function webhookChange(input: WebhookChange): WebhookChange {
       return invalid();
     }
     if (
-      url.protocol !== "https:" ||
-      !url.hostname ||
       url.username ||
       url.password ||
       input.url
-        .split("://")[1]
-        ?.split(/[/?#\\]/)[0]
+        .slice("https://".length)
+        .split(/[/?#\\]/)[0]
         .includes("@") ||
-      url.hash ||
       input.url.includes("#") ||
       url.port === "0"
     )

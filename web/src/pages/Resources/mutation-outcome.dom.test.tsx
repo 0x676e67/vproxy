@@ -41,10 +41,10 @@ const pool: Pool = {
 };
 const unavailable = () =>
   jsonResponse({ error: { code: "node_unavailable" } }, 502);
-const savedPool = (revision: string, epoch: string, member_count = 0) =>
+const savedPool = (revision: string, member_count = 0) =>
   jsonResponse({
     revision,
-    controller_epoch: epoch,
+    controller_epoch: "1",
     applied: false,
     result: {
       kind: "routing",
@@ -171,31 +171,10 @@ async function submitPool() {
 describe("direct resource changes", () => {
   it("uses the refreshed target and policy for a single confirmed pool preset save", async () => {
     const reply = Promise.withResolvers<Response>();
-    const { catalog, policy, target, writes } = mount(
-      PEER,
-      savedPool("2", "2"),
-      reply.promise,
-    );
+    const { catalog, policy, target, writes } = mount(PEER, reply.promise);
+    catalog.pools = [pool];
     await openPools();
-    policy.saved_revision = "2";
-    catalog.pools = [{ ...pool, revision: "2" }];
-    await submitPool();
-    await screen.findByText(messages["change.saved"]);
-    await screen.findByText(pool.name);
-    expect(writes[0].body).toEqual({
-      expected_target_revision: "7",
-      request: {
-        expected_node_id: PEER,
-        expected_epoch: "2",
-        expected_revision: "1",
-        change: {
-          kind: "routing",
-          data: { action: "create_pool", name: pool.name, family: "v4" },
-        },
-      },
-    });
-
-    // Opening the editor reads a newer policy than the create receipt.
+    // The editor must reread both revisions after the pool list loads.
     policy.saved_revision = "5";
     target.revision = "8";
     fireEvent.click(button("presets.title"));
@@ -211,20 +190,20 @@ describe("direct resource changes", () => {
     await act(async () => fireEvent.click(button("users.save", drawer)));
     const title = await screen.findByText(messages["presets.confirm"]);
     const confirmation = title.closest<HTMLElement>('[role="dialog"]')!;
-    expect(writes).toHaveLength(1);
+    expect(writes).toHaveLength(0);
     const confirm = button("users.confirm", confirmation);
     await act(async () => {
       fireEvent.click(confirm);
       fireEvent.click(confirm);
     });
-    expect(writes).toHaveLength(2);
+    expect(writes).toHaveLength(1);
     expect(confirmation.isConnected).toBe(true);
     expect(button("users.cancel", confirmation).disabled).toBe(true);
     const preset = {
       kind: "pool_preset",
       data: { pool_id: POOL, default_preset: "linux" },
     };
-    expect(writes[1].body).toEqual({
+    expect(writes[0].body).toEqual({
       expected_target_revision: "8",
       request: {
         expected_node_id: PEER,
@@ -262,6 +241,18 @@ describe("direct resource changes", () => {
       expect(button("resources.register").disabled).toBe(false),
     );
     expect(writes).toHaveLength(1);
+    expect(writes[0].body).toEqual({
+      expected_target_revision: "7",
+      request: {
+        expected_node_id: PEER,
+        expected_epoch: "2",
+        expected_revision: "1",
+        change: {
+          kind: "routing",
+          data: { action: "create_pool", name: pool.name, family: "v4" },
+        },
+      },
+    });
     await submitPool();
     await screen.findByText(messages["change.unknown"]);
     expect(button("resources.register").disabled).toBe(true);
@@ -304,8 +295,8 @@ describe("direct resource changes", () => {
   it("removes a member at the reread list revision even if it advanced past the add receipt", async () => {
     const { catalog, policy, writes } = mount(
       null,
-      savedPool("2", "1", 1),
-      savedPool("6", "1"),
+      savedPool("2", 1),
+      savedPool("6"),
     );
     catalog.pools = [pool];
     await openPools();
@@ -366,7 +357,7 @@ describe("direct resource changes", () => {
     expect(writes[0].signal?.aborted).toBe(true);
     await act(() => router.navigate("/resources"));
     await openPools();
-    await act(async () => pending.resolve(savedPool("2", "1")));
+    await act(async () => pending.resolve(savedPool("2")));
     expect(
       screen.queryByText(
         messages["resources.saved"].replace("{revision}", "2"),

@@ -13,8 +13,6 @@ export interface ManagedNode {
   /** Stable opaque identity, independent of a mutable display name. */
   id: string;
   name: string;
-  /** The identity endpoint does not yet describe parent/child relationships. */
-  relationshipsKnown: boolean;
   version?: string;
   os?: string;
   arch?: string;
@@ -25,7 +23,7 @@ export interface ManagedNode {
   zone: string | null;
   /** This relationship describes management, never the route taken by proxy traffic. */
   parentId: string | null;
-  childCount: number | null;
+  childCount: number;
   local: boolean;
   /** Pending enrollment is not a failed connection to an already enrolled node. */
   control: "connected" | "disconnected" | "pending";

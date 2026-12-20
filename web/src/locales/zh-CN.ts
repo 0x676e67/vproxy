@@ -109,12 +109,6 @@ export default {
   "nodes.refresh": "刷新节点",
   "nodes.loading": "正在读取本机节点身份…",
   "nodes.loadFailed": "无法读取节点信息",
-  "nodes.liveNotice": "已从本机管理 API 读取身份信息",
-  "nodes.liveSummary":
-    "查看本机身份与管理员 API 会话。尚未接入的能力保持未知。",
-  "nodes.apiReadSuccessCount": "管理员 API 上次读取成功",
-  "nodes.liveDescription":
-    "当前仅提供本机身份。代理状态、IP 健康、指标、父子关系和配置尚未接入，保持未知。",
   "nodes.health": "IP 健康",
   "nodes.configuration": "配置状态",
   "nodes.search": "搜索节点、地区或父节点",
@@ -136,8 +130,6 @@ export default {
   "node.id": "节点 ID",
   "node.version": "软件版本",
   "node.platform": "系统与架构",
-  "node.relationshipUnknown": "管理关系未知",
-  "node.adminApi": "管理员 API",
   "node.apiReadSuccess": "管理员 API 上次读取成功",
   "node.region": "地区",
   "node.zone": "区域标识",
@@ -203,9 +195,6 @@ export default {
   "config.unconfirmed": "回执未知",
   "config.notEnrolled": "尚未接入",
   "config.readOnly": "此处仅展示样例版本；未实现保存、下发或应用配置。",
-  "config.unavailable":
-    "当前管理 API 尚未提供配置与应用回执，版本保持未知。此界面不会修改配置。",
-  "health.unavailable": "尚未接入健康观测，不执行探测",
   "form.add": "新增节点样例",
   "form.title": "新增本地节点样例",
   "form.notice":

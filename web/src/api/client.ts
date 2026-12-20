@@ -333,8 +333,7 @@ export class ManagementClient {
     } = {},
   ): Promise<ReadResult<Path>> {
     const route = reads[path];
-    const prefix =
-      peer == null ? "" : `/targets/${encodeURIComponent(decode("Id", peer))}`;
+    const prefix = peer == null ? "" : `/targets/${decode("Id", peer)}`;
     const url = prefix + endpoint(path, route.params, params);
     const suffix = query === undefined ? "" : queryString(path, query);
     const value = await this.request(url + suffix, signal, route);
@@ -910,11 +909,10 @@ export class ManagementClient {
     options: UserSearchOptions,
     signal: AbortSignal,
   ) {
+    // The generated query already validates names. Exact IDs also forbid cursors.
+    if (options.mode === "id") userSearchQuery(options);
     return userSearchPage(
-      await this.get("/proxy/users/search", signal, {
-        peer,
-        query: userSearchQuery(options),
-      }),
+      await this.get("/proxy/users/search", signal, { peer, query: options }),
       options,
     );
   }

@@ -27,7 +27,7 @@ import {
   type UserSearchInput,
   type UserSearchOptions,
 } from "../../api/proxy";
-import { MAX_TARGETS, TARGET_PAGE_SIZE, type Target } from "../../api/targets";
+import { MAX_TARGETS, TARGET_PAGE_SIZE } from "../../api/targets";
 import { useManagement } from "../../auth/context";
 import { useSessionRead } from "../../hooks/useSessionRead";
 import { useMessages, type MessageKey } from "../../hooks/useMessages";
@@ -39,13 +39,13 @@ export type UserLocation = {
   includeDeleted: boolean;
 };
 
-const LOCAL = "local";
 type DirectoryQuery = {
   cursors: (string | undefined)[];
-  known: Map<string, Target>;
+  known: Map<string, string>;
 };
 type Group = {
-  target: Target | null;
+  targetId: string | null;
+  label: string | null;
   status: "unread" | "reading" | "ready" | "cancelled" | "failed";
   cursors: (string | undefined)[];
   page: Page<ProxyUser> | null;
@@ -69,8 +69,7 @@ export default function CrossNodeSearch({
   onLocate: (location: UserLocation) => void;
 }) {
   const { t } = useMessages();
-  const caption = (target: Target | null) =>
-    target ? `${target.name} · ${target.node_id}` : t("control.localScope");
+  const local = t("control.localScope");
   const { controller, state } = useManagement();
   const [generation] = useState(controller.generation);
   const { session } = state;
@@ -96,7 +95,8 @@ export default function CrossNodeSearch({
           signal,
         );
         const known = new Map(query.known);
-        for (const target of page.items) known.set(target.node_id, target);
+        for (const { node_id, name } of page.items)
+          known.set(node_id, `${name} · ${node_id}`);
         if (known.size > MAX_TARGETS) throw new ApiError("format");
         return { known, page };
       },
@@ -107,9 +107,8 @@ export default function CrossNodeSearch({
   const directory = directoryRead.value?.page;
   const known = directoryRead.value?.known ?? query.known;
   const directoryCursors = query.cursors;
-  const [selected, setSelected] = useState<string[]>([]);
+  const [selected, setSelected] = useState<(string | null)[]>([]);
   const [includeDeleted, setIncludeDeleted] = useState(false);
-  const [searchError, setSearchError] = useState<ApiError | null>(null);
   const blocked = searching || directoryRead.loading || !available;
   const usable = () =>
     mounted.current && available && controller.generation() === generation;
@@ -140,7 +139,6 @@ export default function CrossNodeSearch({
     active.current?.abort();
     applied.current = null;
     setGroups([]);
-    setSearchError(null);
   };
   const cancel = () => {
     ++serial.current;
@@ -169,7 +167,7 @@ export default function CrossNodeSearch({
     const update = (next: Group) =>
       setGroups((previous) =>
         previous.map((entry) =>
-          entry.target?.node_id === next.target?.node_id ? next : entry,
+          entry.targetId === next.targetId ? next : entry,
         ),
       );
     update({ ...group, status: "reading", page: null, error: null });
@@ -178,7 +176,7 @@ export default function CrossNodeSearch({
       const page = await controller.resource(
         session,
         (client, _csrf, signal) =>
-          client.userSearch(group.target?.node_id ?? null, query, signal),
+          client.userSearch(group.targetId, query, signal),
         read.signal,
       );
       if (!current(read)) return false;
@@ -205,38 +203,30 @@ export default function CrossNodeSearch({
   };
 
   const search = async (fields: UserSearchInput): Promise<void> => {
-    if (!usable() || active.current || selected.length === 0) return;
+    if (!selected.length) return;
+    const read = begin();
+    if (!read) return;
     const options: UserSearchOptions = {
       mode: fields.mode,
       q: trimSearch(fields.q),
       limit: queries["/proxy/users/search"].limit.default,
       include_deleted: includeDeleted,
     };
-    let initial: Group[];
-    try {
-      initial = selected.map((key): Group => {
-        const target = known.get(key);
-        if (key !== LOCAL && !target) throw new ApiError("format");
-        return {
-          target: target ?? null,
-          status: "unread",
-          cursors: [undefined],
-          page: null,
-          error: null,
-        };
-      });
-    } catch (failure) {
-      setSearchError(apiError(failure));
-      return;
-    }
-    const read = begin();
-    if (!read) return;
+    // Selection comes from this directory, which retains all earlier pages.
+    // The selected ID alone decides where a search runs.
+    const initial = selected.map((targetId): Group => ({
+      targetId,
+      label: targetId === null ? null : known.get(targetId)!,
+      status: "unread",
+      cursors: [undefined],
+      page: null,
+      error: null,
+    }));
     applied.current = options;
-    setSearchError(null);
     setGroups(initial);
     try {
       for (const group of initial) {
-        if (!(await readGroup(read, group, options, [undefined]))) break;
+        if (!(await readGroup(read, group, options, group.cursors))) break;
       }
     } finally {
       finish(read);
@@ -266,12 +256,12 @@ export default function CrossNodeSearch({
       finish(read);
     }
   };
-  const choose = (values: SetStateAction<string[]>) => {
+  const choose = (values: SetStateAction<(string | null)[]>) => {
     if (!usable()) return;
     reset();
     setSelected(values);
   };
-  const toggle = (key: string) =>
+  const toggle = (key: string | null) =>
     choose((previous) =>
       previous.includes(key)
         ? previous.filter((value) => value !== key)
@@ -280,7 +270,7 @@ export default function CrossNodeSearch({
   const locate = (group: Group, user: ProxyUser) => {
     if (!usable() || active.current || !applied.current) return;
     onLocate({
-      targetId: group.target?.node_id ?? null,
+      targetId: group.targetId,
       userId: user.id,
       includeDeleted: applied.current.include_deleted === true,
     });
@@ -328,7 +318,7 @@ export default function CrossNodeSearch({
             <Space wrap>
               <Button
                 disabled={!available}
-                onClick={() => choose([LOCAL, ...known.keys()])}
+                onClick={() => choose([null, ...known.keys()])}
               >
                 {t("users.crossSelectLoaded")}
               </Button>
@@ -342,11 +332,11 @@ export default function CrossNodeSearch({
             <div style={{ maxHeight: 240, overflowY: "auto" }}>
               <Space orientation="vertical" className="full-width">
                 <Checkbox
-                  checked={selected.includes(LOCAL)}
+                  checked={selected.includes(null)}
                   disabled={!available}
-                  onChange={() => toggle(LOCAL)}
+                  onChange={() => toggle(null)}
                 >
-                  {caption(null)}
+                  {local}
                 </Checkbox>
                 {directory?.items.map((target) => (
                   <Checkbox
@@ -356,7 +346,7 @@ export default function CrossNodeSearch({
                     onChange={() => toggle(target.node_id)}
                   >
                     <span className="managed-identifier">
-                      {caption(target)}
+                      {known.get(target.node_id)}
                     </span>
                   </Checkbox>
                 ))}
@@ -464,9 +454,6 @@ export default function CrossNodeSearch({
             </Space>
           </Space>
         </Form>
-        {searchError && (
-          <Alert type="error" showIcon title={t(errorMessage(searchError))} />
-        )}
         {groups.length > 0 && (
           <>
             <Typography.Text role="status" aria-live="polite">
@@ -474,17 +461,17 @@ export default function CrossNodeSearch({
             </Typography.Text>
             <Collapse
               items={groups.map((group) => ({
-                key: group.target?.node_id ?? LOCAL,
+                key: group.targetId ?? "local",
                 label: (
                   <Space wrap>
                     <span className="managed-identifier">
-                      {caption(group.target)}
+                      {group.label ?? local}
                     </span>
                     <Tag>{t(statusKeys[group.status])}</Tag>
                   </Space>
                 ),
                 children: (
-                  <section aria-label={caption(group.target)}>
+                  <section aria-label={group.label ?? local}>
                     <Space orientation="vertical" className="full-width">
                       {group.error && (
                         <Alert

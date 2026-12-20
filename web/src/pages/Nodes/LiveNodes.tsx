@@ -111,11 +111,11 @@ export default function LiveNodes() {
   useSyncExternalStore(changes.subscribe, changes.snapshot);
   const administratorId = state.session?.administrator.id;
   const [view, setView] = useState<{
-    node: NodeView | null;
-    policy: PolicyStatus | null;
+    node: NodeView;
+    policy: PolicyStatus;
     targets: TargetPage | null;
-    loading: boolean;
-  }>({ node: null, policy: null, targets: null, loading: true });
+  } | null>(null);
+  const [loading, setLoading] = useState(true);
   const [error, setError] = useState<ApiError | null>(null);
   const [busy, setBusy] = useState(false);
   const [includeRetired, setIncludeRetired] = useState(false);
@@ -140,14 +140,9 @@ export default function LiveNodes() {
   const editorId = useRef(0);
   const mounted = useRef(false);
   const lastNode = useRef<string | null>(null);
-  const nodeId = view.node?.node_id ?? lastNode.current;
+  const nodeId = view?.node.node_id ?? lastNode.current;
   const scope: Scope | null =
-    state.session && nodeId
-      ? {
-          administratorId: state.session.administrator.id,
-          nodeId,
-        }
-      : null;
+    administratorId && nodeId ? { administratorId, nodeId } : null;
   const change = scope ? changes.find(scope) : null;
   const drains = scope ? changes.pendingDrains(scope) : [];
   const pendingTarget = change
@@ -165,8 +160,8 @@ export default function LiveNodes() {
       !scope ||
       !mounted.current ||
       state.busy ||
-      view.loading ||
-      !view.node ||
+      loading ||
+      !view ||
       error ||
       epoch !== controller.generation() ||
       read.current ||
@@ -206,7 +201,7 @@ export default function LiveNodes() {
       const request = new AbortController();
       read.current = request;
       setError(null);
-      setView((current) => ({ ...current, loading: true }));
+      setLoading(true);
       const current = () =>
         !request.signal.aborted && epoch === controller.generation();
       const targetId =
@@ -245,7 +240,7 @@ export default function LiveNodes() {
           // A remount only learns its node after listing it.
           invalidate(node.node_id);
           lastNode.current = node.node_id;
-          setView({ node, policy, targets: result.targets, loading: false });
+          setView({ node, policy, targets: result.targets });
           return;
         }
         const { target } = result;
@@ -255,34 +250,25 @@ export default function LiveNodes() {
             owner: policyOwner(policy),
             target,
           })
-        ) {
-          setView((previous) => ({ ...previous, loading: false }));
+        )
           return;
-        }
-        setView(({ targets }) => ({
-          node,
-          policy,
-          loading: false,
-          targets:
-            targets && targetId
-              ? {
-                  ...targets,
-                  items: targets.items.flatMap((row) =>
-                    row.node_id !== targetId ? [row] : target ? [target] : [],
-                  ),
-                }
-              : targets,
-        }));
+        setView((previous) => {
+          const targets = previous?.targets ?? null;
+          if (!targets || !targetId) return { node, policy, targets };
+          const items = targets.items.flatMap((row) =>
+            row.node_id !== targetId ? [row] : target ? [target] : [],
+          );
+          return { node, policy, targets: { ...targets, items } };
+        });
       } catch (failure) {
         if (!current()) return;
         setError(apiError(failure));
-        setView((previous) =>
-          review
-            ? { ...previous, loading: false }
-            : { node: null, policy: null, targets: null, loading: false },
-        );
+        if (!review) setView(null);
       } finally {
-        if (read.current === request) read.current = null;
+        if (read.current === request) {
+          read.current = null;
+          if (current()) setLoading(false);
+        }
       }
     },
     [
@@ -313,17 +299,18 @@ export default function LiveNodes() {
       write.current?.abort();
     };
   }, [epoch, reset]);
+  // Submitting and ending review share the editor's exclusive write slot.
   const runChange = async <T,>(
-    intent: ControlEdit,
-    work: SessionWork<T>,
     id: number,
+    action:
+      { intent: ControlEdit; work: SessionWork<T> } | { review: NodeChange },
     external?: AbortSignal,
   ): Promise<T | undefined> => {
     const session = state.session;
     if (
       !session ||
       !scope ||
-      !view.node ||
+      !view ||
       error ||
       state.busy ||
       read.current ||
@@ -342,21 +329,32 @@ export default function LiveNodes() {
     const current = () =>
       mounted.current &&
       write.current === request &&
+      !signal.aborted &&
       controller.generation() === epoch &&
       editorId.current === id &&
       lastNode.current === scope.nodeId;
     setBusy(true);
-    setError(null);
     try {
+      if ("review" in action) {
+        const valid = () =>
+          current() &&
+          controller.snapshot().session === session &&
+          !controller.snapshot().busy;
+        if (
+          (await changes.continue(action.review.token, epoch, valid)) &&
+          valid()
+        )
+          closeEditor();
+        return undefined;
+      }
       return await controller.submitNode(
         session,
-        { scope, intent, signal, current },
-        work,
+        { scope, intent: action.intent, signal, current },
+        action.work,
       );
     } catch (failure) {
       // The journal owns the error for a dispatched write.
-      if (current() && !signal.aborted && !changes.find(scope))
-        setError(apiError(failure));
+      if (current() && !changes.find(scope)) setError(apiError(failure));
       return undefined;
     } finally {
       if (write.current === request) {
@@ -370,7 +368,7 @@ export default function LiveNodes() {
     work: SessionWork,
     id: number,
   ): Promise<boolean> => {
-    const result = await runChange(intent, work, id);
+    const result = await runChange(id, { intent, work });
     if (
       result === undefined ||
       !mounted.current ||
@@ -414,54 +412,10 @@ export default function LiveNodes() {
       id,
     );
   };
-  const continueChange = async () => {
-    const session = state.session;
-    if (
-      !session ||
-      !scope ||
-      !change ||
-      state.busy ||
-      read.current ||
-      write.current ||
-      error ||
-      !mounted.current ||
-      epoch !== controller.generation()
-    )
-      return;
-    const request = new AbortController();
-    write.current = request;
-    const id = editorId.current;
-    const current = () =>
-      mounted.current &&
-      write.current === request &&
-      !request.signal.aborted &&
-      controller.generation() === epoch &&
-      controller.snapshot().session === session &&
-      !controller.snapshot().busy &&
-      editorId.current === id &&
-      lastNode.current === scope.nodeId;
-    setBusy(true);
-    try {
-      if (await changes.continue(change.token, epoch, current)) {
-        if (!current()) return;
-        closeEditor();
-        setError(null);
-      }
-    } finally {
-      if (write.current === request) {
-        write.current = null;
-        if (mounted.current) setBusy(false);
-      }
-    }
-  };
   const readDisabled =
-    busy || state.busy || view.loading || change?.phase === "pending";
+    busy || state.busy || loading || change?.phase === "pending";
   const disabled =
-    readDisabled ||
-    !!error ||
-    !view.node ||
-    !scope ||
-    !changes.available(scope);
+    readDisabled || !!error || !view || !scope || !changes.available(scope);
   function searchTargets(value: string, retired = includeRetired) {
     if (
       readDisabled ||
@@ -501,7 +455,7 @@ export default function LiveNodes() {
       )}
     />
   ) : null;
-  const owner = view.policy && policyOwner(view.policy);
+  const runtimeBlocked = busy || state.busy || loading || !!error;
   return (
     <PageContainer
       className="management-page"
@@ -510,7 +464,7 @@ export default function LiveNodes() {
       extra={
         <Space wrap>
           <Button
-            loading={view.loading}
+            loading={loading}
             disabled={busy || change?.phase === "pending"}
             onClick={() => refresh()}
           >
@@ -518,7 +472,7 @@ export default function LiveNodes() {
           </Button>
           <Button
             type="primary"
-            disabled={disabled || !view.node}
+            disabled={disabled}
             onClick={() => openEditor({ kind: "setup", target: null })}
           >
             {t("setup.title")}
@@ -531,11 +485,11 @@ export default function LiveNodes() {
           <ChangeReview
             change={change}
             epoch={epoch}
-            reading={view.loading}
+            reading={loading}
             blocked={busy || state.busy}
             readFailed={!!error}
             read={() => void refresh(change)}
-            proceed={() => void continueChange()}
+            proceed={() => void runChange(editorId.current, { review: change })}
           />
         )}
         {change?.intent.kind === "proxy-service" && (
@@ -605,7 +559,7 @@ export default function LiveNodes() {
             action={<Button onClick={() => refresh()}>{t("api.retry")}</Button>}
           />
         )}
-        {owner?.controller_node_id && (
+        {view?.policy.controller_node_id && (
           <Alert
             type="warning"
             showIcon
@@ -614,7 +568,7 @@ export default function LiveNodes() {
           />
         )}
         <div className="node-local">
-          {!view.node && (
+          {!view && (
             <ProCard
               className="node-card live-node-card"
               title={t("node.local")}
@@ -623,7 +577,7 @@ export default function LiveNodes() {
               <FirstUse policy={null} unavailable />
             </ProCard>
           )}
-          {view.node && (
+          {view && (
             <ProCard
               className="node-card live-node-card"
               title={
@@ -646,7 +600,7 @@ export default function LiveNodes() {
                     {
                       key: "runtime",
                       label: t("users.proxyState"),
-                      children: view.policy ? t(policyState(view.policy)) : "—",
+                      children: t(policyState(view.policy)),
                     },
                     {
                       key: "server-ip",
@@ -673,10 +627,7 @@ export default function LiveNodes() {
                     {t("traffic.open")}
                   </Link>
                 </div>
-                <FirstUse
-                  policy={view.policy}
-                  unavailable={disabled || !!error}
-                />
+                <FirstUse policy={view.policy} unavailable={disabled} />
                 <NodeOperations
                   identity={`${epoch}:${view.node.node_id}`}
                   pending={pendingTarget === null}
@@ -688,7 +639,7 @@ export default function LiveNodes() {
                   <RuntimeStatus
                     localNodeId={view.node.node_id}
                     target={null}
-                    unavailable={busy || state.busy || view.loading || !!error}
+                    unavailable={runtimeBlocked}
                   />
                   <Collapse
                     ghost
@@ -715,13 +666,12 @@ export default function LiveNodes() {
                                 {
                                   key: "saved",
                                   label: t("users.savedRevision"),
-                                  children: view.policy?.saved_revision ?? "—",
+                                  children: view.policy.saved_revision,
                                 },
                                 {
                                   key: "applied",
                                   label: t("users.appliedRevision"),
-                                  children:
-                                    view.policy?.applied_revision ?? "—",
+                                  children: view.policy.applied_revision ?? "—",
                                 },
                               ]}
                             />
@@ -763,15 +713,14 @@ export default function LiveNodes() {
                                 {
                                   key: "owner",
                                   label: t("control.controller"),
-                                  children: owner
-                                    ? (owner.controller_node_id ??
-                                      t("control.localScope"))
-                                    : "—",
+                                  children:
+                                    view.policy.controller_node_id ??
+                                    t("control.localScope"),
                                 },
                                 {
                                   key: "epoch",
                                   label: t("control.epoch"),
-                                  children: owner?.epoch ?? "—",
+                                  children: view.policy.controller_epoch,
                                 },
                               ]}
                             />
@@ -780,12 +729,11 @@ export default function LiveNodes() {
                             </Typography.Paragraph>
                             <Space wrap>
                               <Button
-                                disabled={disabled || !owner}
+                                disabled={disabled}
                                 onClick={() =>
-                                  owner &&
                                   openEditor({
                                     kind: "grant",
-                                    expectedEpoch: owner.epoch,
+                                    expectedEpoch: view.policy.controller_epoch,
                                   })
                                 }
                               >
@@ -794,14 +742,13 @@ export default function LiveNodes() {
                               <Button
                                 danger
                                 disabled={
-                                  disabled || !owner?.controller_node_id
+                                  disabled || !view.policy.controller_node_id
                                 }
                                 onClick={() =>
-                                  owner &&
                                   openEditor({
                                     kind: "confirm",
                                     action: "takeover",
-                                    expectedEpoch: owner.epoch,
+                                    expectedEpoch: view.policy.controller_epoch,
                                   })
                                 }
                               >
@@ -818,7 +765,7 @@ export default function LiveNodes() {
             </ProCard>
           )}
         </div>
-        {view.targets && !view.targets.controller_available && (
+        {view?.targets && !view.targets.controller_available && (
           <Alert type="warning" showIcon title={t("control.tlsUnavailable")} />
         )}
         <Typography.Title level={2} className="management-section-title">
@@ -865,7 +812,7 @@ export default function LiveNodes() {
           <Alert type="error" showIcon title={t("control.searchInvalid")} />
         )}
         <div className="node-grid">
-          {view.targets?.items.map((target) => (
+          {view?.targets?.items.map((target) => (
             <ProCard
               key={target.node_id}
               className="node-card live-node-card"
@@ -938,15 +885,11 @@ export default function LiveNodes() {
                   <Typography.Text type="secondary">
                     {t("control.egressHint")}
                   </Typography.Text>
-                  {view.node && (
-                    <RuntimeStatus
-                      localNodeId={view.node.node_id}
-                      target={target}
-                      unavailable={
-                        busy || state.busy || view.loading || !!error
-                      }
-                    />
-                  )}
+                  <RuntimeStatus
+                    localNodeId={view.node.node_id}
+                    target={target}
+                    unavailable={runtimeBlocked}
+                  />
                   <Collapse
                     ghost
                     items={[
@@ -988,7 +931,7 @@ export default function LiveNodes() {
 
                             <Space wrap>
                               <Button
-                                disabled={disabled || !view.node}
+                                disabled={disabled}
                                 onClick={() =>
                                   openEditor({ kind: "setup", target })
                                 }
@@ -1040,7 +983,7 @@ export default function LiveNodes() {
             </ProCard>
           ))}
         </div>
-        {!view.loading && filter && view.targets?.items.length === 0 && (
+        {!loading && filter && view?.targets?.items.length === 0 && (
           <Empty
             image={Empty.PRESENTED_IMAGE_SIMPLE}
             description={t("control.searchEmpty")}
@@ -1048,11 +991,11 @@ export default function LiveNodes() {
         )}
         <CursorPager
           pages={pages}
-          next={view.targets?.next_cursor}
+          next={view?.targets?.next_cursor}
           disabled={readDisabled}
         />
       </Space>
-      {editor?.kind === "setup" && view.node && (
+      {editor?.kind === "setup" && view && (
         <NodeSetupGuide
           key={`${view.node.node_id}:${editor.id}`}
           node={view.node}
@@ -1060,15 +1003,17 @@ export default function LiveNodes() {
           controllerAvailable={view.targets?.controller_available ?? false}
           register={(value, signal) =>
             runChange(
-              {
-                kind: "target",
-                action: "register",
-                targetId: value.node_id,
-                expectedRevision: null,
-              },
-              (client, csrf, request) =>
-                client.configureTarget(value, null, csrf, request),
               editor.id,
+              {
+                intent: {
+                  kind: "target",
+                  action: "register",
+                  targetId: value.node_id,
+                  expectedRevision: null,
+                },
+                work: (client, csrf, request) =>
+                  client.configureTarget(value, null, csrf, request),
+              },
               signal,
             )
           }

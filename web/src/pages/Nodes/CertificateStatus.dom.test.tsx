@@ -111,14 +111,9 @@ beforeEach(() => {
 function Host() {
   controller = useManagement().controller;
   const [nodeId, setNodeId] = useState(LOCAL);
-  const [rendered, setRendered] = useState(0);
   return (
     <>
       <button onClick={() => setNodeId(PEER)}>test.node</button>
-      <button onClick={() => setRendered((value) => value + 1)}>
-        test.render
-      </button>
-      <output data-testid="render-count">{rendered}</output>
       <ManagementGate>
         <p>Local node remains visible</p>
         <CertificateStatus disabled={false} nodeId={nodeId} />
@@ -176,8 +171,6 @@ describe("local loaded certificate panel", () => {
     expect(
       screen.queryByRole("button", { name: messages["acme.title"] }),
     ).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: "test.render" }));
-    expect(screen.getByTestId("render-count").textContent).toBe("1");
     expect(reads()).toHaveLength(1);
     readStatus = async () => {
       const value = status();

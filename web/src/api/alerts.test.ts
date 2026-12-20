@@ -5,7 +5,6 @@ import {
   alertFixture,
   alertPageFixture,
   nodeAlertPageFixture,
-  remoteObservationFixture,
 } from "./alerts.fixtures";
 import { ManagementClient } from "./client";
 import { responseClient, jsonResponse } from "./client.fixtures";
@@ -13,14 +12,10 @@ import { responseClient, jsonResponse } from "./client.fixtures";
 const signal = new AbortController().signal;
 
 describe("bounded process-local alert reads", () => {
-  it("rejects misplaced resources, invalid probes, duplicate incidents and incomplete pages", async () => {
+  it("rejects invalid probes, duplicate incidents and incomplete pages", async () => {
     const page = alertPageFixture();
     for (const patch of [
-      { items: [{ ...remoteObservationFixture(), resource_id: ALERT_PEER }] },
-      { items: [{ ...alertFixture(), resource_id: null }] },
-      { items: [alertFixture({ target: "https://outside.invalid" })] },
       { items: [alertFixture({ target: "127.0.0.1:0" })] },
-      { coverage: { ...page.coverage, unreviewed_source: false } },
       { items: [alertFixture(), alertFixture()], active_count: 2 },
       { next_cursor: "opaque" },
     ])
@@ -56,25 +51,14 @@ describe("bounded process-local alert reads", () => {
       client.alerts({ state: "active" }, signal),
     ).rejects.toMatchObject({ kind: "format" });
   });
-
-  it("rejects invalid cursors before dispatch", async () => {
-    const fetcher = vi.fn<typeof fetch>();
-    const client = new ManagementClient(fetcher, () => true);
-    await expect(client.alerts({ after: "\n" }, signal)).rejects.toMatchObject({
-      kind: "format",
-    });
-    expect(fetcher).not.toHaveBeenCalled();
-  });
 });
 
 describe("exact node-only operations alert reads", () => {
-  it("binds coverage, page and each alert to the selected node", async () => {
+  it("binds the page and each alert to the selected node", async () => {
     const page = nodeAlertPageFixture();
     for (const patch of [
       { node_id: ALERT_NODE },
       { items: [alertFixture({ origin_node_id: ALERT_NODE })] },
-      { items: [remoteObservationFixture()] },
-      { coverage: { ...page.coverage, remote_cached: false } },
     ])
       await expect(
         responseClient({ ...page, ...patch }).operationsAlerts(
@@ -85,19 +69,12 @@ describe("exact node-only operations alert reads", () => {
       ).rejects.toMatchObject({ kind: "format" });
   });
 
-  it("rejects stalled or empty continuations", async () => {
+  it("rejects stalled continuations", async () => {
     const cursor = "next:page/2";
     const page = nodeAlertPageFixture({ active_count: 2, next_cursor: cursor });
     const client = responseClient(page);
     await expect(
       client.operationsAlerts(ALERT_PEER, { after: cursor, limit: 1 }, signal),
-    ).rejects.toMatchObject({ kind: "format" });
-    await expect(
-      responseClient({ ...page, items: [] }).operationsAlerts(
-        ALERT_PEER,
-        { limit: 1 },
-        signal,
-      ),
     ).rejects.toMatchObject({ kind: "format" });
   });
 

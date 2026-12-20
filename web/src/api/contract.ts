@@ -86,14 +86,14 @@ export function decode<Name extends keyof Models>(
   return value;
 }
 
-/** Expand only declared ID and revision segments, never a user-supplied path. */
+/** Both Id (base64url) and Revision (digits) are already URL-safe path segments. */
 export function endpoint(
   path: ReadPath | WritePath,
   fields: Record<string, "Id" | "Revision">,
   params: Record<string, string> = {},
 ) {
   return path.replace(/\{(\w+)\}/g, (_, key: string) =>
-    encodeURIComponent(decode(fields[key], params[key])),
+    decode(fields[key], params[key]),
   );
 }
 

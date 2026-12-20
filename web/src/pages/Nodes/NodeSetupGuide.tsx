@@ -16,7 +16,7 @@ import {
   Typography,
 } from "antd";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { apiError, type ApiError, type NodeView } from "../../api/client";
+import type { NodeView } from "../../api/client";
 import { errorMessage } from "../../api/messages";
 import {
   targetEligible,
@@ -56,12 +56,15 @@ export default function NodeSetupGuide({
   const [form] = Form.useForm<TargetInput>();
   const [step, setStep] = useState(target ? 4 : 0);
   const [saved, setSaved] = useState(target);
-  const [saving, setSaving] = useState(false);
-  const [uncertain, setUncertain] = useState(false);
+  const [registration, setRegistration] = useState<
+    "ready" | "saving" | "unknown"
+  >("ready");
+  const saving = registration === "saving";
+  const uncertain = registration === "unknown";
   const [preparation, setPreparation] = useState<"new" | "existing">(
     target ? "existing" : "new",
   );
-  const [saveError, setSaveError] = useState<ApiError | null>(null);
+  const [saveError, setSaveError] = useState<SetupIssue | null>(null);
   const pending = useRef<AbortController | null>(null);
   const [verificationRequested, setVerificationRequested] = useState(false);
   const verificationBlocked = !saved || !targetEligible(saved);
@@ -111,32 +114,19 @@ export default function NodeSetupGuide({
     }
     const request = new AbortController();
     pending.current = request;
-    setSaving(true);
+    setRegistration("saving");
     setSaveError(null);
-    const current = () =>
-      !request.signal.aborted && generation === controller.generation();
-    try {
-      // The page owns registration admission and its uncertain result. Closing
-      // this guide must not discard that note or admit a second registration.
-      const result = await register(value, request.signal);
-      if (!current()) return;
-      if (!result) {
-        setUncertain(true);
-        return;
-      }
+    // LiveNodes records failed or interrupted submissions in the journal.
+    // Only a returned target allows verification of this registration.
+    const result = await register(value, request.signal);
+    pending.current = null;
+    if (request.signal.aborted || generation !== controller.generation())
+      return;
+    setRegistration(result ? "ready" : "unknown");
+    if (result) {
       setSaved(result);
       setStep(4);
       registered();
-    } catch (failure) {
-      if (current()) {
-        // Even a malformed/lost response may follow a committed registration.
-        // This mounted guide cannot issue another POST; recover from the list.
-        setUncertain(true);
-        setSaveError(apiError(failure));
-      }
-    } finally {
-      pending.current = null;
-      if (current()) setSaving(false);
     }
   };
   const details = (text: string, title = t("setup.commands")) => (

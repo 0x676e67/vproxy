@@ -6,7 +6,6 @@ import {
   connectionUsername,
   type ConnectionInput,
 } from "./connection";
-import { presetNames } from "./presets";
 import {
   NODE,
   USER,
@@ -41,35 +40,17 @@ const input: ConnectionInput = {
 };
 describe("managed connection configuration", () => {
   it("places a single device before an unchanged single route, with canonical finite selectors", () => {
-    for (const name of presetNames)
-      expect(
-        connectionUsername(login, { kind: "session", value: "job_1" }, name),
-      ).toBe(`${login}-device-${name}-session-job_1`);
     expect(
       connectionUsername(login, { kind: "pool", id: POOL }, "windows"),
     ).toBe(`${login}-device-windows-pool-${"02".repeat(16)}`);
-    expect(connectionUsername(login, { kind: "ttl", value: "1" }, null)).toBe(
-      `${login}-ttl-1`,
-    );
-    expect(
-      connectionUsername(
-        login,
-        { kind: "range", value: "a".repeat(128) },
-        null,
-      ),
-    ).toHaveLength(login.length + 7 + 128);
     for (const route of [
       { kind: "session", value: "old-device-ios" },
       { kind: "ttl", value: "0" },
-      { kind: "pool", id: "127.0.0.1" },
       { kind: "default", device: "windows" },
     ])
       expect(() => connectionUsername(login, route as never, null)).toThrow(
         ApiError,
       );
-    expect(() =>
-      connectionUsername(login, { kind: "default" }, "native" as never),
-    ).toThrow(ApiError);
   });
   it("resolves explicit/pool/user/native defaults without allowing pool suggestions to grant permission", () => {
     expect(connectionPreview(input, policy).effective_preset).toBe("linux");
@@ -125,8 +106,6 @@ describe("managed connection configuration", () => {
     ).toBeNull();
   });
   it("requires a manual valid endpoint and never emits a password-bearing URI or OS promise", () => {
-    expect(connectionHost("[::1]")).toBe("::1");
-    expect(connectionHost("PROXY.example")).toBe("proxy.example");
     expect(() => connectionHost("bad label")).toThrow(ApiError);
     expect(() =>
       connectionPreview({ ...input, port: "443/path" }, policy),

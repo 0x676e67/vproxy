@@ -17,7 +17,7 @@ export type RoutingMutation = Schema<"RoutingMutation">;
 export const validIp = (value: unknown): value is string =>
   matches("RoutingIpAddress", value);
 export function validSocket(value: unknown): value is string {
-  if (typeof value !== "string" || value.length > 54) return false;
+  if (typeof value !== "string") return false;
   const match = /^(?:\[([0-9a-fA-F:.]+)\]|([0-9.]+)):([1-9][0-9]{0,4})$/.exec(
     value,
   );

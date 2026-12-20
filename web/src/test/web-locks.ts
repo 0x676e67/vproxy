@@ -1,160 +1,61 @@
-/** Test-only exclusive Web Locks subset. It deliberately has no timeout,
- * expiry or steal path: the returned callback promise owns the lock. */
+/** Journal scopes use ifAvailable. Registry writes wait in order and may time out. */
 export function createTestLocks(): Pick<LockManager, "request"> {
-  type Pending = {
-    callback: (lock: Lock | null) => unknown | PromiseLike<unknown>;
-    resolve: (value: unknown) => void;
-    reject: (reason: unknown) => void;
-    signal?: AbortSignal;
-    abort?: () => void;
-  };
-  type Queue = { held: boolean; waiting: Pending[] };
-  const queues = new Map<string, Queue>();
+  const queues = new Map<string, PromiseWithResolvers<void>[]>();
 
-  function drain(name: string, queue: Queue): void {
-    if (queue.held) return;
-    const pending = queue.waiting.shift();
-    if (!pending) {
-      if (queues.get(name) === queue) queues.delete(name);
-      return;
-    }
-    // Reserve synchronously so two ifAvailable requests cannot both win before
-    // either asynchronous callback starts.
-    queue.held = true;
-    if (pending.abort)
-      pending.signal?.removeEventListener("abort", pending.abort);
-    const finish = () => {
-      queue.held = false;
-      drain(name, queue);
-    };
-    void Promise.resolve()
-      .then(() => pending.callback({ name, mode: "exclusive" }))
-      .then(
-        (value) => {
-          finish();
-          pending.resolve(value);
-        },
-        (error: unknown) => {
-          finish();
-          pending.reject(error);
-        },
-      );
-  }
-
-  function request<T>(
+  async function request<T>(
     name: string,
-    callback: LockGrantedCallback<T>,
-  ): Promise<T>;
-  function request<T>(
-    name: string,
-    options: LockOptions,
-    callback: LockGrantedCallback<T>,
-  ): Promise<T>;
-  function request<T>(
-    name: string,
-    optionsOrCallback: LockOptions | LockGrantedCallback<T>,
-    possibleCallback?: LockGrantedCallback<T>,
+    ...args: [LockGrantedCallback<T>] | [LockOptions, LockGrantedCallback<T>]
   ): Promise<T> {
-    const options: LockOptions =
-      typeof optionsOrCallback === "function" ? {} : optionsOrCallback;
-    const callback =
-      typeof optionsOrCallback === "function"
-        ? optionsOrCallback
-        : possibleCallback;
-    if (
-      !callback ||
-      (options.mode !== undefined && options.mode !== "exclusive") ||
-      options.steal
-    ) {
-      return Promise.reject(
-        new TypeError("Unsupported test Web Locks options"),
-      );
+    const [options, callback]: [LockOptions, LockGrantedCallback<T>] =
+      args.length === 2 ? args : [{}, args[0]];
+    const { signal } = options;
+    signal?.throwIfAborted();
+    const queue = queues.get(name) ?? [];
+    if (options.ifAvailable && queue.length) return callback(null);
+
+    const turn = Promise.withResolvers<void>();
+    queues.set(name, queue);
+    if (queue.push(turn) === 1) turn.resolve();
+    const abort = () => turn.reject(signal?.reason);
+    signal?.addEventListener("abort", abort);
+    try {
+      await turn.promise;
+      // The owner holds its position until the callback settles.
+      return await callback({ name, mode: "exclusive" });
+    } finally {
+      signal?.removeEventListener("abort", abort);
+      const position = queue.indexOf(turn);
+      queue.splice(position, 1);
+      if (position === 0) queue[0]?.resolve();
+      if (!queue.length) queues.delete(name);
     }
-    if (options.signal?.aborted) {
-      return Promise.reject(new DOMException("Aborted", "AbortError"));
-    }
-    let queue = queues.get(name);
-    if (options.ifAvailable && queue && (queue.held || queue.waiting.length)) {
-      return Promise.resolve().then(() => callback(null));
-    }
-    if (!queue) {
-      queue = { held: false, waiting: [] };
-      queues.set(name, queue);
-    }
-    return new Promise<T>((resolve, reject) => {
-      const pending: Pending = {
-        callback,
-        // Each value can only originate from this same generic callback.
-        resolve: (value) => resolve(value as T),
-        reject,
-        signal: options.signal,
-      };
-      if (options.signal) {
-        pending.abort = () => {
-          const index = queue.waiting.indexOf(pending);
-          if (index < 0) return;
-          queue.waiting.splice(index, 1);
-          reject(new DOMException("Aborted", "AbortError"));
-          drain(name, queue);
-        };
-        options.signal.addEventListener("abort", pending.abort, { once: true });
-      }
-      queue.waiting.push(pending);
-      drain(name, queue);
-    });
   }
 
   return { request };
 }
 
-/** Browser-shaped storage without any production journal dependency or events.
- * A real storage event is delivered to other documents, not the writing one. */
+// Journal snapshots enumerate own keys. Keep methods on the prototype.
+const storagePrototype: Storage = {
+  get length() {
+    return Object.keys(this).length;
+  },
+  clear() {
+    for (const key of Object.keys(this)) this.removeItem(key);
+  },
+  getItem(key) {
+    return this[key] ?? null;
+  },
+  key(index) {
+    return Object.keys(this)[index] ?? null;
+  },
+  removeItem(key) {
+    delete this[key];
+  },
+  setItem(key, value) {
+    this[key] = value;
+  },
+};
+
 export function createTestStorage(): Storage {
-  const values = new Map<string, string>();
-  const api: Storage = {
-    get length() {
-      return values.size;
-    },
-    clear: () => values.clear(),
-    getItem: (key) => values.get(String(key)) ?? null,
-    key: (index) => Array.from(values.keys())[index] ?? null,
-    removeItem: (key) => {
-      values.delete(String(key));
-    },
-    setItem: (key, value) => {
-      values.set(String(key), String(value));
-    },
-  };
-  // Native Storage exposes named values as its own enumerable properties while
-  // methods/length live on its prototype. Keep enumeration faithful without
-  // making the backing Map or this method object visible to journal snapshots.
-  return new Proxy(Object.create(null) as Storage, {
-    ownKeys: () => Array.from(values.keys()),
-    getOwnPropertyDescriptor: (_target, key) =>
-      typeof key === "string" && values.has(key)
-        ? {
-            configurable: true,
-            enumerable: true,
-            writable: true,
-            value: values.get(key),
-          }
-        : undefined,
-    get: (_target, key) =>
-      key in api
-        ? Reflect.get(api, key)
-        : typeof key === "string"
-          ? values.get(key)
-          : undefined,
-    set: (_target, key, value) => {
-      if (typeof key !== "string") return false;
-      values.set(key, String(value));
-      return true;
-    },
-    deleteProperty: (_target, key) => {
-      if (typeof key === "string") values.delete(key);
-      return true;
-    },
-    has: (_target, key) =>
-      key in api || (typeof key === "string" && values.has(key)),
-  });
+  return Object.create(storagePrototype);
 }

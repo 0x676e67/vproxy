@@ -6,7 +6,6 @@ export function createSampleNodes(): ManagedNode[] {
     {
       id: "hk-control-01",
       name: "hk-control-01",
-      relationshipsKnown: true,
       region: "hongKong",
       zone: "ap-east",
       parentId: null,
@@ -33,7 +32,6 @@ export function createSampleNodes(): ManagedNode[] {
     {
       id: "jp-edge-01",
       name: "jp-edge-01",
-      relationshipsKnown: true,
       region: "tokyo",
       zone: "ap-northeast",
       parentId: "hk-control-01",
@@ -60,7 +58,6 @@ export function createSampleNodes(): ManagedNode[] {
     {
       id: "sg-edge-01",
       name: "sg-edge-01",
-      relationshipsKnown: true,
       region: "singapore",
       zone: "ap-southeast",
       parentId: "hk-control-01",
@@ -87,7 +84,6 @@ export function createSampleNodes(): ManagedNode[] {
     {
       id: "us-edge-01",
       name: "us-edge-01",
-      relationshipsKnown: true,
       region: "losAngeles",
       zone: "us-west",
       parentId: "hk-control-01",
@@ -110,7 +106,6 @@ export function createSampleNodes(): ManagedNode[] {
     {
       id: "de-edge-01",
       name: "de-edge-01",
-      relationshipsKnown: true,
       region: "frankfurt",
       zone: "eu-central",
       parentId: "hk-control-01",
@@ -137,7 +132,6 @@ export function createSampleNodes(): ManagedNode[] {
     {
       id: "jp-edge-02",
       name: "jp-edge-02",
-      relationshipsKnown: true,
       region: "osaka",
       zone: "ap-northeast",
       parentId: "jp-edge-01",
@@ -177,7 +171,6 @@ export function createPendingNode(values: {
   return {
     id: values.name.trim(),
     name: values.name.trim(),
-    relationshipsKnown: true,
     region: null,
     customRegion: values.region.trim(),
     zone: null,

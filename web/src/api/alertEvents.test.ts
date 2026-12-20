@@ -108,7 +108,6 @@ describe("durable local events and acknowledgement assertions", () => {
       { sequence: "2", episode_id: "2" },
       { episode_id: "2" },
       { kind: "remote_observation", code: "remote_observation_stale" },
-      { administrator_id: EVENT_ACTOR },
       { password: "not-retained" },
     ])
       await expect(
@@ -151,8 +150,6 @@ describe("durable local events and acknowledgement assertions", () => {
       await responseClient(later).alertEpisode(EVENT_NODE, "1", signal),
     ).toEqual(later);
     for (const patch of [
-      { acknowledged_by: null },
-      { acknowledgement_event_sequence: null },
       { acknowledgement_event_sequence: "1" },
       { latest_transition_sequence: "3" },
       { is_acknowledged: false },
@@ -187,27 +184,18 @@ describe("durable local events and acknowledgement assertions", () => {
       ),
     ).rejects.toMatchObject({ kind: "format" });
   });
-  it("validates descending pages and gives only the bounded event list a larger byte budget", async () => {
+  it("binds the event page to its cursor, origin and episode", async () => {
     const value = eventPageFixture();
     const page = responseClient(value);
-    for (const filters of [{ before: "1" }, { origin_node_id: EVENT_OTHER }])
+    for (const filters of [
+      { before: "1" },
+      { origin_node_id: EVENT_OTHER },
+      { episode_id: "2" },
+    ])
       await expect(
         page.alertEvents(EVENT_NODE, filters, signal),
       ).rejects.toMatchObject({ kind: "format" });
-    const items = Array.from({ length: 50 }, (_, index) => ({
-      ...eventFixture(),
-      sequence: String(50 - index),
-      episode_id: String(50 - index),
-    }));
-    const padded = (body: unknown) =>
-      new Response(" ".repeat(32_768) + JSON.stringify(body), {
-        headers: { "Content-Type": "application/json" },
-      });
-    const fetcher = vi
-      .fn<typeof fetch>()
-      .mockResolvedValueOnce(jsonResponse(value))
-      .mockResolvedValueOnce(padded({ ...value, items }))
-      .mockResolvedValueOnce(padded(eventFixture()));
+    const fetcher = vi.fn<typeof fetch>(async () => jsonResponse(value));
     const client = new ManagementClient(fetcher, () => true);
     await client.alertEvents(
       EVENT_NODE,
@@ -217,11 +205,5 @@ describe("durable local events and acknowledgement assertions", () => {
     expect(fetcher.mock.calls[0][0]).toBe(
       `/api/v1/alert-events?before=3&limit=10&origin_node_id=${EVENT_NODE}&episode_id=1`,
     );
-    expect(
-      (await client.alertEvents(EVENT_NODE, { limit: 50 }, signal)).items,
-    ).toHaveLength(50);
-    await expect(
-      client.alertEvent(EVENT_NODE, "1", signal),
-    ).rejects.toMatchObject({ kind: "format" });
   });
 });

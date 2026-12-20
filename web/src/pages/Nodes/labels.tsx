@@ -27,16 +27,7 @@ export function ControlStatus({ node }: { node: ManagedNode }) {
       : node.control === "disconnected"
         ? "warning"
         : "default";
-  return (
-    <Badge
-      status={status}
-      text={t(
-        !node.relationshipsKnown && node.local
-          ? "node.apiReadSuccess"
-          : `node.${node.control}`,
-      )}
-    />
-  );
+  return <Badge status={status} text={t(`node.${node.control}`)} />;
 }
 
 export function HealthStatus({ node }: { node: ManagedNode }) {

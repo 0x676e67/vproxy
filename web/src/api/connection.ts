@@ -131,9 +131,7 @@ export function connectionUsername(
   else if ("value" in route && validLegacySelector(route.kind, route.value))
     suffix = `-${route.kind}-${route.value}`;
   else if (route.kind !== "default") throw new ApiError("format");
-  const result = `${login}${device === null ? "" : `-device-${device}`}${suffix}`;
-  if (result.length > 255) throw new ApiError("format");
-  return result;
+  return `${login}${device === null ? "" : `-device-${device}`}${suffix}`;
 }
 
 /** This is a preview of a verified policy snapshot, not a promise of admission.

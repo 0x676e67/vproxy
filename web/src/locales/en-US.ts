@@ -119,12 +119,6 @@ export default {
   "nodes.refresh": "Refresh node",
   "nodes.loading": "Reading the local node identity…",
   "nodes.loadFailed": "Cannot read node information",
-  "nodes.liveNotice": "Identity read from the local management API",
-  "nodes.liveSummary":
-    "View the local identity and administrator API session. Capabilities not yet connected remain unknown.",
-  "nodes.apiReadSuccessCount": "Last admin API request succeeded",
-  "nodes.liveDescription":
-    "Only the local identity is available. Proxy state, IP health, metrics, management relationships and configuration remain unknown until their APIs are implemented.",
   "nodes.health": "IP health",
   "nodes.configuration": "Configuration",
   "nodes.search": "Search nodes, regions or parents",
@@ -146,8 +140,6 @@ export default {
   "node.id": "Node ID",
   "node.version": "Software version",
   "node.platform": "OS and architecture",
-  "node.relationshipUnknown": "Management relationships unknown",
-  "node.adminApi": "Administrator API",
   "node.apiReadSuccess": "Last admin API request succeeded",
   "node.region": "Region",
   "node.zone": "Zone",
@@ -219,9 +211,6 @@ export default {
   "config.notEnrolled": "Not enrolled",
   "config.readOnly":
     "Sample revisions only. Saving, delivery and application are not implemented.",
-  "config.unavailable":
-    "The management API does not yet provide configuration or application acknowledgements. Revisions remain unknown; this interface does not modify configuration.",
-  "health.unavailable": "Health observations are not connected; no probes run",
   "form.add": "Add sample node",
   "form.title": "Add a local sample node",
   "form.notice":

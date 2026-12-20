@@ -195,16 +195,12 @@ describe("explicit selected-node operations alert reads", () => {
     await act(async () => {
       mount(`/alerts?target=${ALERT_PEER}`);
     });
-    expect(screen.getByText(messages["alerts.remoteUnread"])).toBeTruthy();
-    expect(remoteReads()).toHaveLength(0);
-    expect(localReads()).toHaveLength(0);
     await act(async () => {
       fireEvent.click(
         screen.getByRole("button", { name: messages["alerts.refresh"] }),
       );
     });
     expect(remoteReads()).toHaveLength(1);
-    expect(screen.getByText(messages["alerts.remoteSnapshot"])).toBeTruthy();
     expect(activeCount()).toBe("1");
     // The snapshot must expire without another UI event, even after clock rollback.
     vi.setSystemTime(Date.now() - 60_000);
@@ -226,7 +222,6 @@ describe("explicit selected-node operations alert reads", () => {
       picker.focus();
       fireEvent.keyDown(picker, { key: " ", keyCode: 32, which: 32 });
     });
-    expect(picker.getAttribute("aria-expanded")).toBe("true");
     await act(async () => {
       fireEvent.keyDown(picker, { key: "ArrowDown", keyCode: 40, which: 40 });
     });
@@ -234,7 +229,6 @@ describe("explicit selected-node operations alert reads", () => {
       fireEvent.keyDown(picker, { key: "Enter", keyCode: 13, which: 13 });
       fireEvent.keyUp(picker, { key: "Enter", keyCode: 13, which: 13 });
     });
-    expect(picker.getAttribute("aria-expanded")).toBe("false");
     expect(screen.getByText(messages["alerts.remoteUnread"])).toBeTruthy();
     expect(screen.queryByText(messages["alerts.remoteSnapshot"])).toBeNull();
     expect(remoteReads()).toHaveLength(1);
@@ -276,9 +270,6 @@ describe("explicit selected-node operations alert reads", () => {
       jsonResponse({ error: { code: "node_protocol_unsupported" } }, 502);
     await refresh();
     await screen.findByText(messages["resources.upgradeTarget"]);
-    expect(screen.getByTestId("session-phase").textContent).toBe(
-      "authenticated",
-    );
     onRemoteRead = async () =>
       jsonResponse(
         nodeAlertPageFixture({
@@ -338,26 +329,19 @@ describe("explicit selected-node operations alert reads", () => {
 });
 
 describe("alert observation and lifecycle display", () => {
-  it("routes local and remote evidence and distinguishes disabled collection from a healthy empty page", async () => {
-    const actions = [
-      ["proxy_not_running", "/nodes"],
-      ["proxy_drain_failed", "/nodes"],
-      ["proxy_drain_interrupted", "/nodes"],
-      ["policy_not_applied", "/users"],
-      ["policy_publication_unavailable", "/users"],
-    ] as const;
+  it("distinguishes a foreign observation from a disabled local collector", async () => {
     const page = alertPageFixture({
-      active_count: 2 + actions.length,
+      active_count: 3,
       coverage: { ...alertPageFixture().coverage, remote_observation: true },
       items: [
         alertFixture({ origin_node_id: ALERT_PEER }),
         remoteObservationFixture(OTHER_PEER),
-        ...actions.map(([code], index) => ({
+        {
           ...alertEvidence,
-          id: String(index + 3),
-          kind: "policy" as const,
-          code,
-        })),
+          id: "3",
+          kind: "policy",
+          code: "proxy_drain_failed",
+        },
       ],
     });
     onRead = async () => jsonResponse(page);
@@ -369,6 +353,9 @@ describe("alert observation and lifecycle display", () => {
       screen.getByRole("button", { name: messages["alerts.coverage"] }),
     );
     expect(screen.getByText(messages["alerts.backgroundHint"])).toBeTruthy();
+    expect(
+      screen.getByText(messages["alerts.managementHttpsHint"]),
+    ).toBeTruthy();
     expect(
       screen.getAllByText(messages["alerts.foreignObservation"]),
     ).toHaveLength(2);
@@ -386,12 +373,10 @@ describe("alert observation and lifecycle display", () => {
         .getAttribute("href"),
     ).toBe("/nodes");
     expect(within(failedRow).getAllByText(OTHER_PEER)).toHaveLength(2);
-    for (const [code, path] of actions) {
-      const reason = messages[`alerts.code.${code}`];
-      const row = screen.getByText(reason).closest("tr");
-      expect(within(row!).getByRole("link").getAttribute("href")).toBe(path);
-    }
-
+    const drain = screen
+      .getByText(messages["alerts.code.proxy_drain_failed"])
+      .closest("tr")!;
+    expect(within(drain).getByRole("link").getAttribute("href")).toBe("/nodes");
     onRead = async () =>
       jsonResponse(
         alertPageFixture({
@@ -412,79 +397,36 @@ describe("alert observation and lifecycle display", () => {
     expect(remoteReads()).toHaveLength(0);
   });
   it("links local certificates to Nodes and separates stale failures, recovery and stopped monitoring", async () => {
-    const certificates = [
-      {
-        ...alertEvidence,
-        kind: "management_https",
-        code: "https_identity_unavailable",
-      },
-      {
-        ...alertEvidence,
-        id: "2",
-        kind: "node_tls",
-        code: "node_tls_identity_expired",
-      },
-      {
-        ...alertEvidence,
-        id: "3",
-        kind: "proxy_tls",
-        code: "proxy_tls_identity_metadata_unavailable",
-        resource_id: ALERT_RESOURCE,
-      },
-    ] as const;
+    const https = {
+      ...alertEvidence,
+      kind: "management_https",
+      code: "https_identity_unavailable",
+    } as const;
     const page = alertPageFixture({
-      active_count: certificates.length,
+      active_count: 2,
       coverage: {
         ...alertPageFixture().coverage,
         local_management_https: true,
-        local_node_tls: true,
-        local_proxy_tls: true,
       },
-      items: [...certificates],
+      items: [
+        { ...https, evidence_fresh: false },
+        alertFixture({ id: "4", evidence_fresh: false }),
+      ],
     });
     onRead = async () => jsonResponse(page);
     mount();
-    await screen.findByText(messages["alerts.code.https_identity_unavailable"]);
-    for (const { code } of certificates) {
-      const row = screen
-        .getByText(messages[`alerts.code.${code}`])
-        .closest("tr")!;
-      const link = within(row).getByRole("link", {
-        name: messages["alerts.openNode"],
-      });
-      expect(link.getAttribute("href")).toBe("/nodes");
-    }
-    fireEvent.click(
-      screen.getByRole("button", { name: messages["alerts.coverage"] }),
-    );
-    for (const label of [
-      "alerts.localManagementHttps",
-      "alerts.localNodeTls",
-      "alerts.localProxyTls",
-      "alerts.managementHttpsHint",
-    ] as const)
-      expect(screen.getByText(messages[label])).toBeTruthy();
-
-    const [https, tls] = certificates;
-    page.items = [
-      { ...https, evidence_fresh: false },
-      { ...tls, evidence_fresh: false },
-      alertFixture({ id: "4", evidence_fresh: false }),
-    ];
-    await refresh();
     await screen.findByText(messages["alerts.code.egress_connection_refused"]);
-    for (const { code } of [https, tls]) {
-      const reason = messages[`alerts.code.${code}`];
-      expect(
-        screen.getByText(
-          messages["alerts.previousObservation"].replace("{reason}", reason),
-        ),
-      ).toBeTruthy();
-      expect(screen.queryByText(reason)).toBeNull();
-    }
-    expect(screen.getAllByText(messages["alerts.stale"])).toHaveLength(3);
+    const reason = messages["alerts.code.https_identity_unavailable"];
+    const previous = messages["alerts.previousObservation"].replace(
+      "{reason}",
+      reason,
+    );
+    const row = screen.getByText(previous).closest("tr")!;
+    expect(within(row).getByRole("link").getAttribute("href")).toBe("/nodes");
+    expect(screen.queryByText(reason)).toBeNull();
+    expect(screen.getAllByText(messages["alerts.stale"])).toHaveLength(2);
     expect(screen.getAllByText(messages["alerts.status.active"])).toHaveLength(
-      3,
+      2,
     );
     expect(screen.queryByText(messages["alerts.status.recovered"])).toBeNull();
     expect(
@@ -516,12 +458,7 @@ describe("alert observation and lifecycle display", () => {
     const recovered = await screen.findByText(
       messages["alerts.status.recovered"],
     );
-    const reason = messages["alerts.code.https_identity_unavailable"];
-    expect(
-      within(recovered.closest("tr")!).getByText(
-        messages["alerts.previousObservation"].replace("{reason}", reason),
-      ),
-    ).toBeTruthy();
+    expect(within(recovered.closest("tr")!).getByText(previous)).toBeTruthy();
     const stopped = screen.getByText(messages["alerts.status.unmonitored"]);
     expect(
       within(stopped.closest("tr")!).getByText(

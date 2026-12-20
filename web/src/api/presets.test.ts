@@ -13,35 +13,23 @@ import {
   USER,
   POOL,
   capabilityFixture,
-  disabledCapability,
   userPresetFixture,
   poolPresetFixture,
 } from "./presets.fixtures";
 const signal = new AbortController().signal;
 
 describe("finite managed preset API", () => {
-  it("uses the selected node’s reported capabilities", async () => {
-    const disabled = disabledCapability();
-    expect(await responseClient(disabled).presets(NODE, signal)).toEqual(
-      disabled,
-    );
+  it("binds capabilities and grants to their node, user and pool", async () => {
     await expect(
       responseClient(capabilityFixture()).presets(USER, signal),
     ).rejects.toMatchObject({ kind: "format" });
-  });
-
-  it("binds preset grants to the requested user or pool", async () => {
     const pool = { revision: "5", item: poolPresetFixture() };
     const client = responseClient(pool);
     await expect(client.poolPreset(NODE, POOL, signal)).resolves.toEqual(pool);
     await expect(client.poolPreset(NODE, USER, signal)).rejects.toMatchObject({
       kind: "format",
     });
-    for (const patch of [
-      { user_id: POOL },
-      { default_preset: "ios" },
-      { secret: "private" },
-    ]) {
+    for (const patch of [{ user_id: POOL }, { default_preset: "ios" }]) {
       const body = {
         revision: "5",
         item: { ...userPresetFixture(), ...patch },

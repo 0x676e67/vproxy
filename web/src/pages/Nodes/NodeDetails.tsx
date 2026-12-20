@@ -39,13 +39,10 @@ export default function NodeDetails({
       title: t(
         node?.control === "pending" ? "node.plannedParent" : "node.parent",
       ),
-      render: () =>
-        !node?.relationshipsKnown
-          ? t("node.unknown")
-          : (parentName ?? t("node.noParent")),
+      render: () => parentName ?? t("node.noParent"),
     },
     {
-      title: t(__VPROXY_DEMO__ ? "node.control" : "node.adminApi"),
+      title: t("node.control"),
       render: () => node && <ControlStatus node={node} />,
     },
     { title: t("node.proxy"), render: () => node && t(`node.${node.proxy}`) },
@@ -110,7 +107,7 @@ export default function NodeDetails({
       {node && (
         <Space orientation="vertical" size={20} className="full-width">
           <Typography.Text type="secondary">
-            {t(__VPROXY_DEMO__ ? "app.sampleNotice" : "nodes.liveNotice")}
+            {t("app.sampleNotice")}
           </Typography.Text>
           <Tabs
             activeKey={tab}
@@ -137,21 +134,13 @@ export default function NodeDetails({
           {tab === "health" && (
             <Alert
               type="info"
-              title={t(
-                __VPROXY_DEMO__ ? "health.coverage" : "health.unavailable",
-              )}
+              title={t("health.coverage")}
               description={t("health.description")}
               showIcon
             />
           )}
           {tab === "configuration" && (
-            <Alert
-              type="info"
-              title={t(
-                __VPROXY_DEMO__ ? "config.readOnly" : "config.unavailable",
-              )}
-              showIcon
-            />
+            <Alert type="info" title={t("config.readOnly")} showIcon />
           )}
           {node.control === "disconnected" && (
             <Alert type="warning" title={t("node.staleNote")} showIcon />

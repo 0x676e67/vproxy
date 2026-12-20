@@ -41,7 +41,11 @@ export function canonicalOrigin(value: unknown): value is string {
 
 /** Match metadata admission, without claiming address ownership or reachability. */
 export function validServerIp(value: unknown): value is string {
-  if (!validIp(value)) return false;
+  return validIp(value) && usableServerIp(value);
+}
+
+/** Apply address exclusions after validIp or the TargetServerIp schema. */
+export function usableServerIp(value: string): boolean {
   let ipv4: number;
   if (value.includes(":")) {
     const normalized = new URL(`http://[${value}]/`).hostname;
@@ -70,7 +74,7 @@ export function target(item: Target, expectedNode?: string): Target {
   if (
     (expectedNode !== undefined && item.node_id !== expectedNode) ||
     !canonicalOrigin(item.origin) ||
-    (item.server_ip !== null && !validServerIp(item.server_ip))
+    (item.server_ip !== null && !usableServerIp(item.server_ip))
   )
     throw new ApiError("format");
   return item;

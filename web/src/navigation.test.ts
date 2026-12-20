@@ -1,20 +1,11 @@
-import { readFileSync, readdirSync } from "node:fs";
-import { dirname, join, relative } from "node:path";
+import { readFileSync } from "node:fs";
+import { dirname, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import * as ts from "typescript";
 import { describe, expect, it } from "vitest";
 import createRoutes from "../config/routes";
 
 const root = dirname(fileURLToPath(import.meta.url));
-function sources(directory: string): string[] {
-  return readdirSync(directory, { withFileTypes: true }).flatMap((entry) => {
-    if (entry.name.startsWith(".")) return [];
-    const path = join(directory, entry.name);
-    if (entry.isDirectory()) return sources(path);
-    return /\.tsx?$/.test(path) && !/\.test\.tsx?$/.test(path) ? [path] : [];
-  });
-}
-
 describe("fixed internal navigation boundary", () => {
   it("does not feed remote patterns or redirects into the route parser", () => {
     const routes = createRoutes(false);
@@ -46,12 +37,13 @@ describe("fixed internal navigation boundary", () => {
   });
 
   it("keeps all source navigation literal or behind reviewed canonical-ID helpers", () => {
-    const production = sources(root);
-    const paths = production.map((path) =>
-      relative(root, path).replaceAll("\\", "/"),
+    const production = ts.sys.readDirectory(
+      root,
+      [".ts", ".tsx"],
+      ["**/.*", "**/*.test.ts", "**/*.test.tsx"],
+      ["**/*"],
     );
-    expect(paths).toContain("pages/Alerts/index.tsx");
-    expect(paths).not.toContain("pages/Alerts/index.dom.test.tsx");
+    expect(production.length).toBeGreaterThan(0);
     for (const path of production) {
       const source = ts.createSourceFile(
         path,
@@ -60,10 +52,9 @@ describe("fixed internal navigation boundary", () => {
         true,
         ts.ScriptKind.TSX,
       );
-      const label = relative(root, path);
-      const scopeAdapter =
-        label.replaceAll("\\", "/") === "routing/ScopeNavigation.tsx";
-      const imports = new Map<string, { name: string; module: string }>();
+      const label = relative(root, path).replaceAll("\\", "/");
+      const scopeAdapter = label === "routing/ScopeNavigation.tsx";
+      const helpers = new Set<string>();
       for (const statement of source.statements) {
         if (
           !ts.isImportDeclaration(statement) ||
@@ -79,15 +70,20 @@ describe("fixed internal navigation boundary", () => {
               expect(scopeAdapter, label).toBe(true);
               expect(statement.moduleSpecifier.text, label).toBe("@umijs/max");
             }
-            imports.set(binding.name.text, {
-              name,
-              module: statement.moduleSpecifier.text,
-            });
+            if (
+              statement.moduleSpecifier.text === "../../routing/scope" &&
+              name === binding.name.text &&
+              [
+                "trafficHref",
+                "resourcesHref",
+                "alertHistoryHref",
+                "scopeHref",
+              ].includes(name)
+            )
+              helpers.add(name);
           }
       }
       const visit = (node: ts.Node) => {
-        // This is a deliberate source allowlist, not a claim that an old router
-        // dependency has no vulnerabilities. New navigation APIs need review.
         if (ts.isCallExpression(node)) {
           const callee = node.expression.getText(source);
           if (/^(?:navigate|useNavigate)$/.test(callee)) {
@@ -119,39 +115,26 @@ describe("fixed internal navigation boundary", () => {
           const value = node.initializer;
           if (value && ts.isStringLiteral(value)) {
             if (value.text === "https://github.com/0x676e67/vproxy") {
-              expect(label.replaceAll("\\", "/")).toBe(
-                "components/ProjectLink/index.tsx",
-              );
-              // ProjectLink renders and verifies the external link in its DOM test.
+              expect(label).toBe("components/ProjectLink/index.tsx");
               return;
             }
             expect(["/nodes", "/users", "/service"], label).toContain(
               value.text,
             );
           } else {
-            expect(value && ts.isJsxExpression(value), label).toBe(true);
             const expression =
               value && ts.isJsxExpression(value) ? value.expression : undefined;
             if (scopeAdapter) {
               expect(expression?.getText(source), label).toBe("href");
               return;
             }
-            expect(expression && ts.isCallExpression(expression), label).toBe(
-              true,
-            );
-            const name =
-              expression &&
-              ts.isCallExpression(expression) &&
-              ts.isIdentifier(expression.expression)
-                ? expression.expression.text
-                : "";
-            const imported = imports.get(name);
-            expect(
-              ["trafficHref", "resourcesHref", "alertHistoryHref", "scopeHref"],
-              label,
-            ).toContain(name);
-            expect(imported?.name, label).toBe(name);
-            expect(imported?.module, label).toBe("../../routing/scope");
+            if (
+              !expression ||
+              !ts.isCallExpression(expression) ||
+              !ts.isIdentifier(expression.expression)
+            )
+              throw new Error(`Unchecked navigation in ${label}`);
+            expect(helpers.has(expression.expression.text), label).toBe(true);
           }
         }
         ts.forEachChild(node, visit);

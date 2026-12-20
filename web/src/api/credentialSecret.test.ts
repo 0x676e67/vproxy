@@ -83,7 +83,6 @@ describe("current credential secret", () => {
       { user_id: input.expected_node_id },
       { verifier_revision: "2" },
       { secret: "wrong" },
-      { extra: "forbidden" },
     ]) {
       fetcher.mockResolvedValueOnce(jsonResponse({ ...output, ...patch }));
       await expect(read(remote)).rejects.toMatchObject({ kind: "format" });

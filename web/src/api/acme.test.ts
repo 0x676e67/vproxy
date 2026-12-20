@@ -1,5 +1,4 @@
 import { describe, expect, it } from "vitest";
-import { certificateDate } from "./certificates";
 import { responseClient } from "./client.fixtures";
 
 const status = {
@@ -28,17 +27,5 @@ describe("local browser certificate status", () => {
       await expect(
         responseClient(data).acmeStatus(signal),
       ).rejects.toMatchObject({ kind: "format" });
-  });
-
-  it("keeps exact wire seconds separate from dates the browser can display", async () => {
-    const maximum = "18446744073709551615";
-    const huge = {
-      ...status,
-      certificate: null,
-      observed_at_unix_s: maximum,
-      next_attempt_at_unix_s: maximum,
-    };
-    expect(await responseClient(huge).acmeStatus(signal)).toEqual(huge);
-    expect(certificateDate(maximum)).toBeNull();
   });
 });

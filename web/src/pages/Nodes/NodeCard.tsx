@@ -56,21 +56,19 @@ export default function NodeCard({
           <ControlStatus node={node} />
         </div>
         <Space wrap size={[4, 6]} className="node-roles">
-          {node.relationshipsKnown && node.control !== "pending" && (
+          {node.control !== "pending" && (
             <Tag>{t(node.parentId ? "node.managed" : "node.independent")}</Tag>
           )}
-          {node.childCount !== null && node.childCount > 0 && (
+          {node.childCount > 0 && (
             <Tag>{t("node.manages", { count: node.childCount })}</Tag>
           )}
-          {__VPROXY_DEMO__ && <Tag>{t("node.proxyRole")}</Tag>}
+          <Tag>{t("node.proxyRole")}</Tag>
         </Space>
         <div className="node-parent">
           <Typography.Text type="secondary">
-            {!node.relationshipsKnown
-              ? t("node.relationshipUnknown")
-              : node.parentId
-                ? `${t(node.control === "pending" ? "node.plannedParent" : "node.parent")}: ${parentName}`
-                : t("node.noParent")}
+            {node.parentId
+              ? `${t(node.control === "pending" ? "node.plannedParent" : "node.parent")}: ${parentName}`
+              : t("node.noParent")}
           </Typography.Text>
           <Typography.Text type="secondary">
             {t("node.proxy")}: {t(`node.${node.proxy}`)}
