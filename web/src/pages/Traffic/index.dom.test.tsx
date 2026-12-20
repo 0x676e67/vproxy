@@ -3,7 +3,7 @@
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import { ConfigProvider } from "antd";
 import { MemoryRouter } from "react-router-dom";
-import { describe, expect, it, vi } from "vitest";
+import { expect, it, vi } from "vitest";
 import { jsonResponse, sessionFixture } from "../../api/client.fixtures";
 import {
   NODE,
@@ -19,7 +19,7 @@ import TrafficPage, { Completeness } from "./index";
 
 vi.mock("@umijs/max", () => import("../../test/umi"));
 
-it("reports an empty history only after reading a valid empty page", async () => {
+it("distinguishes unavailable, empty and missing remote history from zero bytes", async () => {
   const unavailable = () =>
     jsonResponse({ error: { code: "remote_traffic_unavailable" } }, 503);
   let cumulative = unavailable;
@@ -65,6 +65,7 @@ it("reports an empty history only after reading a valid empty page", async () =>
     });
   };
   const snapshot = totals();
+  snapshot.history_gap = false;
   snapshot.items[0].durable_upload_bytes = "71";
   cumulative = () => jsonResponse(remote(snapshot));
   for (const { response, notice } of [
@@ -83,53 +84,48 @@ it("reports an empty history only after reading a valid empty page", async () =>
     expect(screen.getByText("71 B")).toBeTruthy();
     expect(screen.queryByText(messages["traffic.noHistory"])).toBeNull();
   }
-  await refresh(jsonResponse(remote({ ...history(), items: [] })));
+  expect(screen.getByText(messages["traffic.remoteDurableOnly"])).toBeTruthy();
+  expect(screen.queryByText(messages["traffic.apiOnly"])).toBeNull();
+  const samples = history();
+  await refresh(
+    jsonResponse(remote({ ...samples, items: [], history_gap: false })),
+  );
   expect(screen.getByText(messages["traffic.noHistory"])).toBeTruthy();
+
+  await refresh(
+    jsonResponse(remote({ ...samples, items: [samples.items[0]] })),
+  );
+  expect(screen.queryByText(messages["traffic.noHistory"])).toBeNull();
+  expect(screen.getByText(messages["traffic.gap"])).toBeTruthy();
+  const http = screen.getByRole("row", { name: /HTTP 0 B / });
+  const https = screen.getByRole("row", { name: /HTTPS — — / });
+  expect(http.textContent).toContain(messages["traffic.normal"]);
+  expect(https.textContent).toContain(messages["traffic.unknown"]);
 });
 
-const value = {
-  ...metadata,
-  loss_possible: false,
-  history_gap: false,
-};
-
-describe("checkpoint warnings", () => {
-  it("shows the local failure with or without a stage and clears on recovery", () => {
-    const view = (failed: boolean, stage?: "store") => (
-      <ConfigProvider theme={{ token: { motion: false } }}>
-        <Completeness
-          value={value}
-          checkpointError={failed}
-          checkpointStage={stage}
-        />
-      </ConfigProvider>
-    );
-    const { rerender } = render(view(true, "store"));
-    expect(
-      screen.getByText(
-        `${messages["traffic.checkpointError"]} ${messages["traffic.checkpointStage.store"]}`,
-      ),
-    ).toBeTruthy();
-    rerender(view(true));
-    expect(screen.getByText(messages["traffic.checkpointError"])).toBeTruthy();
-    expect(screen.queryByText(/Failed during storage/)).toBeNull();
-    rerender(view(false, "store"));
-    expect(screen.queryByRole("alert")).toBeNull();
-  });
-
-  it("does not label a remote durable snapshot with local process health", () => {
-    render(
-      <ConfigProvider theme={{ token: { motion: false } }}>
-        <Completeness
-          value={value}
-          checkpointError
-          checkpointStage="store"
-          remote
-        />
-      </ConfigProvider>,
-    );
-    expect(screen.getByText(messages["traffic.remoteOpenRun"])).toBeTruthy();
-    expect(screen.queryByText(/Failed during storage/)).toBeNull();
-    expect(screen.queryByText(messages["traffic.checkpointError"])).toBeNull();
-  });
+it("clears checkpoint failures on recovery and keeps them off remote snapshots", () => {
+  const value = { ...metadata, loss_possible: false, history_gap: false };
+  const { rerender } = render(
+    <Completeness value={value} checkpointError checkpointStage="store" />,
+  );
+  expect(screen.getByRole("listitem").textContent).toBe(
+    `${messages["traffic.checkpointError"]} ${messages["traffic.checkpointStage.store"]}`,
+  );
+  rerender(<Completeness value={value} checkpointError />);
+  expect(screen.getByRole("listitem").textContent).toBe(
+    messages["traffic.checkpointError"],
+  );
+  rerender(<Completeness value={value} checkpointStage="store" />);
+  expect(screen.queryByRole("alert")).toBeNull();
+  rerender(
+    <Completeness
+      value={value}
+      checkpointError
+      checkpointStage="store"
+      remote
+    />,
+  );
+  expect(screen.getByRole("listitem").textContent).toBe(
+    messages["traffic.remoteOpenRun"],
+  );
 });

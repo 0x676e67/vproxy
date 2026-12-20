@@ -13,6 +13,7 @@ import { useState } from "react";
 import { MemoryRouter } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  eventFixture,
   eventPageFixture,
   episodeFixture,
   summaryFixture,
@@ -36,6 +37,7 @@ let requests: {
   path: string;
   method: string;
   body: unknown;
+  csrf: string | null;
   signal: AbortSignal | null;
 }[];
 let reply: (path: string, method: string) => Promise<Response>;
@@ -44,10 +46,9 @@ let visibility: DocumentVisibilityState;
 beforeEach(() => {
   requests = [];
   visibility = "visible";
-  Object.defineProperty(document, "visibilityState", {
-    configurable: true,
-    get: () => visibility,
-  });
+  vi.spyOn(document, "visibilityState", "get").mockImplementation(
+    () => visibility,
+  );
   vi.stubGlobal(
     "fetch",
     async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -57,6 +58,7 @@ beforeEach(() => {
         path,
         method,
         body: init?.body ? JSON.parse(String(init.body)) : null,
+        csrf: new Headers(init?.headers).get("X-CSRF-Token"),
         signal: init?.signal ?? null,
       });
       if (path === "/auth/session") return jsonResponse(sessionFixture());
@@ -95,6 +97,16 @@ function mount(badge: boolean | "with-history" = false) {
 const posts = () => requests.filter((row) => row.method === "POST");
 const click = (key: keyof typeof messages) =>
   fireEvent.click(screen.getByRole("button", { name: messages[key] }));
+async function openInbox(count: string) {
+  fireEvent.click(
+    await screen.findByRole("button", {
+      name: messages["alertEvents.badge"].replace("{count}", count),
+    }),
+  );
+  return within(
+    await screen.findByRole("dialog", { name: messages["inbox.title"] }),
+  );
+}
 async function acknowledgeEpisode() {
   await screen.findByText(messages["alerts.code.policy_not_applied"]);
   click("alertEvents.openEpisode");
@@ -103,39 +115,64 @@ async function acknowledgeEpisode() {
   const modal = await screen.findByRole("dialog", {
     name: messages["alertEvents.confirm"],
   });
+  expect(posts()).toHaveLength(0);
   fireEvent.click(
     within(modal).getByRole("button", { name: messages["alertEvents.ack"] }),
   );
 }
 describe("durable event history and original acknowledgement outcomes", () => {
-  it("reads preserved remote observations from local history and offers only an explicit source-node view", async () => {
-    reply = async () =>
-      jsonResponse({
-        ...eventPageFixture(),
-        items: [
-          {
-            ...eventPageFixture().items[0],
-            origin_node_id: EVENT_OTHER,
-            kind: "node_tls",
-            code: "node_tls_identity_expired",
-          },
-        ],
-      });
+  it("keeps history local across origin changes and separates missing events from an empty history", async () => {
+    const late = Promise.withResolvers<Response>();
+    const foreign = {
+      ...eventFixture(),
+      origin_node_id: EVENT_OTHER,
+      kind: "node_tls",
+      code: "node_tls_identity_expired",
+    };
+    reply = async (path) =>
+      path.includes(`origin_node_id=${EVENT_OTHER}`)
+        ? jsonResponse({ ...eventPageFixture(), items: [foreign] })
+        : late.promise;
     mount();
-    await screen.findByText(messages["alerts.code.node_tls_identity_expired"]);
+    const original = await waitFor(() => {
+      const list = requests.find(({ path }) =>
+        path.startsWith("/alert-events"),
+      );
+      expect(list).toBeDefined();
+      return list!;
+    });
+    fireEvent.click(screen.getByRole("button", { name: "test.origin" }));
+    await screen.findByText(messages["alerts.foreignObservation"]);
+    expect(original.signal?.aborted).toBe(true);
+    await act(async () => late.resolve(jsonResponse(eventPageFixture())));
     expect(
-      screen.getByText(messages["alerts.foreignObservation"]),
+      screen.queryByText(messages["alerts.code.policy_not_applied"]),
+    ).toBeNull();
+    expect(
+      screen.getByText(messages["alerts.code.node_tls_identity_expired"]),
     ).toBeTruthy();
     expect(
       screen
         .getByRole("link", { name: messages["alerts.sourceNode"] })
         .getAttribute("href"),
     ).toBe(`/alerts?target=${EVENT_OTHER}`);
+
+    reply = async () =>
+      jsonResponse({ error: { code: "alert_history_not_queryable" } }, 404);
+    fireEvent.change(screen.getByLabelText(messages["alertEvents.eventId"]), {
+      target: { value: "1" },
+    });
+    click("alertEvents.lookup");
+    await screen.findByText(messages["alertEvents.missing"]);
+    expect(screen.queryByText(messages["alertEvents.empty"])).toBeNull();
+    reply = async () => jsonResponse({ ...eventPageFixture(), items: [] });
+    await act(async () => check());
+    await screen.findByText(messages["alertEvents.empty"]);
+    expect(screen.queryByText(messages["alertEvents.missing"])).toBeNull();
     expect(posts()).toHaveLength(0);
-    expect(requests.some((row) => row.path.startsWith("/targets/"))).toBe(
+    expect(requests.some(({ path }) => path.startsWith("/targets/"))).toBe(
       false,
     );
-    expect(screen.queryByText(messages["alerts.status.recovered"])).toBeNull();
   });
   it("restores an unknown POST after remount, reads only the original episode and ends review explicitly without replay", async () => {
     let acknowledged = false;
@@ -160,15 +197,14 @@ describe("durable event history and original acknowledgement outcomes", () => {
     await screen.findAllByText(messages["alertEvents.unknown"]);
     click("alertEvents.readOriginal");
     await screen.findByText(messages["alertEvents.covered"]);
-    expect(posts()).toHaveLength(1);
     expect(
       requests
         .filter(
-          (row) =>
-            row.path.startsWith("/alert-episodes/") && row.method === "GET",
+          ({ path, method }) =>
+            method === "GET" && path.startsWith("/alert-episodes/"),
         )
-        .every((row) => row.path === "/alert-episodes/1"),
-    ).toBe(true);
+        .map(({ path }) => path),
+    ).toEqual(["/alert-episodes/1", "/alert-episodes/1"]);
     expect(screen.getByText(EVENT_OTHER)).toBeTruthy();
     click("alertEvents.finish");
     const modal = await screen.findByRole("dialog", {
@@ -184,13 +220,18 @@ describe("durable event history and original acknowledgement outcomes", () => {
     );
     expect(posts()).toHaveLength(1);
   });
-  it("allows explicit local review completion only after the original exact episode has a typed 404, not a busy or generic missing response", async () => {
-    let episode = jsonResponse(episodeFixture());
+  it("requires a current, typed 404 for the original episode before ending a missing review", async () => {
+    const late = Promise.withResolvers<Response>();
+    const missing = () =>
+      jsonResponse({ error: { code: "alert_history_not_queryable" } }, 404);
+    let episode = Promise.resolve(jsonResponse(episodeFixture()));
     reply = async (path, method) => {
       if (method === "POST")
         throw new TypeError("synthetic first response lost");
       if (path === "/alert-episodes/1") return episode;
-      return jsonResponse(eventPageFixture());
+      const page = eventPageFixture();
+      if (path.includes("origin_node_id")) page.items = [];
+      return jsonResponse(page);
     };
     mount();
     await acknowledgeEpisode();
@@ -208,7 +249,7 @@ describe("durable event history and original acknowledgement outcomes", () => {
         "users.notFound",
       ],
     ] as const) {
-      episode = response;
+      episode = Promise.resolve(response);
       readOriginal();
       await screen.findByText(messages[error]);
       expect(
@@ -218,11 +259,27 @@ describe("durable event history and original acknowledgement outcomes", () => {
         screen.getByRole("button", { name: messages["alertEvents.finish"] }),
       ).toHaveProperty("disabled", true);
     }
-    episode = jsonResponse(
-      { error: { code: "alert_history_not_queryable" } },
-      404,
-    );
+    episode = late.promise;
     readOriginal();
+    const original = await waitFor(() => {
+      const reads = requests.filter((row) => row.path === "/alert-episodes/1");
+      expect(reads).toHaveLength(4);
+      return reads.at(-1)!;
+    });
+    fireEvent.click(screen.getByRole("button", { name: "test.origin" }));
+    await screen.findByText(messages["alertEvents.empty"]);
+    expect(original.signal?.aborted).toBe(true);
+    await act(async () => late.resolve(missing()));
+    expect(
+      screen.queryByText(messages["alertEvents.missingReview"]),
+    ).toBeNull();
+    expect(
+      screen.queryByRole("button", { name: messages["alertEvents.finish"] }),
+    ).toBeNull();
+    expect(screen.getByText(messages["alertEvents.unknown"])).toBeTruthy();
+
+    episode = Promise.resolve(missing());
+    click("alertEvents.readOriginal");
     await screen.findByText(messages["alertEvents.missingReview"]);
     expect(posts()).toHaveLength(1);
     click("alertEvents.finish");
@@ -241,82 +298,6 @@ describe("durable event history and original acknowledgement outcomes", () => {
       expect(screen.queryByText(messages["alertEvents.unknown"])).toBeNull(),
     );
     expect(posts()).toHaveLength(1);
-  });
-  it("does not allow a late exact-episode 404 from a previous origin view to clear an unknown acknowledgement", async () => {
-    const { promise: late, resolve } = Promise.withResolvers<Response>();
-    let delayed = false;
-    reply = async (path, method) => {
-      if (method === "POST")
-        throw new TypeError("synthetic first response lost");
-      if (path === "/alert-episodes/1")
-        return delayed ? late : jsonResponse(episodeFixture());
-      return jsonResponse({
-        ...eventPageFixture(),
-        items: path.includes("origin_node_id") ? [] : eventPageFixture().items,
-      });
-    };
-    mount();
-    await acknowledgeEpisode();
-    await screen.findAllByText(messages["alertEvents.unknown"]);
-    delayed = true;
-    fireEvent.click(
-      screen.getAllByRole("button", {
-        name: messages["alertEvents.readOriginal"],
-      })[0],
-    );
-    const original = await waitFor(() => {
-      const reads = requests.filter((row) => row.path === "/alert-episodes/1");
-      expect(reads).toHaveLength(2);
-      return reads[1];
-    });
-    fireEvent.click(screen.getByRole("button", { name: "test.origin" }));
-    await screen.findByText(messages["alertEvents.empty"]);
-    expect(original.signal?.aborted).toBe(true);
-    await act(async () =>
-      resolve(
-        jsonResponse({ error: { code: "alert_history_not_queryable" } }, 404),
-      ),
-    );
-    expect(
-      screen.queryByText(messages["alertEvents.missingReview"]),
-    ).toBeNull();
-    expect(
-      screen.queryByRole("button", { name: messages["alertEvents.finish"] }),
-    ).toBeNull();
-    expect(screen.getByText(messages["alertEvents.unknown"])).toBeTruthy();
-    expect(posts()).toHaveLength(1);
-  });
-  it("fences an origin/session change and never turns a missing record into an empty successful history", async () => {
-    const { promise: late, resolve } = Promise.withResolvers<Response>();
-    reply = (path) =>
-      path.includes("origin_node_id")
-        ? Promise.resolve(jsonResponse({ ...eventPageFixture(), items: [] }))
-        : late;
-    mount();
-    await waitFor(() =>
-      expect(requests.some((row) => row.path.startsWith("/alert-events"))).toBe(
-        true,
-      ),
-    );
-    const original = requests.find((row) =>
-      row.path.startsWith("/alert-events"),
-    )!;
-    fireEvent.click(screen.getByRole("button", { name: "test.origin" }));
-    await screen.findByText(messages["alertEvents.empty"]);
-    expect(original.signal?.aborted).toBe(true);
-    await act(async () => resolve(jsonResponse(eventPageFixture())));
-    expect(
-      screen.queryByText(messages["alerts.code.policy_not_applied"]),
-    ).toBeNull();
-    reply = async () =>
-      jsonResponse({ error: { code: "alert_history_not_queryable" } }, 404);
-    fireEvent.change(screen.getByLabelText(messages["alertEvents.eventId"]), {
-      target: { value: "1" },
-    });
-    click("alertEvents.lookup");
-    await screen.findByText(messages["alertEvents.missing"]);
-    await act(async () => check());
-    expect(posts()).toHaveLength(0);
   });
   it("clears the badge after an exact acknowledgement without removing the bell or claiming recovery", async () => {
     let acknowledged = false;
@@ -346,9 +327,11 @@ describe("durable event history and original acknowledgement outcomes", () => {
     expect(bell.querySelector(".ant-badge-count")).toBeNull();
     expect(bell.querySelector("svg")).not.toBeNull();
     expect(posts()).toHaveLength(1);
-    expect(posts()[0]).toMatchObject({
-      path: "/alert-episodes/1/acknowledge",
-      body: { expected_node_id: EVENT_NODE, expected_transition_sequence: "1" },
+    expect(posts()[0].path).toBe("/alert-episodes/1/acknowledge");
+    expect(posts()[0].csrf).toBe(sessionFixture().csrf_token);
+    expect(posts()[0].body).toEqual({
+      expected_node_id: EVENT_NODE,
+      expected_transition_sequence: "1",
     });
     expect(screen.getByText(messages["alerts.status.active"])).toBeTruthy();
     expect(screen.queryByText(messages["alerts.status.recovered"])).toBeNull();
@@ -369,9 +352,6 @@ describe("durable event history and original acknowledgement outcomes", () => {
     const bell = screen.getByRole("button", {
       name: messages["alertEvents.badge"].replace("{count}", "1"),
     });
-    expect(bell.getAttribute("aria-label")).toBe(
-      messages["alertEvents.badge"].replace("{count}", "1"),
-    );
     expect(bell.getAttribute("aria-haspopup")).toBe("dialog");
     expect(bell.getAttribute("aria-expanded")).toBe("false");
     await act(async () => {
@@ -394,94 +374,86 @@ describe("durable event history and original acknowledgement outcomes", () => {
     expect(posts()).toHaveLength(0);
   });
   it("opens unread records directly and marks the original multi-page set once without consuming new notifications", async () => {
-    const marked = new Set<string>();
-    let arrived = false;
-    const row = (id: number, acknowledged = false) => ({
-      ...episodeFixture(acknowledged),
-      id: String(id),
-      latest_transition_sequence: String(id),
-      acknowledged_transition_sequence: acknowledged ? String(id) : null,
-      acknowledgement_event_sequence: acknowledged ? String(id + 100) : null,
-    });
+    // Episode 1 changed at sequence 34 before the inbox opened.
+    const first = Array.from({ length: 32 }, (_, index) => String(33 - index));
+    const last = { ...episodeFixture(), latest_transition_sequence: "34" };
+    const arrived = {
+      ...episodeFixture(),
+      id: "35",
+      latest_transition_sequence: "35",
+    };
+    const page = {
+      node_id: EVENT_NODE,
+      items: first.map((id) => ({
+        ...episodeFixture(),
+        id,
+        latest_transition_sequence: id,
+      })),
+      through_sequence: "34",
+      next_cursor: "2",
+    };
     reply = async (path, method) => {
       if (path === "/alert-summary")
         return jsonResponse({
           ...summaryFixture(),
-          retained_episode_count: 34,
-          unacknowledged_count: 33 - marked.size + Number(arrived),
+          retained_episode_count: 33,
+          unacknowledged_count: 33,
         });
-      if (path === "/alert-episodes/acknowledge" && method === "POST") {
-        const input = posts().at(-1)!.body as {
-          expected_node_id: string;
-          items: { episode_id: string }[];
-        };
-        input.items.forEach((item) => marked.add(item.episode_id));
-        arrived = true;
+      if (method === "POST" && path === "/alert-episodes/acknowledge") {
+        const batch = posts().length === 1 ? page.items : [last];
         return jsonResponse({
           node_id: EVENT_NODE,
-          items: input.items.map((item) => row(Number(item.episode_id), true)),
+          items: batch.map(({ id, latest_transition_sequence }) => ({
+            ...episodeFixture(true),
+            id,
+            latest_transition_sequence,
+            acknowledged_transition_sequence: latest_transition_sequence,
+            acknowledgement_event_sequence: String(Number(id) + 100),
+          })),
         });
       }
-      if (path.startsWith("/alert-episodes")) {
-        const query = new URL(path, "https://manager.example").searchParams;
-        const through = query.get("through") ?? (arrived ? "34" : "33");
-        const values = Array.from({ length: arrived ? 34 : 33 }, (_, i) =>
-          row(i + 1),
-        )
-          .filter(
-            (item) =>
-              !marked.has(item.id) &&
-              BigInt(item.id) <= BigInt(through) &&
-              (!query.has("before") ||
-                BigInt(item.id) < BigInt(query.get("before")!)),
-          )
-          .reverse();
-        return jsonResponse({
-          node_id: EVENT_NODE,
-          items: values.slice(0, 32),
-          through_sequence: through,
-          next_cursor: values.length > 32 ? values[31].id : null,
-        });
-      }
+      if (path === "/alert-episodes?before=2&through=34")
+        return jsonResponse({ ...page, items: [last], next_cursor: null });
+      if (path === "/alert-episodes?through=34") return jsonResponse(page);
+      if (path === "/alert-episodes")
+        return jsonResponse(
+          posts().length
+            ? {
+                ...page,
+                items: [arrived],
+                through_sequence: "35",
+                next_cursor: null,
+              }
+            : page,
+        );
       throw new Error("Unexpected fixture request");
     };
     mount(true);
-    fireEvent.click(
-      await screen.findByRole("button", {
-        name: messages["alertEvents.badge"].replace("{count}", "33"),
-      }),
-    );
-    const inbox = await screen.findByRole("dialog", {
-      name: messages["inbox.title"],
-    });
-    await within(inbox).findAllByRole("button", {
-      name: messages["alertEvents.ack"],
-    });
+    const inbox = await openInbox("33");
+    await inbox.findAllByRole("button", { name: messages["alertEvents.ack"] });
     expect(posts()).toHaveLength(0);
-    fireEvent.click(
-      within(inbox).getByRole("button", { name: messages["inbox.markAll"] }),
-    );
-    await within(inbox).findByText(
-      messages["inbox.progress"].replace("{count}", "33"),
-    );
-    await waitFor(() =>
-      expect(
-        within(inbox).getAllByRole("button", {
-          name: messages["alertEvents.ack"],
-        }),
-      ).toHaveLength(1),
-    );
+    click("inbox.markAll");
+    await inbox.findByText(messages["inbox.progress"].replace("{count}", "33"));
+    const details = await inbox.findByRole("link", {
+      name: messages["inbox.details"],
+    });
+    expect(details.getAttribute("href")).toBe("/alerts?view=history&event=35");
+    expect(inbox.getByText(messages["alerts.status.active"])).toBeTruthy();
+    expect(posts().map(({ body }) => body)).toEqual([
+      {
+        expected_node_id: EVENT_NODE,
+        items: first.map((id) => ({
+          episode_id: id,
+          expected_transition_sequence: id,
+        })),
+      },
+      {
+        expected_node_id: EVENT_NODE,
+        items: [{ episode_id: "1", expected_transition_sequence: "34" }],
+      },
+    ]);
     expect(
-      posts().map((item) => (item.body as { items: unknown[] }).items.length),
-    ).toEqual([32, 1]);
-    expect(marked.has("34")).toBe(false);
-    expect(
-      within(inbox).getByText(messages["alerts.status.active"]),
-    ).toBeTruthy();
-    expect(
-      requests.some(
-        (request) => request.path === "/alert-episodes?before=2&through=33",
-      ),
+      requests.some(({ path }) => path === "/alert-episodes?through=34"),
     ).toBe(true);
   });
   it("retains unknown batch results on close and never resubmits when the inbox is reopened", async () => {
@@ -499,35 +471,22 @@ describe("durable event history and original acknowledgement outcomes", () => {
       });
     };
     mount(true);
-    const label = messages["alertEvents.badge"].replace("{count}", "1");
-    fireEvent.click(await screen.findByRole("button", { name: label }));
-    let inbox = await screen.findByRole("dialog", {
-      name: messages["inbox.title"],
-    });
-    await within(inbox).findByRole("button", {
-      name: messages["alertEvents.ack"],
-    });
-    fireEvent.click(
-      within(inbox).getByRole("button", { name: messages["inbox.markAll"] }),
-    );
+    const inbox = await openInbox("1");
+    await inbox.findByRole("button", { name: messages["alertEvents.ack"] });
+    click("inbox.markAll");
     await waitFor(() => expect(posts()).toHaveLength(1));
     expect(posts()[0].path).toBe("/alert-episodes/acknowledge");
-    fireEvent.click(within(inbox).getByRole("button", { name: "Close" }));
+    fireEvent.click(inbox.getByRole("button", { name: "Close" }));
     await act(async () =>
       finish(
         jsonResponse({ node_id: EVENT_NODE, items: [episodeFixture(true)] }),
       ),
     );
-    fireEvent.click(await screen.findByRole("button", { name: label }));
-    inbox = await screen.findByRole("dialog", {
-      name: messages["inbox.title"],
-    });
-    await within(inbox).findByText(messages["alertEvents.unknown"]);
+    const reopened = await openInbox("1");
+    await reopened.findByText(messages["alertEvents.unknown"]);
     expect(
-      within(inbox)
-        .getByRole("button", { name: messages["inbox.markAll"] })
-        .hasAttribute("disabled"),
-    ).toBe(true);
+      reopened.getByRole("button", { name: messages["inbox.markAll"] }),
+    ).toHaveProperty("disabled", true);
     expect(posts()).toHaveLength(1);
     expect(posts()[0].signal?.aborted).toBe(true);
   });

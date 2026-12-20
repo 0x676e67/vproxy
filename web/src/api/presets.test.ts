@@ -33,7 +33,7 @@ describe("finite managed preset API", () => {
   it("binds preset grants to the requested user or pool", async () => {
     const pool = { revision: "5", item: poolPresetFixture() };
     const client = responseClient(pool);
-    expect(await client.poolPreset(NODE, POOL, signal)).toEqual(pool);
+    await expect(client.poolPreset(NODE, POOL, signal)).resolves.toEqual(pool);
     await expect(client.poolPreset(NODE, USER, signal)).rejects.toMatchObject({
       kind: "format",
     });
@@ -57,26 +57,26 @@ describe("finite managed preset API", () => {
       controller_epoch: "3",
       saved_revision: "5",
     });
-    const target = targetFixture({ node_id: NODE, revision: "2" });
-    const fetcher = vi
-      .fn<typeof fetch>()
-      .mockResolvedValueOnce(jsonResponse(nodeFixture(USER)))
-      .mockResolvedValueOnce(jsonResponse(target))
-      .mockResolvedValueOnce(jsonResponse(policy))
-      .mockResolvedValueOnce(
-        jsonResponse({ revision: "5", item: userPresetFixture() }),
-      )
-      .mockResolvedValueOnce(jsonResponse(capabilityFixture()));
+    const fetcher = vi.fn<typeof fetch>();
+    for (const view of [
+      nodeFixture(USER),
+      targetFixture({ node_id: NODE, revision: "2" }),
+      policy,
+      { revision: "5", item: userPresetFixture() },
+      capabilityFixture(),
+    ])
+      fetcher.mockResolvedValueOnce(jsonResponse(view));
     const client = new ManagementClient(fetcher, () => true);
     const { context, data } = await readPresetView(client, NODE, signal, () =>
       client.userPresets(NODE, USER, signal),
     );
+    const target = `/api/v1/targets/${NODE}`;
     expect(fetcher.mock.calls.map(([url]) => url)).toEqual([
       "/api/v1/node",
-      `/api/v1/targets/${NODE}`,
-      `/api/v1/targets/${NODE}/proxy/policy`,
-      `/api/v1/targets/${NODE}/proxy/users/${USER}/presets`,
-      `/api/v1/targets/${NODE}/proxy/presets`,
+      target,
+      `${target}/proxy/policy`,
+      `${target}/proxy/users/${USER}/presets`,
+      `${target}/proxy/presets`,
     ]);
 
     const presets = { ...data.item, default_preset: "windows" as const };
@@ -86,7 +86,7 @@ describe("finite managed preset API", () => {
       controller_epoch: "3",
       revision: "6",
       applied: true,
-      result: { kind: "user_presets", data: presets },
+      result: change,
     };
     fetcher.mockResolvedValueOnce(jsonResponse(reply));
     await expect(save()).resolves.toEqual({
@@ -94,10 +94,16 @@ describe("finite managed preset API", () => {
       applied: true,
       value: presets,
     });
-    const [, init] = fetcher.mock.calls.at(-1)!;
-    expect(JSON.parse(String(init?.body)).request).toMatchObject({
-      expected_revision: "5",
-      change,
+    const [path, init] = fetcher.mock.calls.at(-1)!;
+    expect(path).toBe(`${target}/proxy/changes`);
+    expect(JSON.parse(String(init?.body))).toEqual({
+      expected_target_revision: "2",
+      request: {
+        expected_node_id: NODE,
+        expected_epoch: "3",
+        expected_revision: "5",
+        change,
+      },
     });
     for (const mismatch of [
       { ...presets, user_id: POOL },

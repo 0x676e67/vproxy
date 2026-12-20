@@ -17,21 +17,21 @@ const ID = "A".repeat(22);
 const SECOND = "AQEBAQEBAQEBAQEBAQEBAQ";
 const THIRD = "AgICAgICAgICAgICAgICAg";
 const signal = new AbortController().signal;
-const prefixFact = (revision = "2") => ({
+const prefix = {
   id: ID,
   name: "Local network",
   cidr: "192.0.2.0/24",
   retired: false,
-  revision,
-});
-const addressFact = (revision = "2") => ({
+  revision: "2",
+};
+const address = {
   id: SECOND,
   name: "Local address",
   ip: "192.0.2.1",
   prefix_id: ID,
   state: "active",
-  revision,
-});
+  revision: "2",
+};
 const grant: RoutePermission = {
   user_id: ID,
   legacy_allowed: false,
@@ -60,7 +60,7 @@ describe("finite routing management", () => {
   ])("restores only the implicit host mask for %s", async (cidr, expected) => {
     const client = responseClient({
       revision: "2",
-      items: [{ ...prefixFact(), cidr }],
+      items: [{ ...prefix, cidr }],
       next_cursor: null,
     });
     const page = await client.routingCatalog(null, "prefixes", {}, signal);
@@ -70,16 +70,42 @@ describe("finite routing management", () => {
   it("binds catalog entries to their route and snapshot revision", async () => {
     const page = {
       revision: "2",
-      items: [addressFact("3")],
+      items: [{ ...address, revision: "3" }],
       next_cursor: null,
     };
     await expect(
       responseClient(page).routingCatalog(null, "addresses", {}, signal),
     ).rejects.toMatchObject({ kind: "format" });
-    const wrongKind = { ...page, items: [addressFact()] };
+    const wrongKind = { ...page, items: [address] };
     await expect(
       responseClient(wrongKind).routingCatalog(null, "pools", {}, signal),
     ).rejects.toMatchObject({ kind: "format" });
+  });
+
+  it("checks exact address identity and revisions beyond the safe integer range", async () => {
+    const item = { ...address, revision: "9007199254740993" };
+    const view = { revision: "10000000000000000", item };
+    const fetcher = vi.fn<typeof fetch>(async () => jsonResponse(view));
+    const client = new ManagementClient(fetcher, () => true);
+    for (const [peer, id] of [
+      [null, "invalid"],
+      ["https://outside.invalid", SECOND],
+    ] as const)
+      await expect(
+        client.routingAddress(peer, id, signal),
+      ).rejects.toMatchObject({ kind: "format" });
+    expect(fetcher).not.toHaveBeenCalled();
+    await expect(client.routingAddress(THIRD, SECOND, signal)).resolves.toEqual(
+      view,
+    );
+    for (const invalid of [
+      { ...view, item: { ...item, id: THIRD } },
+      { ...view, revision: "9007199254740992" },
+      { ...view, item: { ...item, secret: "unexpected" } },
+    ])
+      await expect(
+        responseClient(invalid).routingAddress(THIRD, SECOND, signal),
+      ).rejects.toMatchObject({ kind: "format" });
   });
 
   it("checks ordering, bound and continuation for member IDs", async () => {
@@ -103,61 +129,50 @@ describe("finite routing management", () => {
     } as const;
     const entity = {
       kind: "prefix",
-      data: { ...prefixFact(), cidr: "2001:db8::1" },
+      data: { ...prefix, cidr: "2001:db8::1" },
     };
+    const result = { kind: "routing", data: entity };
     const reply = {
       controller_epoch: "1",
       revision: "2",
       applied: false,
-      result: { kind: "routing", data: entity },
+      result,
     };
-    const fetcher = vi
-      .fn<typeof fetch>()
-      .mockResolvedValueOnce(jsonResponse(reply));
+    const fetcher = vi.fn<typeof fetch>(async () => jsonResponse(reply));
     const client = new ManagementClient(fetcher, () => true);
-    const save = () => client.saveRouting(context, command, "csrf", signal);
     await expect(
       client.saveRouting(context, { ...command, cidr: "::1" }, "csrf", signal),
     ).rejects.toThrow(ApiError);
     expect(fetcher).not.toHaveBeenCalled();
-    await expect(save()).resolves.toMatchObject({
-      revision: "2",
-      value: { kind: "prefix", data: { cidr: command.cidr } },
+    const saved = await client.saveRouting(context, command, "csrf", signal);
+    expect(saved.value).toMatchObject({
+      kind: "prefix",
+      data: { cidr: command.cidr },
     });
-    expect(JSON.parse(String(fetcher.mock.calls[0][1]?.body))).toEqual({
-      expected_node_id: ID,
-      expected_epoch: "1",
-      expected_revision: "1",
-      change: { kind: "routing", data: command },
+    expect(JSON.parse(String(fetcher.mock.calls[0][1]?.body)).change).toEqual({
+      kind: "routing",
+      data: command,
     });
-    for (const invalid of [
-      { ...reply, secret: "must-not-enter-routing-state" },
+
+    const stale = { ...entity, data: { ...entity.data, revision: "1" } };
+    for (const patch of [
+      { secret: "must-not-enter-routing-state" },
+      { result: { ...result, data: { kind: "address", data: address } } },
+      { result: { ...result, data: stale } },
       {
-        ...reply,
-        result: {
-          kind: "routing",
-          data: { kind: "address", data: addressFact() },
-        },
-      },
-      {
-        ...reply,
-        result: {
-          kind: "routing",
-          data: { kind: "prefix", data: prefixFact("1") },
-        },
-      },
-      {
-        ...reply,
         result: {
           kind: "pool_preset",
           data: { pool_id: THIRD, default_preset: null },
         },
       },
     ]) {
-      fetcher.mockResolvedValueOnce(jsonResponse(invalid));
-      await expect(save()).rejects.toThrow(ApiError);
+      const invalid = responseClient({ ...reply, ...patch });
+      await expect(
+        invalid.saveRouting(context, command, "csrf", signal),
+      ).rejects.toMatchObject({ kind: "format" });
     }
   });
+
   it("binds each routing grant to the requested user and keeps raw IPs out of tokens", async () => {
     const value = { revision: "2", item: grant };
     const client = responseClient(value);
@@ -177,19 +192,15 @@ describe("finite routing management", () => {
     expect(() => routingToken("192.0.2.1")).toThrow(ApiError);
   });
   it("does not replace a missing permission or conflict with defaults or leak server detail", async () => {
+    const missing = { code: "resource_not_found" };
+    const conflict = {
+      code: "policy_conflict",
+      detail: "sensitive-test-string",
+    };
     const fetcher = vi
       .fn<typeof fetch>()
-      .mockResolvedValueOnce(
-        jsonResponse({ error: { code: "resource_not_found" } }, 404),
-      )
-      .mockResolvedValueOnce(
-        jsonResponse(
-          {
-            error: { code: "policy_conflict", detail: "sensitive-test-string" },
-          },
-          409,
-        ),
-      );
+      .mockResolvedValueOnce(jsonResponse({ error: missing }, 404))
+      .mockResolvedValueOnce(jsonResponse({ error: conflict }, 409));
     const client = new ManagementClient(fetcher, () => true);
     await expect(
       client.routePermission(null, ID, signal),
@@ -231,23 +242,20 @@ describe("finite routing management", () => {
       code: "node_control_denied",
     });
     expect(fetcher).not.toHaveBeenCalled();
-    for (const returned of [
-      permission,
-      { ...permission, user_id: ID },
-      { ...permission, exits: [ID] },
-    ]) {
-      const entity = { kind: "permission", data: returned };
-      fetcher.mockResolvedValueOnce(
-        jsonResponse({
-          controller_epoch: "1",
-          revision: "2",
-          applied: true,
-          result: { kind: "routing", data: entity },
-        }),
-      );
-      if (returned === permission)
-        await expect(save()).resolves.toMatchObject({ value: entity });
-      else await expect(save()).rejects.toThrow(ApiError);
+    const reply = (data: RoutePermission) =>
+      jsonResponse({
+        controller_epoch: "1",
+        revision: "2",
+        applied: true,
+        result: { kind: "routing", data: { kind: "permission", data } },
+      });
+    fetcher.mockResolvedValueOnce(reply(permission));
+    await expect(save()).resolves.toMatchObject({
+      value: { data: permission },
+    });
+    for (const patch of [{ user_id: ID }, { exits: [ID] }]) {
+      fetcher.mockResolvedValueOnce(reply({ ...permission, ...patch }));
+      await expect(save()).rejects.toMatchObject({ kind: "format" });
     }
     expect(
       JSON.parse(String(fetcher.mock.calls[0][1]?.body)).request.change,

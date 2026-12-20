@@ -20,6 +20,7 @@ import {
   WEBHOOK_NODE,
   WEBHOOK_OPERATION,
   deliveryFixture,
+  webhookChangeFixture,
   webhookFixture,
 } from "../../api/notifications.fixtures";
 import { ManagementProvider, useManagement } from "../../auth/context";
@@ -29,18 +30,22 @@ import WebhookSettings from "./WebhookSettings";
 
 vi.mock("@umijs/max", () => import("../../test/umi"));
 
+const change = webhookChangeFixture();
 let server: WebhookView;
-let posts: { path: string; input: unknown; csrf: unknown }[];
-let loseAnswer: boolean;
+let posts: {
+  path: string;
+  input: unknown;
+  csrf: string | null;
+  credentials?: RequestCredentials;
+}[];
 let currentSession: ReturnType<typeof sessionFixture>;
-let pausePost: Promise<void> | null;
+let saveResponse: (view: WebhookView) => Promise<Response>;
 let checkSession: () => Promise<void>;
 beforeEach(() => {
   server = webhookFixture();
   posts = [];
-  loseAnswer = false;
+  saveResponse = async (view) => jsonResponse(view);
   currentSession = sessionFixture();
-  pausePost = null;
   vi.stubGlobal("fetch", async (url: RequestInfo | URL, init?: RequestInit) => {
     const path = String(url).replace(/^\/api\/v1/, ""),
       method = init?.method ?? "GET";
@@ -58,7 +63,8 @@ beforeEach(() => {
       posts.push({
         path,
         input,
-        csrf: (init?.headers as Record<string, string>)["X-CSRF-Token"],
+        csrf: new Headers(init?.headers).get("X-CSRF-Token"),
+        credentials: init?.credentials,
       });
       if (path === "/notifications/webhook/retry") {
         server = {
@@ -75,10 +81,7 @@ beforeEach(() => {
         configured: true,
         has_bearer: true,
       };
-      const response = jsonResponse(server);
-      if (pausePost) await pausePost;
-      if (loseAnswer) throw new TypeError("fixture lost response");
-      return response;
+      return saveResponse(server);
     }
     throw new Error("Unexpected test resource");
   });
@@ -125,76 +128,68 @@ async function confirm(title: keyof typeof messages) {
     }),
   );
 }
-function fill() {
+function fill(url = change.url) {
   fireEvent.click(
     screen.getByRole("switch", {
       name: messages["notifications.enable"],
     }),
   );
   fireEvent.change(screen.getByLabelText(messages["notifications.url"]), {
-    target: { value: "https://hooks.example/test-secret?token=fixture" },
+    target: { value: url },
   });
   fireEvent.change(screen.getByLabelText(messages["notifications.token"]), {
-    target: { value: "fixture-bearer" },
+    target: { value: change.bearer },
   });
 }
 
 describe("webhook settings and original unknown results", () => {
-  it("starts disabled and sends one confirmed local write without storing capabilities", async () => {
+  it("lets the operator correct an invalid destination and confirms a single local save", async () => {
     mount();
     await ready();
-    expect(posts).toHaveLength(0);
     expect(enabled()).toBe("false");
-    fill();
-    await confirm("notifications.save");
-    await waitFor(() => expect(posts).toHaveLength(1));
-    await ready();
-    expect(posts[0].path).toBe("/notifications/webhook");
-    expect(posts[0].csrf).toBe(sessionFixture().csrf_token);
-    expect(posts[0].input).toMatchObject({
-      expected_node_id: WEBHOOK_NODE,
-      expected_revision: "0",
-      enabled: true,
-      url: "https://hooks.example/test-secret?token=fixture",
-      bearer: "fixture-bearer",
-    });
-    expect(screen.getByLabelText(messages["notifications.url"])).toHaveProperty(
-      "value",
-      "",
-    );
-    expect(
-      screen.getByLabelText(messages["notifications.token"]),
-    ).toHaveProperty("value", "");
-    expect(notes()).toHaveLength(0);
-  });
-  it("keeps a local input error editable without creating a review note or request", async () => {
-    mount();
-    await ready();
-    fill();
-    fireEvent.change(screen.getByLabelText(messages["notifications.url"]), {
-      target: { value: "http://hooks.example/" },
-    });
+    fill("http://hooks.example/");
     await confirm("notifications.save");
     await screen.findByText(messages["notifications.invalid"]);
     await ready();
     expect(posts).toHaveLength(0);
     expect(notes()).toHaveLength(0);
+
+    fireEvent.change(screen.getByLabelText(messages["notifications.url"]), {
+      target: { value: change.url },
+    });
+    await confirm("notifications.save");
+    await screen.findByText(messages["notifications.enabled"]);
+    expect(posts).toEqual([
+      {
+        path: "/notifications/webhook",
+        csrf: sessionFixture().csrf_token,
+        credentials: "same-origin",
+        input: { ...change, operation_id: expect.any(String) },
+      },
+    ]);
+    expect(notes()).toHaveLength(0);
+    for (const key of ["notifications.url", "notifications.token"] as const)
+      expect(screen.getByLabelText(messages[key])).toHaveProperty("value", "");
   });
   it("restores only metadata after a lost answer and never replays the secret write", async () => {
-    loseAnswer = true;
+    saveResponse = async () => {
+      throw new TypeError("fixture lost response");
+    };
     const view = mount();
     await ready();
     fill();
     await confirm("notifications.save");
     await screen.findByText(messages["notifications.reviewRequired"]);
+    for (const key of ["notifications.url", "notifications.token"] as const)
+      expect(screen.getByLabelText(messages[key])).toHaveProperty("value", "");
     expect(notes()).toHaveLength(1);
     const [note] = notes();
     const raw = localStorage.getItem(note)!;
     expect(raw).toContain((posts[0].input as WebhookChange).operation_id);
-    for (const secret of ["hooks.example", "test-secret", "fixture-bearer"])
-      expect(raw).not.toContain(secret);
+    expect(raw).not.toContain(change.url);
+    expect(raw).not.toContain(change.bearer);
+    expect(raw).not.toContain("hooks.example");
     view.unmount();
-    loseAnswer = false;
     mount();
     await screen.findByText(messages["notifications.result.saved"]);
     expect(posts).toHaveLength(1);
@@ -205,43 +200,37 @@ describe("webhook settings and original unknown results", () => {
     expect(posts).toHaveLength(1);
   });
   it("retains the original actor note and rejects a late answer after session replacement", async () => {
-    const { promise, resolve: release } = Promise.withResolvers<void>();
-    pausePost = promise;
-    try {
-      mount();
-      await ready();
-      fill();
-      await confirm("notifications.save");
-      await waitFor(() => expect(posts).toHaveLength(1));
-      currentSession = {
-        ...sessionFixture("another"),
-        administrator: { id: "B".repeat(21) + "Q", username: "another" },
-      };
-      server = {
-        ...webhookFixture(),
-        revision: "2",
-        operation_id: WEBHOOK_OPERATION,
-        configured: true,
-      };
-      await act(() => checkSession());
-      await ready();
-      expect(enabled()).toBe("false");
-      await act(async () => {
-        release();
-        await Promise.resolve();
-      });
-      expect(enabled()).toBe("false");
-      expect(notes()).toHaveLength(1);
-      expect(
-        JSON.parse(localStorage.getItem(notes()[0])!).value.administratorId,
-      ).toBe(sessionFixture().administrator.id);
-      expect(
-        screen.queryByText(messages["notifications.reviewRequired"]),
-      ).toBeNull();
-      expect(posts).toHaveLength(1);
-    } finally {
-      release();
-    }
+    const pending = Promise.withResolvers<Response>();
+    saveResponse = () => pending.promise;
+    mount();
+    await ready();
+    fill();
+    await confirm("notifications.save");
+    await waitFor(() => expect(posts).toHaveLength(1));
+    const original = server;
+    currentSession = {
+      ...sessionFixture("another"),
+      administrator: { id: "B".repeat(21) + "Q", username: "another" },
+    };
+    server = {
+      ...webhookFixture(),
+      revision: "2",
+      operation_id: WEBHOOK_OPERATION,
+      configured: true,
+    };
+    await act(() => checkSession());
+    await ready();
+    expect(enabled()).toBe("false");
+    await act(async () => pending.resolve(jsonResponse(original)));
+    expect(enabled()).toBe("false");
+    expect(notes()).toHaveLength(1);
+    expect(
+      JSON.parse(localStorage.getItem(notes()[0])!).value.administratorId,
+    ).toBe(sessionFixture().administrator.id);
+    expect(
+      screen.queryByText(messages["notifications.reviewRequired"]),
+    ).toBeNull();
+    expect(posts).toHaveLength(1);
   });
   it("keeps pending delivery protected until explicit discard, and retry carries only original assertions", async () => {
     server = {

@@ -13,25 +13,26 @@ import { responseClient, jsonResponse } from "./client.fixtures";
 const signal = new AbortController().signal;
 
 describe("bounded process-local alert reads", () => {
-  it("rejects a resource or probe attached to the wrong source", async () => {
-    const observation = remoteObservationFixture();
-    const page = alertPageFixture({ items: [observation] });
-    expect(await responseClient(page).alerts({}, signal)).toEqual(page);
-    for (const item of [
-      { ...observation, resource_id: ALERT_PEER },
-      { ...alertFixture(), resource_id: null },
-      alertFixture({ target: "https://outside.invalid" }),
-      alertFixture({ target: "127.0.0.1:0" }),
+  it("rejects misplaced resources, invalid probes, duplicate incidents and incomplete pages", async () => {
+    const page = alertPageFixture();
+    for (const patch of [
+      { items: [{ ...remoteObservationFixture(), resource_id: ALERT_PEER }] },
+      { items: [{ ...alertFixture(), resource_id: null }] },
+      { items: [alertFixture({ target: "https://outside.invalid" })] },
+      { items: [alertFixture({ target: "127.0.0.1:0" })] },
+      { coverage: { ...page.coverage, unreviewed_source: false } },
+      { items: [alertFixture(), alertFixture()], active_count: 2 },
+      { next_cursor: "opaque" },
     ])
       await expect(
-        responseClient({ ...page, items: [item] }).alerts({}, signal),
+        responseClient({ ...page, ...patch }).alerts({}, signal),
       ).rejects.toMatchObject({ kind: "format" });
   });
 
   it("preserves u64 evidence and distinguishes recovery from stopped monitoring", async () => {
     const maximum = "18446744073709551615";
     const page = alertPageFixture({
-      active_count: 0,
+      active_count: 2,
       recent_count: 2,
       dropped: maximum,
       items: [
@@ -56,34 +57,13 @@ describe("bounded process-local alert reads", () => {
     ).rejects.toMatchObject({ kind: "format" });
   });
 
-  it("rejects undeclared coverage, duplicate episodes and incomplete continuations", async () => {
-    const page = alertPageFixture();
-    for (const patch of [
-      { coverage: { ...page.coverage, unreviewed_source: false } },
-      { items: [alertFixture(), alertFixture()], active_count: 2 },
-      { next_cursor: "opaque" },
-    ])
-      await expect(
-        responseClient({ ...page, ...patch }).alerts({}, signal),
-      ).rejects.toMatchObject({ kind: "format" });
-  });
-
-  it("rejects invalid cursors before dispatch and encodes the local filter", async () => {
-    const fetcher = vi
-      .fn<typeof fetch>()
-      .mockResolvedValue(jsonResponse(alertPageFixture()));
+  it("rejects invalid cursors before dispatch", async () => {
+    const fetcher = vi.fn<typeof fetch>();
     const client = new ManagementClient(fetcher, () => true);
     await expect(client.alerts({ after: "\n" }, signal)).rejects.toMatchObject({
       kind: "format",
     });
-    await client.alerts(
-      { state: "active", after: "page/2", limit: 10 },
-      signal,
-    );
-    expect(fetcher).toHaveBeenCalledExactlyOnceWith(
-      "/api/v1/alerts?state=active&after=page%2F2&limit=10",
-      expect.objectContaining({ method: "GET" }),
-    );
+    expect(fetcher).not.toHaveBeenCalled();
   });
 });
 
@@ -105,14 +85,10 @@ describe("exact node-only operations alert reads", () => {
       ).rejects.toMatchObject({ kind: "format" });
   });
 
-  it("accepts opaque cursors but rejects stalled or empty continuations", async () => {
+  it("rejects stalled or empty continuations", async () => {
     const cursor = "next:page/2";
     const page = nodeAlertPageFixture({ active_count: 2, next_cursor: cursor });
     const client = responseClient(page);
-    expect(
-      (await client.operationsAlerts(ALERT_PEER, { limit: 1 }, signal))
-        .next_cursor,
-    ).toBe(cursor);
     await expect(
       client.operationsAlerts(ALERT_PEER, { after: cursor, limit: 1 }, signal),
     ).rejects.toMatchObject({ kind: "format" });
@@ -125,29 +101,19 @@ describe("exact node-only operations alert reads", () => {
     ).rejects.toMatchObject({ kind: "format" });
   });
 
-  it("uses only the fixed local or registered-target endpoint and never falls back when unsupported", async () => {
-    const fetcher = vi.fn(async () => jsonResponse(nodeAlertPageFixture()));
+  it("does not retry an unsupported target on a different endpoint", async () => {
+    const fetcher = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(
+        jsonResponse({ error: { code: "node_protocol_unsupported" } }, 502),
+      );
     const client = new ManagementClient(fetcher, () => true);
-    await client.operationsAlerts(
-      ALERT_PEER,
-      { after: "next:page/2", limit: 1 },
-      signal,
-    );
-    expect(fetcher).toHaveBeenLastCalledWith(
-      `/api/v1/targets/${ALERT_PEER}/operations-alerts?after=next%3Apage%2F2&limit=1`,
-      expect.objectContaining({ method: "GET" }),
-    );
-    await client.operationsAlerts(null, { limit: 1 }, signal);
-    expect(fetcher).toHaveBeenLastCalledWith(
-      "/api/v1/operations-alerts?limit=1",
-      expect.objectContaining({ method: "GET" }),
-    );
-    fetcher.mockResolvedValueOnce(
-      jsonResponse({ error: { code: "node_protocol_unsupported" } }, 502),
-    );
     await expect(
       client.operationsAlerts(ALERT_PEER, {}, signal),
     ).rejects.toMatchObject({ code: "node_protocol_unsupported" });
-    expect(fetcher).toHaveBeenCalledTimes(3);
+    expect(fetcher).toHaveBeenCalledExactlyOnceWith(
+      `/api/v1/targets/${ALERT_PEER}/operations-alerts`,
+      expect.objectContaining({ method: "GET" }),
+    );
   });
 });

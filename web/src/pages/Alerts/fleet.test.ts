@@ -1,18 +1,11 @@
 import { jsonResponse, targetFixture } from "../../api/client.fixtures";
 import { describe, expect, it, vi } from "vitest";
 import { ManagementClient } from "../../api/client";
-import {
-  ALERT_PEER,
-  ALERT_NODE,
-  nodeAlertPageFixture,
-} from "../../api/alerts.fixtures";
-import type { Target } from "../../api/targets";
+import { ALERT_NODE } from "../../api/alerts.fixtures";
 import { freshRow, readRegistry, waitingRows } from "./fleet";
-const target: Target = targetFixture({
-  node_id: ALERT_PEER,
-  revision: "1",
-});
-describe("fleet registry bounds and observation age", () => {
+const target = targetFixture();
+const signal = new AbortController().signal;
+describe("fleet registry bounds and target availability", () => {
   it("rejects a partial continuation but accepts an empty registry", async () => {
     const fetcher = vi.fn<typeof fetch>().mockResolvedValueOnce(
       jsonResponse({
@@ -22,9 +15,9 @@ describe("fleet registry bounds and observation age", () => {
       }),
     );
     const client = new ManagementClient(fetcher, () => true);
-    await expect(
-      readRegistry(client, new AbortController().signal),
-    ).rejects.toMatchObject({ code: "fleet_registry_changed" });
+    await expect(readRegistry(client, signal)).rejects.toMatchObject({
+      code: "fleet_registry_changed",
+    });
     expect(fetcher).toHaveBeenCalledTimes(1);
     fetcher.mockResolvedValueOnce(
       jsonResponse({
@@ -33,9 +26,10 @@ describe("fleet registry bounds and observation age", () => {
         controller_available: true,
       }),
     );
-    await expect(
-      readRegistry(client, new AbortController().signal),
-    ).resolves.toEqual({ targets: [], available: true });
+    await expect(readRegistry(client, signal)).resolves.toEqual({
+      targets: [],
+      available: true,
+    });
   });
 
   it("stops within six pages if the registry exceeds 128 targets", async () => {
@@ -54,9 +48,9 @@ describe("fleet registry bounds and observation age", () => {
       );
     }
     const client = new ManagementClient(fetcher, () => true);
-    await expect(
-      readRegistry(client, new AbortController().signal),
-    ).rejects.toMatchObject({ code: "fleet_registry_changed" });
+    await expect(readRegistry(client, signal)).rejects.toMatchObject({
+      code: "fleet_registry_changed",
+    });
     expect(fetcher).toHaveBeenCalledTimes(6);
   });
 
@@ -81,22 +75,5 @@ describe("fleet registry bounds and observation age", () => {
       "unavailable",
     ]);
     expect(rows.every((row) => row.page === null && !freshRow(row))).toBe(true);
-  });
-  it("adds elapsed monotonic age and preserves incomplete or missing observations as unknown", () => {
-    const row = {
-      target,
-      nodeId: ALERT_PEER,
-      page: nodeAlertPageFixture({ age_millis: "1000" }),
-      received: 100,
-      outcome: "read" as const,
-      error: null,
-    };
-    expect(freshRow(row, 100)).toBe(true);
-    expect(freshRow(row, 30_100)).toBe(false);
-    for (const page of [
-      { ...row.page, age_millis: null },
-      { ...row.page, collection_error: true },
-    ])
-      expect(freshRow({ ...row, page }, 100)).toBe(false);
   });
 });

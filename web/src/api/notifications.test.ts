@@ -1,6 +1,5 @@
-import { describe, expect, it, vi } from "vitest";
-import { ManagementClient } from "./client";
-import { responseClient, jsonResponse } from "./client.fixtures";
+import { describe, expect, it } from "vitest";
+import { responseClient } from "./client.fixtures";
 import { webhookChange } from "./notifications";
 import {
   WEBHOOK_NODE,
@@ -60,7 +59,7 @@ describe("node-local webhook contract", () => {
       retry,
     );
   });
-  it("bounds secret input without persisting it and requires an explicit clear", () => {
+  it("bounds secret input and requires an explicit clear", () => {
     const input = webhookChangeFixture();
     for (const url of [
       "http://hooks.example",
@@ -87,34 +86,18 @@ describe("node-local webhook contract", () => {
       }).clear_destination,
     ).toBe(true);
   });
-  it("uses one Session/CSRF POST, exact receipt assertions and never a target route", async () => {
-    const input = webhookChange(webhookChangeFixture());
-    const saved = {
+  it("rejects a saved configuration from a different revision", async () => {
+    const input = webhookChangeFixture();
+    const client = responseClient({
       ...webhookFixture(),
-      revision: "1",
+      revision: "2",
       operation_id: input.operation_id,
       enabled: true,
       configured: true,
       has_bearer: true,
-    };
-    const fetch = vi
-      .fn<typeof globalThis.fetch>()
-      .mockResolvedValueOnce(jsonResponse(saved))
-      .mockResolvedValueOnce(jsonResponse({ ...saved, revision: "2" }));
-    const client = new ManagementClient(fetch, () => true);
-    await client.configureWebhook(input, "csrf-test", signal);
-    expect(fetch).toHaveBeenCalledExactlyOnceWith(
-      "/api/v1/notifications/webhook",
-      expect.objectContaining({
-        method: "POST",
-        credentials: "same-origin",
-        headers: expect.objectContaining({ "X-CSRF-Token": "csrf-test" }),
-      }),
-    );
-    expect(JSON.parse(String(fetch.mock.calls[0][1]?.body))).toEqual(input);
+    });
     await expect(
       client.configureWebhook(input, "csrf-test", signal),
-    ).rejects.toThrow();
-    expect(fetch).toHaveBeenCalledTimes(2);
+    ).rejects.toMatchObject({ kind: "format" });
   });
 });

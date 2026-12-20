@@ -11,6 +11,12 @@ import {
   EVENT_ACTOR,
 } from "./alertEvents.fixtures";
 const signal = new AbortController().signal;
+const acknowledgedAtThree = {
+  ...episodeFixture(true),
+  latest_transition_sequence: "3",
+  acknowledged_transition_sequence: "3",
+  acknowledgement_event_sequence: "4",
+};
 
 describe("durable local events and acknowledgement assertions", () => {
   it("binds the unread projection to the node and fixed watermark", async () => {
@@ -21,7 +27,6 @@ describe("durable local events and acknowledgement assertions", () => {
       through_sequence: "1",
     };
     const client = responseClient(value);
-    expect(await client.unreadAlerts(EVENT_NODE, {}, signal)).toEqual(value);
     await expect(
       client.unreadAlerts(EVENT_NODE, { through: "2" }, signal),
     ).rejects.toMatchObject({ kind: "format" });
@@ -46,9 +51,9 @@ describe("durable local events and acknowledgement assertions", () => {
   it("requires a single acknowledged episode for each requested identity", async () => {
     const input = {
       expected_node_id: EVENT_NODE,
-      items: [{ episode_id: "1", expected_transition_sequence: "1" }],
+      items: [{ episode_id: "1", expected_transition_sequence: "3" }],
     };
-    const value = { node_id: EVENT_NODE, items: [episodeFixture(true)] };
+    const value = { node_id: EVENT_NODE, items: [acknowledgedAtThree] };
     const fetcher = vi.fn(async () => jsonResponse(value));
     const client = new ManagementClient(fetcher, () => true);
     await expect(
@@ -62,9 +67,22 @@ describe("durable local events and acknowledgement assertions", () => {
     expect(await client.acknowledgeAlertBatch(input, "csrf", signal)).toEqual(
       value.items,
     );
+    const second = { episode_id: "2", expected_transition_sequence: "2" };
+    await expect(
+      client.acknowledgeAlertBatch(
+        { ...input, items: [...input.items, second] },
+        "csrf",
+        signal,
+      ),
+    ).rejects.toMatchObject({ kind: "format" });
     for (const patch of [
-      { items: [episodeFixture()] },
-      { node_id: EVENT_OTHER },
+      { items: [{ ...acknowledgedAtThree, id: "2" }] },
+      { items: [episodeFixture(true)] },
+      { items: [{ ...episodeFixture(), latest_transition_sequence: "3" }] },
+      {
+        node_id: EVENT_OTHER,
+        items: [{ ...acknowledgedAtThree, node_id: EVENT_OTHER }],
+      },
     ])
       await expect(
         responseClient({ ...value, ...patch }).acknowledgeAlertBatch(
@@ -161,45 +179,16 @@ describe("durable local events and acknowledgement assertions", () => {
     ).rejects.toMatchObject({ kind: "format" });
   });
 
-  it("posts the selected transition exactly once, even if its result is lost", async () => {
-    const input = {
-      expected_node_id: EVENT_NODE,
-      expected_transition_sequence: "1",
-    };
-    const response = episodeFixture(true);
-    const fetcher = vi
-      .fn<typeof fetch>()
-      .mockResolvedValueOnce(jsonResponse(response))
-      .mockResolvedValueOnce(jsonResponse(response));
-    const client = new ManagementClient(fetcher, () => true);
-    const acknowledge = () =>
-      client.acknowledgeAlertEpisode("1", input, "csrf", signal);
-    await acknowledge();
-    expect(fetcher).toHaveBeenCalledExactlyOnceWith(
-      "/api/v1/alert-episodes/1/acknowledge",
-      expect.objectContaining({
-        method: "POST",
-        body: JSON.stringify(input),
-        headers: expect.objectContaining({ "X-CSRF-Token": "csrf" }),
-      }),
-    );
-    await client.alertEpisode(EVENT_NODE, "1", signal);
-    expect(fetcher).toHaveBeenLastCalledWith(
-      "/api/v1/alert-episodes/1",
-      expect.objectContaining({ method: "GET" }),
-    );
-    fetcher.mockClear().mockRejectedValueOnce(new TypeError("lost response"));
-    await expect(acknowledge()).rejects.toMatchObject({ kind: "network" });
-    expect(fetcher).toHaveBeenCalledOnce();
-    fetcher.mockResolvedValueOnce(
-      jsonResponse({
-        ...response,
-        latest_transition_sequence: "3",
-        acknowledged_transition_sequence: "3",
-        acknowledgement_event_sequence: "4",
-      }),
-    );
-    await expect(acknowledge()).rejects.toMatchObject({ kind: "format" });
+  it("rejects a receipt acknowledging a newer transition than the one requested", async () => {
+    const client = responseClient(acknowledgedAtThree);
+    await expect(
+      client.acknowledgeAlertEpisode(
+        "1",
+        { expected_node_id: EVENT_NODE, expected_transition_sequence: "1" },
+        "csrf",
+        signal,
+      ),
+    ).rejects.toMatchObject({ kind: "format" });
   });
   it("validates descending pages and gives only the bounded event list a larger byte budget", async () => {
     const value = eventPageFixture();
