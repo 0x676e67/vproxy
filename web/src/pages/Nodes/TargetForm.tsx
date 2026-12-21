@@ -1,4 +1,4 @@
-import { Alert, Form, Input, Modal, Switch, type FormInstance } from "antd";
+import { Alert, Checkbox, Form, Input, Modal, type FormInstance } from "antd";
 import type { ReactNode } from "react";
 import { schemas } from "../../api/contract";
 import { canonicalId } from "../../api/proxy";
@@ -62,8 +62,12 @@ export function TargetFields({
           placeholder="https://node.example:9443"
         />
       </Form.Item>
+      <Form.Item name="active" valuePropName="checked">
+        <Checkbox>{t("control.managementEnabled")}</Checkbox>
+      </Form.Item>
       <Form.Item
         name="server_ip"
+        style={{ marginBottom: 0 }}
         label={t("control.serverIp")}
         extra={t("control.serverIpHint")}
         rules={[
@@ -75,13 +79,6 @@ export function TargetFields({
         ]}
       >
         <Input maxLength={45} autoComplete="off" />
-      </Form.Item>
-      <Form.Item
-        name="active"
-        label={t("control.managementEnabled")}
-        valuePropName="checked"
-      >
-        <Switch />
       </Form.Item>
     </Form>
   );

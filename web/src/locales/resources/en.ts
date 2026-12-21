@@ -2,15 +2,13 @@ export default {
   "resources.remoteScope": "Resources on the selected node",
   "menu.resources": "IP resources",
   "resources.title": "IP resources",
-  "resources.description":
-    "Manage the selected node’s finite egress inventory and shared pools.",
   "resources.localOnly": "Local node only",
   "resources.remoteWriteHint":
     "Enable the target and check that it has granted management access to this node.",
   "resources.upgradeTarget":
     "This node does not support the current management API.",
   "resources.inventoryHint":
-    "Registration does not configure interfaces or routes, prove address ownership, or assert health. The concrete source address must already be usable on this node.",
+    "Use a source IP already available on the selected node. Registration leaves interfaces and routes unchanged and does not verify ownership or connectivity.",
   "resources.prefixes": "Prefixes",
   "resources.addresses": "Addresses",
   "resources.lookupTitle": "Find an address by ID",
@@ -32,6 +30,10 @@ export default {
   "resources.pools": "Shared pools",
   "resources.name": "Name",
   "resources.id": "Resource ID",
+  "resources.addressId": "Address ID",
+  "resources.poolId": "Pool ID",
+  "resources.memberAddress": "Member address",
+  "resources.selection": "Selection",
   "resources.cidr": "Canonical CIDR",
   "resources.ip": "Source IP",
   "resources.prefixId": "Prefix ID (optional)",
@@ -43,7 +45,19 @@ export default {
   "resources.health": "Health",
   "resources.healthHint":
     "This inventory is not a health snapshot. Open Health observations for scoped evidence. Active is a selection policy state, not a reachability result.",
-  "resources.register": "Register",
+  "resources.register.addresses": "Register address",
+  "resources.register.pools": "Create pool",
+  "resources.register.prefixes": "Register prefix",
+  "resources.filter.addresses": "This page · name, IP or ID",
+  "resources.filter.pools": "This page · pool, family or ID",
+  "resources.filter.prefixes": "This page · name, CIDR or ID",
+  "resources.noMatches": "No matches on this page",
+  "resources.empty.addresses":
+    "No addresses yet. Register a single source IP to get started.",
+  "resources.empty.pools":
+    "No pools yet. Create a pool, then open Members to add addresses.",
+  "resources.empty.prefixes":
+    "No prefixes yet. A prefix is optional when registering an address.",
   "resources.details": "Details",
   "resources.retire": "Permanently retire",
   "resources.drain": "Drain",
@@ -59,9 +73,9 @@ export default {
   "resources.prefixHint":
     "Use a canonical network such as 192.0.2.0/24 or 2001:db8::/64. A prefix is inventory metadata; it is never expanded into all possible addresses.",
   "resources.addressHint":
-    "Register one concrete IP. If a prefix is supplied, the server verifies that the address belongs to it. Copy the prefix’s ID from its details.",
+    "Register one source IP. If you specify a prefix, the server checks that the IP belongs to it.",
   "resources.poolHint":
-    "A pool is finite, shared and single-family. Only explicitly registered members are considered; there is no exclusive allocation or global health guarantee.",
+    "Open Members after creation to add addresses of the same family. Adding an address to a shared pool leaves user permissions unchanged and does not verify connectivity.",
   "resources.cidrRule":
     "Enter an IP network with its prefix length; the server checks canonical form.",
   "resources.ipRule":
@@ -69,9 +83,16 @@ export default {
   "resources.idRule":
     "Use a canonical 22-character resource ID, not an IP address.",
   "resources.addMember": "Add address",
+  "resources.chooseAddress": "Select by IP or name on this page",
+  "resources.enterId": "Enter ID",
+  "resources.selectFromList": "Choose from list",
+  "resources.noCandidates": "No matching addresses of this family on this page",
+  "resources.emptyMembers": "No members on this page",
+  "resources.directoryUnavailable":
+    "The matching address list is unavailable. Members are shown by ID only.",
   "resources.removeMember": "Remove member",
   "resources.memberHint":
-    "Membership accepts an address ID of the same family. This page is cursor-paged; it does not load the complete pool.",
+    "Choices exclude other families, retired addresses and members on this page. The pool skips draining addresses for new connections.",
   "resources.removeHint":
     "Remove this address from the shared pool for new flows. Existing flows are not disconnected.",
   "resources.selector": "Username selector suffix",
@@ -97,10 +118,15 @@ export default {
   "resources.permissionUnknown":
     "Routing permission is unknown. Refresh successfully before editing; no compatibility grant is assumed.",
   "resources.observations": "Health observations",
+  "resources.showAll": "Show all addresses",
+  "resources.noAddressObservation":
+    "No observation for this address on this page. Connectivity is unknown.",
+  "resources.noObservations":
+    "No observations on this page. Connectivity is unknown.",
   "resources.observationHint":
-    "Success belongs only to the listed bind or numeric TCP target. Bind-only checks do not establish public Internet, UDP, QUIC or prefix health. Missing and expired observations remain unknown; these checks do not change routing policy.",
+    "Each result covers only the listed bind or TCP target. Missing or expired results are unknown. Reading the snapshot does not trigger probes or change routing.",
   "resources.snapshotHint":
-    "This is a manual snapshot, not live health. Reading it does not trigger probes. Age is reported by the node at retrieval; read again to check expiry. A new node process has a new boot ID and starts without observations.",
+    "A local bind cannot verify Internet, UDP, QUIC or prefix connectivity. The node reports age at retrieval. Read again to check expiry. Observations reset on restart.",
   "resources.readLatestSnapshot": "Read latest snapshot",
   "resources.guidanceTitle": "View guidance",
   "resources.guidance.bindSuccess":

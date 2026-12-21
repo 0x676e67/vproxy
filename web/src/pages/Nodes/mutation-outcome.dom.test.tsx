@@ -186,7 +186,6 @@ async function expand(card: HTMLElement, name: string) {
 async function openDetails() {
   await ready();
   const card = remoteCard();
-  await expand(card, "control.operations");
   await expand(card, "control.nodeDetails");
   return card;
 }
@@ -239,6 +238,7 @@ async function review() {
 it("withdraws guidance while refreshing, on failure and after session loss", async () => {
   mount();
   await ready();
+  await expand(document.body, "setup.firstUse.title");
   const guide = () =>
     within(screen.getByRole("region", { name: "setup.firstUse.title" }));
   expect(guide().getByText("setup.firstUse.userHint")).toBeTruthy();
@@ -277,9 +277,9 @@ describe("control verification from a registered node", () => {
   const policy = policyFixture(CHILD, { controller_node_id: LOCAL });
 
   async function openGuide() {
-    const card = await openDetails();
-    fireEvent.click(button("setup.continue", card));
-    return dialog("setup.title");
+    await ready();
+    fireEvent.click(button("setup.continue", remoteCard()));
+    return dialog("setup.continue");
   }
 
   it.each([
@@ -336,15 +336,14 @@ describe("control verification from a registered node", () => {
         return jsonResponse({ ...target, revision: changed.revision });
       return undefined;
     };
-    await act(async () => fireEvent.click(button("setup.verifyAction", guide)));
+    await act(async () => fireEvent.click(button("setup.recheck", guide)));
     expect(readsAt(policyPath)).toHaveLength(2);
     expect(readsAt(targetPath)).toHaveLength(4);
     expect(within(guide).getByText("setup.changed")).toBeTruthy();
     expect(screen.queryByText("setup.verified")).toBeNull();
     expect(within(guide).queryByText("control.manageUsers")).toBeNull();
     // A changed registration still belongs to an existing installation.
-    for (let step = 4; step > 0; step--)
-      fireEvent.click(button("setup.previous", guide));
+    fireEvent.click(button("setup.instructions", guide));
     const instructions = within(guide);
     expect(instructions.getByText("setup.existingLocked")).toBeTruthy();
     fireEvent.click(instructions.getByText("setup.commands"));
@@ -404,7 +403,7 @@ describe("node mutations with an unavailable first result", () => {
       directory(found, OTHER_CHILD),
       jsonResponse(empty),
       directory(found),
-      directory(),
+      jsonResponse({ ...empty, items: [target, found] }),
     ];
     onRead = (path) => (path === "/targets" ? lists.shift() : undefined);
     mount();
@@ -449,6 +448,16 @@ describe("node mutations with an unavailable first result", () => {
     expect(targetQueries.at(-1)?.has("q")).toBe(false);
     expect(targetQueries).toHaveLength(readsBeforeClear + 1);
     expect(targetQueries.at(-1)?.get("include_retired")).toBe("true");
+    for (const node of [target, found]) {
+      const row = within(screen.getByRole("group", { name: node.name }));
+      expect(row.getByText("menu.users").getAttribute("href")).toBe(
+        `/users?target=${node.node_id}`,
+      );
+      expect(row.getByText("menu.alerts").getAttribute("href")).toBe(
+        `/alerts?target=${node.node_id}`,
+      );
+      expect(row.queryByText("service.title")).toBeNull();
+    }
     expect(mutations()).toHaveLength(0);
   });
   it("finds a retired target outside the filter and reactivates it without replaying its unresolved drain", async () => {
@@ -508,6 +517,7 @@ describe("node mutations with an unavailable first result", () => {
     const card = await openDetails();
     fireEvent.click(button("control.pause", card));
     const confirmation = await dialog("control.pause");
+    expect(within(confirmation).getByText(CHILD)).toBeTruthy();
     const submit = button("users.confirm", confirmation);
     await act(async () => fireEvent.click(submit));
     await unavailable(submit);
@@ -519,7 +529,7 @@ describe("node mutations with an unavailable first result", () => {
       },
     ]);
     const operations = within(card).getByRole("button", {
-      name: "control.operations",
+      name: "control.nodeDetails",
     });
     await act(async () => fireEvent.click(operations));
     expect(operations.getAttribute("aria-expanded")).toBe("true");
@@ -702,6 +712,7 @@ describe("node mutations with an unavailable first result", () => {
       .getByText("Local fixture")
       .closest<HTMLElement>(".node-card")!;
     await expand(card, "control.operations");
+    await expand(card, "setup.firstUse.title");
     await expand(card, "control.localOwner");
     fireEvent.click(button("control.grant"));
     const form = await dialog("control.grant");

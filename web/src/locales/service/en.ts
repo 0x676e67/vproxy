@@ -3,7 +3,7 @@ export default {
   "service.title": "Proxy service",
   "service.refresh": "Refresh status",
   "service.changed":
-    "Configuration changed. Load and review the saved configuration; it will not be overwritten automatically.",
+    "The saved configuration changed. Load it to replace the current draft and review it before applying.",
   "service.busy":
     "Service control is busy. Look up the original operation before deciding whether to submit a new one.",
   "service.unavailable":
@@ -14,9 +14,13 @@ export default {
   "service.state.running": "Listening",
   "service.state.stopping": "Stopping",
   "service.state.failed": "Start or stop failed",
-  "service.liveRevision": "Running configuration {revision}",
+  "service.liveRevision": "Running revision {revision}",
+  "service.savedEnabled": "Saved revision {revision} · Enabled",
+  "service.savedDisabled": "Saved revision {revision} · Disabled",
+  "service.defaultAddress": "Default client address",
+  "service.noAddress": "No default address",
   "service.notTested":
-    "A listening socket does not prove target connectivity. Test a real request with proxy credentials after enabling.",
+    "Test connectivity with a real request using proxy credentials.",
   "service.users": "Create a user or get a connection",
   "service.startup":
     "A startup configuration file manages this node's listeners. This page is read only.",
@@ -25,7 +29,7 @@ export default {
   "service.otherChange":
     "Review the unresolved operation on the nodes page first.",
   "service.unconfirmed": "The previous service operation is unconfirmed",
-  "service.following": "Applying configuration",
+  "service.following": "Waiting for the service operation",
   "service.followingHint":
     "Checking this operation automatically. Leaving this page does not cancel it.",
   "service.noReplay":
@@ -40,6 +44,8 @@ export default {
   "service.receipt.interrupted":
     "A service restart interrupted the original operation. Its result cannot be treated as successful.",
   "service.configuration": "Listener configuration",
+  "service.draft": "Draft",
+  "service.reset": "Restore defaults",
   "service.reload": "Load saved configuration",
   "service.listener": "Listener {number}",
   "service.remove": "Remove",
@@ -47,7 +53,11 @@ export default {
   "service.port": "Listen port",
   "service.host": "Client host",
   "service.publicPort": "Client port",
-  "service.advanced": "Advanced address settings",
+  "service.followPort":
+    "Leave blank to follow the listen port. Enter a port to override it.",
+  "service.localOnly": "This host only",
+  "service.allInterfaces": "All interfaces",
+  "service.specificIp": "Specific IP",
   "service.bind": "Listen IP",
   "service.add": "Add listener",
   "service.defaultEgress":
@@ -60,15 +70,22 @@ export default {
     "The submitted revision is at its limit. Check the saved configuration.",
   "service.invalid":
     "Check listen IPs, ports, and client hosts. Each TCP or UDP bind must be unique.",
-  "service.apply": "Apply configuration",
+  "service.apply": "Save and apply",
   "service.start": "Enable proxy",
   "service.stop": "Stop proxy",
-  "service.confirmStart": "Apply proxy listeners?",
+  "service.confirmStart": "Enable proxy?",
+  "service.confirmApply": "Apply new listener settings?",
   "service.confirmStop": "Stop the proxy?",
+  "service.drain":
+    "Existing connections will drain before the new listeners start.",
   "service.startWarning":
-    "Listeners accept network connections; proxy user credentials remain required. HTTPS uses this node's certificate, so the client host must match it. Applying changes first drains existing connections, then rebinds. Client addresses only generate connections; they do not change DNS or firewall settings.",
+    "Saving enables incoming connections. Clients need proxy credentials. For TLS, the client hostname must match this node’s certificate. Client addresses only generate connections. DNS and firewall rules stay unchanged.",
+  "service.plaintext":
+    "HTTP and SOCKS5 connections send proxy credentials in plaintext.",
+  "service.stopDraft":
+    "Stopping uses the saved configuration. Your draft stays on this page.",
   "service.stopWarning":
-    "Stop these listeners and drain existing connections within a deadline. Users, credentials, and traffic history remain; the management UI stays available.",
+    "Stop the proxy and drain existing connections within a deadline. Users, credentials and traffic history are kept. The management UI stays available.",
   "service.error.address_in_use":
     "The listen address is in use. Choose another port.",
   "service.error.address_unavailable":

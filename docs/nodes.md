@@ -37,13 +37,25 @@ vproxy manage peers probe --data-dir /var/lib/vproxy/management \
 
 ## Add a target to the controller
 
-Once you have registered the peer, use the node setup guide in the Web interface
-to register the target's node-control origin. Use the HTTPS name from the node
-certificate. The optional server IP is a display label. Changing it leaves the
-control origin, DNS and public reachability unchanged.
+In **Node management**, choose **Connect a node**. If the child still needs
+setup, open **Installation, certificates and control**. You can return to
+the registration form without losing your draft.
 
-After verifying the peer and granting control, activate the target and use
-**Verify a control read**. Check the selected node before changing policy.
+1. Enter the enrolled node ID and the HTTPS origin of the node's mTLS
+   listener. Use the name from its certificate. The optional server IP is
+   a display label and does not change the control address, DNS or routing.
+2. Leave **Enable remote management** checked to allow requests, then choose
+   **Save registration**. This updates the local registry. The child must
+   [grant control](#delegate-proxy-policy-control) separately.
+3. Choose **Read and verify** to check the child's policy. When the node and
+   controller IDs match, **Manage proxy users** opens that child's users.
+   This read cannot establish ongoing availability or proxy connectivity.
+
+To check again, find the node by name, origin, IP or ID and choose
+**Check control**. **Proxy maintenance** reads the selected node's runtime
+state. The **Proxy service** page manages only the local node.
+
+Open **Details and configuration** to edit or pause remote management.
 Disabling a target stops new calls from this controller. It cannot cancel a
 request the target has already received or pause proxy traffic on that node.
 

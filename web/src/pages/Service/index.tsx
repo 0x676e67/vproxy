@@ -3,9 +3,11 @@ import { PageContainer, ProCard } from "@ant-design/pro-components";
 import { Link } from "@umijs/max";
 import {
   Alert,
+  AutoComplete,
   Button,
   Col,
   Collapse,
+  Flex,
   Form,
   Input,
   InputNumber,
@@ -48,7 +50,7 @@ interface ListenerFields {
   ip: string;
   port: number;
   host: string;
-  publicPort: number;
+  publicPort: number | null;
 }
 type Fields = Omit<ServiceConfiguration, "listeners"> & {
   listeners: ListenerFields[];
@@ -74,7 +76,8 @@ function fields(config: ServiceConfiguration): Fields {
         ip: bind.host,
         port: bind.port,
         host: address?.host ?? "",
-        publicPort: address?.port ?? bind.port,
+        // Equal ports are the stored representation of the default mapping.
+        publicPort: address && address.port !== bind.port ? address.port : null,
       };
     }),
   };
@@ -86,7 +89,7 @@ function configuration(value: Fields): ServiceConfiguration {
       protocol: item.protocol,
       bind: `${item.ip.includes(":") ? `[${item.ip}]` : item.ip}:${item.port}`,
       public_address: item.host
-        ? publicEndpointInput(item.host, String(item.publicPort))
+        ? publicEndpointInput(item.host, String(item.publicPort ?? item.port))
         : null,
     })),
   });
@@ -97,8 +100,185 @@ function defaultListener(): ListenerFields {
     ip: "0.0.0.0",
     port: 18443,
     host: window.location.hostname.replace(/^\[|\]$/g, ""),
-    publicPort: 18443,
+    publicPort: null,
   };
+}
+
+function bindScope(host: string) {
+  const ip = host.includes(":")
+    ? new URL(`http://[${host.split("%")[0]}]/`).hostname.slice(1, -1)
+    : host;
+  if (ip === "0.0.0.0" || ip === "::") return "service.allInterfaces";
+  if (ip.startsWith("127.") || ip === "::1" || /^::ffff:7f[\da-f]{2}:/.test(ip))
+    return "service.localOnly";
+  return "service.specificIp";
+}
+
+function ListenerList({ disabled }: { disabled: boolean }) {
+  const { t } = useMessages();
+  const form = Form.useFormInstance<Fields>();
+  const watchedListeners = Form.useWatch("listeners", form) as
+    ListenerFields[] | undefined;
+  // AutoComplete accepts the first prefix match on Tab. Keep :: before ::1.
+  const bindOptions = ["0.0.0.0", "::", "127.0.0.1", "::1"].map((value) => ({
+    value,
+    label: value + " · " + t(bindScope(value)),
+  }));
+
+  return (
+    <Form.List name="listeners">
+      {(items, { add, remove }) => (
+        <Flex vertical gap={4}>
+          {items.map(({ key, name, ...rest }) => (
+            <ProCard
+              key={key}
+              className="management-listener"
+              title={
+                items.length > 1 && t("service.listener", { number: name + 1 })
+              }
+              extra={
+                items.length > limits.listeners.minItems && (
+                  <Button type="text" onClick={() => remove(name)}>
+                    {t("service.remove")}
+                  </Button>
+                )
+              }
+            >
+              <Row gutter={16}>
+                <Col xs={24} sm={6} xl={4}>
+                  <Form.Item
+                    {...rest}
+                    name={[name, "protocol"]}
+                    label={t("service.protocol")}
+                    rules={[{ required: true }]}
+                  >
+                    <Select
+                      options={enums.ListenerProtocol.map((value) => ({
+                        value,
+                        label: value.toUpperCase(),
+                      }))}
+                    />
+                  </Form.Item>
+                </Col>
+                <Col xs={13} sm={11} xl={6}>
+                  <Form.Item
+                    {...rest}
+                    name={[name, "ip"]}
+                    label={t("service.bind")}
+                    rules={[{ required: true }]}
+                  >
+                    <AutoComplete
+                      popupMatchSelectWidth={240}
+                      defaultActiveFirstOption={false}
+                      options={bindOptions}
+                    >
+                      <Input maxLength={64} autoComplete="off" />
+                    </AutoComplete>
+                  </Form.Item>
+                </Col>
+                <Col xs={11} sm={7} xl={4}>
+                  <Form.Item
+                    {...rest}
+                    name={[name, "port"]}
+                    label={t("service.port")}
+                    rules={[{ required: true }]}
+                  >
+                    <InputNumber
+                      min={1}
+                      max={65535}
+                      precision={0}
+                      className="full-width"
+                    />
+                  </Form.Item>
+                </Col>
+                <Col xs={13} sm={17} xl={6}>
+                  <Form.Item
+                    {...rest}
+                    name={[name, "host"]}
+                    label={t("service.host")}
+                  >
+                    <Input
+                      maxLength={253}
+                      autoComplete="off"
+                      placeholder={t("service.noAddress")}
+                    />
+                  </Form.Item>
+                </Col>
+                <Col xs={11} sm={7} xl={4}>
+                  <Form.Item
+                    {...rest}
+                    name={[name, "publicPort"]}
+                    label={t("service.publicPort")}
+                    tooltip={t("service.followPort")}
+                  >
+                    <InputNumber
+                      disabled={disabled || !watchedListeners?.[name]?.host}
+                      placeholder={
+                        watchedListeners?.[name]?.host
+                          ? String(watchedListeners[name].port ?? "")
+                          : ""
+                      }
+                      min={1}
+                      max={65535}
+                      precision={0}
+                      className="full-width"
+                    />
+                  </Form.Item>
+                </Col>
+              </Row>
+            </ProCard>
+          ))}
+          <Button
+            style={{ alignSelf: "flex-start" }}
+            disabled={disabled || items.length >= limits.listeners.maxItems}
+            onClick={() =>
+              add({
+                ...defaultListener(),
+                protocol: "socks5",
+                port: 1080,
+              })
+            }
+          >
+            {t("service.add")}
+          </Button>
+        </Flex>
+      )}
+    </Form.List>
+  );
+}
+
+function ListenerAddresses({
+  listeners,
+}: {
+  listeners: ServiceConfiguration["listeners"];
+}) {
+  const { t } = useMessages();
+  return (
+    <Flex vertical gap={8}>
+      {listeners.map(({ protocol, bind, public_address }) => (
+        <Space key={protocol + bind} wrap size={[12, 4]}>
+          <Typography.Text code className="managed-identifier">
+            {protocol.toUpperCase()} {bind}
+          </Typography.Text>
+          <Typography.Text>
+            {t(bindScope(listenerBinding(bind).host))}
+          </Typography.Text>
+          {public_address ? (
+            <Typography.Text type="secondary">
+              {t("service.defaultAddress")}{" "}
+              <Typography.Text code className="managed-identifier">
+                {public_address}
+              </Typography.Text>
+            </Typography.Text>
+          ) : (
+            <Typography.Text type="secondary">
+              {t("service.noAddress")}
+            </Typography.Text>
+          )}
+        </Space>
+      ))}
+    </Flex>
+  );
 }
 
 async function readService(
@@ -130,6 +310,7 @@ export function LiveService() {
     ReturnType<typeof readService>
   > | null>(null);
   const [base, setBase] = useState<string | null>(null);
+  const [edited, setEdited] = useState(false);
   const [error, setError] = useState<ApiError | null>(null);
   const [invalid, setInvalid] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -138,8 +319,7 @@ export function LiveService() {
   const following = busy && receipt?.state === "pending";
   const [confirmation, setConfirmation] = useState<ServiceChange | null>(null);
   const [form] = Form.useForm<Fields>();
-  const watchedListeners = Form.useWatch("listeners", form) as
-    ListenerFields[] | undefined;
+  const [expanded, setExpanded] = useState<string[]>([]);
   const alive = useRef(false);
   const read = useRef<AbortController | null>(null);
   const write = useRef<AbortController | null>(null);
@@ -162,6 +342,11 @@ export function LiveService() {
     !state.busy;
   const blocked =
     !editable || reading || busy || !!error || !!change || !!changes.issue();
+  const status = view?.status;
+  const runtime = !reading && !error ? status?.runtime : undefined;
+  const running = runtime?.state === "running";
+  const stale = !!runtime && !busy && base !== status?.saved.revision;
+  const submitLabel = t(running ? "service.apply" : "service.start");
 
   async function refresh(reset: boolean, inspect = false) {
     if (!session || !current() || read.current || write.current) return;
@@ -190,6 +375,7 @@ export function LiveService() {
               },
         );
         setBase(next.status.saved.revision);
+        setEdited(false);
         setInvalid(false);
       }
       if (inspect && own && operation) {
@@ -234,7 +420,7 @@ export function LiveService() {
   }, []);
 
   function propose(enabled: boolean, values?: Fields) {
-    if (!current() || blocked || !view || !base) return;
+    if (!current() || blocked || !view || !base || (enabled && stale)) return;
     try {
       const config =
         enabled && values
@@ -305,6 +491,7 @@ export function LiveService() {
       );
       if (input.enabled || base === input.expected_revision)
         setBase(observedReceipt.revision);
+      if (input.enabled) setEdited(false);
       if (observedReceipt.state === "pending") {
         // Retain this submission's journal lease until an exact terminal
         // receipt or uncertainty. Never poll restored/lost-response intents.
@@ -350,40 +537,28 @@ export function LiveService() {
       }
     }
   }
-  const status = view?.status;
-  const runtime = !reading && !error ? status?.runtime : undefined;
   return (
     <PageContainer className="management-page" title={t("service.title")}>
       <Space orientation="vertical" className="full-width" size={16}>
-        <ProCard
-          title={view?.node.name ?? t("node.local")}
-          variant="outlined"
-          extra={
-            <Button
-              loading={reading}
-              disabled={busy || state.busy}
-              onClick={() => void refresh(false)}
-            >
-              {t("service.refresh")}
-            </Button>
-          }
-        >
-          <Space orientation="vertical" className="full-width">
-            {!runtime && <Tag>{t("service.state.unknown")}</Tag>}
-            {runtime && (
+        <ProCard variant="outlined">
+          <Flex vertical gap={12}>
+            <Flex wrap align="center" justify="space-between" gap={12}>
               <Space wrap>
+                <Typography.Text strong>
+                  {view?.node.name ?? t("node.local")}
+                </Typography.Text>
                 <Tag
                   color={
-                    runtime.state === "running"
+                    running
                       ? "green"
-                      : runtime.state === "failed"
+                      : runtime?.state === "failed"
                         ? "error"
                         : "default"
                   }
                 >
-                  {t(`service.state.${runtime.state}`)}
+                  {t(`service.state.${runtime?.state ?? "unknown"}`)}
                 </Tag>
-                {runtime.configuration_revision && (
+                {running && runtime.configuration_revision && (
                   <Typography.Text type="secondary">
                     {t("service.liveRevision", {
                       revision: runtime.configuration_revision,
@@ -391,7 +566,29 @@ export function LiveService() {
                   </Typography.Text>
                 )}
               </Space>
-            )}
+              <Space wrap>
+                <Button
+                  loading={reading}
+                  disabled={busy || state.busy || !!confirmation}
+                  onClick={() => void refresh(false)}
+                >
+                  {t("service.refresh")}
+                </Button>
+                {status?.mode === "web" &&
+                  status.saved.configuration &&
+                  (status.runtime.state !== "stopped" ||
+                    status.saved.enabled) && (
+                    <Button
+                      danger
+                      loading={busy && operation?.enabled === false}
+                      disabled={blocked || !!confirmation}
+                      onClick={() => propose(false)}
+                    >
+                      {t("service.stop")}
+                    </Button>
+                  )}
+              </Space>
+            </Flex>
             {runtime?.error && (
               <Alert
                 type="error"
@@ -399,29 +596,26 @@ export function LiveService() {
                 title={t(`service.error.${runtime.error}`)}
               />
             )}
-            {runtime?.state === "running" &&
-              runtime.listeners.map((item, index) => (
-                <Typography.Text key={index} code>
-                  {item.protocol.toUpperCase()} {item.bind}
-                  {item.public_address ? ` → ${item.public_address}` : ""}
-                </Typography.Text>
-              ))}
-            <Typography.Text type="secondary">
-              {t("service.notTested")}
-            </Typography.Text>
-            <Space wrap>
-              {view && (
-                <EndpointButton
-                  peer={null}
-                  nodeId={view.node.node_id}
-                  disabled={reading || busy || !!confirmation || !!change}
-                />
+            {running && <ListenerAddresses listeners={runtime.listeners} />}
+            {view &&
+              (status?.mode === "startup" ||
+                status?.saved.configuration ||
+                running) && (
+                <Space wrap size={12}>
+                  <EndpointButton
+                    peer={null}
+                    nodeId={view.node.node_id}
+                    disabled={reading || busy || !!confirmation || !!change}
+                  />
+                  {running && <Link to="/users">{t("service.users")}</Link>}
+                  {running && (
+                    <Typography.Text type="secondary">
+                      {t("service.notTested")}
+                    </Typography.Text>
+                  )}
+                </Space>
               )}
-              {runtime?.state === "running" && (
-                <Link to="/users">{t("service.users")}</Link>
-              )}
-            </Space>
-          </Space>
+          </Flex>
         </ProCard>
         {error && (
           <Alert type="error" showIcon title={t(errorMessage(error))} />
@@ -495,240 +689,177 @@ export function LiveService() {
             title={t(`service.receipt.${receipt.state}`)}
           />
         )}
-        <ProCard
-          title={t("service.configuration")}
-          variant="outlined"
-          extra={
-            <Button
-              disabled={busy || reading || !!confirmation}
-              onClick={() => void refresh(true)}
-            >
-              {t("service.reload")}
-            </Button>
-          }
+        <Form
+          form={form}
+          layout="vertical"
+          disabled={blocked || !!confirmation}
+          onValuesChange={() => {
+            setEdited(true);
+            setInvalid(false);
+          }}
+          onFinish={(values) => propose(true, values)}
+          onFinishFailed={({ errorFields }) => {
+            const first = errorFields[0]?.name;
+            if (first && first[0] !== "listeners" && !expanded.length) {
+              setExpanded(["limits"]);
+              requestAnimationFrame(() =>
+                form.scrollToField(first, { focus: true }),
+              );
+            }
+          }}
         >
-          <Form
-            form={form}
-            layout="vertical"
-            disabled={blocked || !!confirmation}
-            onFinish={(values) => propose(true, values)}
-          >
-            <Form.List name="listeners">
-              {(items, { add, remove }) => (
-                <Space orientation="vertical" className="full-width" size={16}>
-                  {items.map(({ key, name, ...rest }) => (
-                    <ProCard
-                      key={key}
-                      className="management-listener"
-                      variant="outlined"
-                      title={t("service.listener", { number: name + 1 })}
-                      extra={
-                        items.length > limits.listeners.minItems && (
-                          <Button
-                            type="text"
-                            disabled={blocked || !!confirmation}
-                            onClick={() => remove(name)}
-                          >
-                            {t("service.remove")}
-                          </Button>
-                        )
-                      }
-                    >
-                      <Row gutter={16}>
-                        <Col xs={12} sm={8}>
-                          <Form.Item
-                            {...rest}
-                            name={[name, "protocol"]}
-                            label={t("service.protocol")}
-                            rules={[{ required: true }]}
-                          >
-                            <Select
-                              options={enums.ListenerProtocol.map((value) => ({
-                                value,
-                                label: value.toUpperCase(),
-                              }))}
-                            />
-                          </Form.Item>
-                        </Col>
-                        <Col xs={12} sm={6}>
-                          <Form.Item
-                            {...rest}
-                            name={[name, "port"]}
-                            label={t("service.port")}
-                            rules={[{ required: true }]}
-                          >
-                            <InputNumber
-                              min={1}
-                              max={65535}
-                              precision={0}
-                              className="full-width"
-                              onChange={(port) => {
-                                const previous = watchedListeners?.[name];
-                                if (
-                                  port !== null &&
-                                  previous?.publicPort === previous?.port
-                                )
-                                  form.setFieldValue(
-                                    ["listeners", name, "publicPort"],
-                                    port,
-                                  );
-                              }}
-                            />
-                          </Form.Item>
-                        </Col>
-                        <Col xs={24} sm={10}>
-                          <Form.Item
-                            {...rest}
-                            name={[name, "host"]}
-                            label={t("service.host")}
-                          >
-                            <Input maxLength={253} autoComplete="off" />
-                          </Form.Item>
-                        </Col>
-                      </Row>
-                      <Collapse
-                        size="small"
-                        items={[
-                          {
-                            key: "bind",
-                            label: t("service.advanced"),
-                            forceRender: true,
-                            children: (
-                              <Row gutter={16}>
-                                <Col xs={24} sm={12}>
-                                  <Form.Item
-                                    {...rest}
-                                    name={[name, "ip"]}
-                                    label={t("service.bind")}
-                                    rules={[{ required: true }]}
-                                  >
-                                    <Input maxLength={64} autoComplete="off" />
-                                  </Form.Item>
-                                </Col>
-                                <Col xs={24} sm={12}>
-                                  <Form.Item
-                                    {...rest}
-                                    name={[name, "publicPort"]}
-                                    label={t("service.publicPort")}
-                                    rules={[{ required: true }]}
-                                  >
-                                    <InputNumber
-                                      min={1}
-                                      max={65535}
-                                      precision={0}
-                                      className="full-width"
-                                    />
-                                  </Form.Item>
-                                </Col>
-                              </Row>
-                            ),
-                          },
-                        ]}
-                      />
-                    </ProCard>
-                  ))}
-                  <Button
-                    disabled={
-                      blocked ||
-                      !!confirmation ||
-                      items.length >= limits.listeners.maxItems
-                    }
-                    onClick={() =>
-                      add({
-                        ...defaultListener(),
-                        protocol: "socks5",
-                        port: 1080,
-                        publicPort: 1080,
-                      })
-                    }
-                  >
-                    {t("service.add")}
-                  </Button>
+          {status?.mode === "web" && (
+            <ProCard
+              title={
+                <Space wrap>
+                  {t("service.configuration")}
+                  {edited && <Tag color="gold">{t("service.draft")}</Tag>}
                 </Space>
-              )}
-            </Form.List>
-            <Typography.Paragraph type="secondary">
-              {t("service.defaultEgress")}
-            </Typography.Paragraph>
-            <Collapse
-              items={[
-                {
-                  key: "limits",
-                  label: t("service.limits"),
-                  forceRender: true,
-                  children: (
-                    <Row gutter={16}>
-                      {serviceLimits.map(([name, label]) => (
-                        <Col key={name} xs={24} sm={8}>
-                          <Form.Item
-                            name={name}
-                            label={t(label)}
-                            rules={[{ required: true }]}
-                          >
-                            <InputNumber
-                              min={limits[name].minimum}
-                              max={limits[name].maximum}
-                              precision={0}
-                              className="full-width"
-                            />
-                          </Form.Item>
-                        </Col>
-                      ))}
-                    </Row>
-                  ),
-                },
-              ]}
-            />
-            {invalid && (
-              <Alert type="error" showIcon title={t("service.invalid")} />
-            )}
-            <Space wrap className="management-form-notice">
-              <Button type="primary" htmlType="submit" loading={busy}>
-                {t(
-                  runtime?.state === "running"
-                    ? "service.apply"
-                    : "service.start",
+              }
+              variant="outlined"
+              extra={
+                runtime &&
+                status.saved.configuration && (
+                  <Typography.Text type="secondary">
+                    {t(
+                      status.saved.enabled
+                        ? "service.savedEnabled"
+                        : "service.savedDisabled",
+                      {
+                        revision: status.saved.revision,
+                      },
+                    )}
+                  </Typography.Text>
+                )
+              }
+            >
+              <Flex vertical gap={16}>
+                {stale && (
+                  <Alert type="warning" showIcon title={t("service.changed")} />
                 )}
-              </Button>
-              <Button
-                danger
-                disabled={
-                  blocked ||
-                  !status?.saved.configuration ||
-                  (runtime?.state === "stopped" && !status?.saved.enabled)
-                }
-                onClick={() => propose(false)}
-              >
-                {t("service.stop")}
-              </Button>
-            </Space>
-          </Form>
-        </ProCard>
+                <ListenerList disabled={blocked || !!confirmation} />
+                <Collapse
+                  activeKey={expanded}
+                  onChange={setExpanded}
+                  items={[
+                    {
+                      key: "limits",
+                      label: t("service.limits"),
+                      forceRender: true,
+                      children: (
+                        <Row gutter={16}>
+                          {serviceLimits.map(([name, label]) => (
+                            <Col key={name} xs={24} sm={8}>
+                              <Form.Item
+                                name={name}
+                                label={t(label)}
+                                rules={[{ required: true }]}
+                              >
+                                <InputNumber
+                                  min={limits[name].minimum}
+                                  max={limits[name].maximum}
+                                  precision={0}
+                                  className="full-width"
+                                />
+                              </Form.Item>
+                            </Col>
+                          ))}
+                        </Row>
+                      ),
+                    },
+                  ]}
+                />
+                {invalid && (
+                  <Alert type="error" showIcon title={t("service.invalid")} />
+                )}
+                <Space wrap size={12}>
+                  <Button
+                    type="primary"
+                    htmlType="submit"
+                    loading={busy && operation?.enabled === true}
+                    disabled={blocked || !!confirmation || stale}
+                  >
+                    {submitLabel}
+                  </Button>
+                  {(edited || stale) && (
+                    <Button
+                      disabled={busy || reading || !!confirmation}
+                      onClick={() => void refresh(true)}
+                    >
+                      {t(
+                        status.saved.configuration
+                          ? "service.reload"
+                          : "service.reset",
+                      )}
+                    </Button>
+                  )}
+                  {!status.saved.configuration && (
+                    <Typography.Text type="secondary">
+                      {t("service.defaultEgress")}
+                    </Typography.Text>
+                  )}
+                </Space>
+              </Flex>
+            </ProCard>
+          )}
+        </Form>
         <Modal
           open={confirmation !== null}
           title={t(
             confirmation?.enabled
-              ? "service.confirmStart"
+              ? running
+                ? "service.confirmApply"
+                : "service.confirmStart"
               : "service.confirmStop",
           )}
           onCancel={() => setConfirmation(null)}
           onOk={() => void apply()}
-          okText={t(confirmation?.enabled ? "service.apply" : "service.stop")}
-          okButtonProps={{ disabled: blocked }}
+          okText={confirmation?.enabled ? submitLabel : t("service.stop")}
+          okButtonProps={{ disabled: blocked, danger: !confirmation?.enabled }}
           cancelText={t("account.password.cancel")}
         >
-          <Typography.Paragraph>
-            {t(
-              confirmation?.enabled
-                ? "service.startWarning"
-                : "service.stopWarning",
-            )}
-          </Typography.Paragraph>
-          {confirmation?.configuration.listeners.map((item, index) => (
-            <Typography.Paragraph key={index} code>
-              {item.protocol.toUpperCase()} {item.bind}
-            </Typography.Paragraph>
-          ))}
+          {confirmation && (
+            <Flex vertical gap={12}>
+              <ListenerAddresses
+                listeners={
+                  !confirmation.enabled && running
+                    ? runtime.listeners
+                    : confirmation.configuration.listeners
+                }
+              />
+              {confirmation.enabled ? (
+                <>
+                  {running && (
+                    <Typography.Text strong>
+                      {t("service.drain")}
+                    </Typography.Text>
+                  )}
+                  <Typography.Text>{t("service.startWarning")}</Typography.Text>
+                  {confirmation.configuration.listeners.some(
+                    ({ protocol }) =>
+                      protocol === "http" ||
+                      protocol === "socks5" ||
+                      protocol === "auto",
+                  ) && (
+                    <Alert
+                      type="warning"
+                      showIcon
+                      title={t("service.plaintext")}
+                    />
+                  )}
+                </>
+              ) : (
+                <>
+                  <Typography.Text>{t("service.stopWarning")}</Typography.Text>
+                  {(edited || stale) && (
+                    <Typography.Text strong>
+                      {t("service.stopDraft")}
+                    </Typography.Text>
+                  )}
+                </>
+              )}
+            </Flex>
+          )}
         </Modal>
       </Space>
     </PageContainer>

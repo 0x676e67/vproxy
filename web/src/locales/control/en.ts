@@ -39,8 +39,6 @@ export default {
   "control.invalidScopeHint":
     "This link contains an invalid or ambiguous node or filter. No node data was requested. Return to Nodes and select the intended node explicitly.",
   "control.localScope": "This node · local policy",
-  "control.nodesDescription":
-    "Manage this node and explicitly registered destinations. Each node keeps its own proxy policy and runtime.",
   "control.changePending": "Saving node configuration",
   "control.changePendingHint":
     "Do not submit again. Leaving this page does not undo a request already sent.",
@@ -80,27 +78,26 @@ export default {
   "control.grantRequired":
     "Enroll both nodes' certificates offline first. On the child, explicitly grant policy control to this controller's node ID. Adding a destination here does not grant that permission.",
   "control.enrollmentRequired":
-    "The node ID and certificate must already be enrolled locally. This form saves a destination; it does not trust a new certificate.",
+    "Enroll the peer ID and certificate locally first. Saving updates this registry only. It grants neither trust nor control.",
   "control.addTarget": "Add destination",
   "control.editTarget": "Configure destination",
   "control.nodeId": "Enrolled node ID",
   "control.idRule": "Use the canonical 22-character node ID from enrollment",
   "control.origin": "Node mTLS origin",
   "control.originHint":
-    "Use the node listener, not the browser or proxy port. HTTPS origin only, without path, credentials, query or trailing slash.",
+    "Use the node listener’s HTTPS origin. Omit paths, credentials, queries and trailing slashes.",
   "control.originRule":
     "Use a canonical HTTPS origin, such as https://node.example:9443",
   "control.serverIp": "Server IP (registered)",
   "control.serverIpHint":
-    "Optional numeric IPv4/IPv6, recorded on this manager for display. Leave blank to clear. This value does not change connection addresses, certificate checks or proxy routing, and does not verify public reachability or identify proxy egress.",
+    "Optional IPv4 or IPv6 for display only. Leave blank to clear. It does not affect connections, TLS or routing, or verify reachability or egress.",
   "control.serverIpRule":
     "Enter a numeric IPv4/IPv6 address without a port, brackets or subnet prefix. Unspecified, broadcast and multicast addresses are not allowed.",
   "control.serverIpUnregistered": "Not registered",
   "control.egressIp": "Proxy egress IP",
   "control.egressUnknown": "Dynamically selected · not observed",
   "control.egressHint":
-    "Proxy policy, IP pools and sessions select egress. This card does not probe public egress; server registration and local bind health are not public egress observations.",
-  "control.manageIps": "Manage IP resources",
+    "Policy, IP pools and sessions determine egress. This page does not probe public egress. The server IP is a display label.",
   "control.managementEnabled": "Enable remote management",
   "control.localOwner": "This node's policy owner",
   "control.nodeDetails": "Details and configuration",
@@ -116,13 +113,13 @@ export default {
     "Revoke the current control assignment and advance the epoch. Requests using the previous epoch will be refused. This does not remove users or terminate existing proxy operations.",
   "control.locallyManaged":
     "A remote controller owns this local policy; local editing is disabled.",
-  "control.includeRetired": "Include retired destinations",
-  "control.searchNodes": "Search registered nodes",
+  "control.includeRetired": "Include retired nodes",
+  "control.searchNodes": "Name, URL, IP or ID",
   "control.searchInvalid":
     "Search text is too long or contains control characters.",
   "control.searchEmpty": "No registered nodes match",
-  "control.active": "Enabled",
-  "control.paused": "Paused",
+  "control.active": "Management enabled",
+  "control.paused": "Management paused",
   "control.retired": "Retired",
   "control.rollback": "Rollback detected · remote management blocked",
   "control.pause": "Pause management",
@@ -143,7 +140,7 @@ export default {
   "control.healthUnknown":
     "Load IP health and traffic on demand from the Resources and Traffic pages; this card does not fetch those metrics.",
   "control.targetUnknown":
-    "Registry configuration is not a reachability or health check. Open policy management for a verified remote read.",
+    "These are local management settings. The list does not check availability or proxy health.",
   "control.manageUsers": "Manage proxy users",
   "control.sequence": "Operation number",
   "control.changed":
@@ -153,4 +150,7 @@ export default {
   "control.unavailable":
     "Node unavailable. Check its status, address and TLS settings.",
   "control.timeout": "Connection timed out. Check whether the node is online.",
+  "control.registryEmpty":
+    "No nodes to show. If the peer certificate is enrolled, use Connect a node.",
+  "control.clearSearch": "Clear search",
 };

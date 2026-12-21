@@ -3,12 +3,13 @@ import {
   ProFormSelect,
   ProFormText,
 } from "@ant-design/pro-components";
-import { Alert } from "antd";
+import { Alert, Typography } from "antd";
 import { enums, schemas, type Schema } from "../../api/contract";
 import { canonicalId, validName } from "../../api/proxy";
 import {
   validCidr,
   validIp,
+  type Prefix,
   type ResourceKind,
   type RoutingMutation,
 } from "../../api/routing";
@@ -24,11 +25,13 @@ interface ResourceFields {
 }
 export default function ResourceForm({
   kind,
+  prefix,
   busy,
   close,
   submit,
 }: {
   kind: ResourceKind;
+  prefix?: Prefix;
   busy: boolean;
   close: () => void;
   submit: (
@@ -40,7 +43,8 @@ export default function ResourceForm({
     <ModalForm<ResourceFields>
       open
       disabled={busy}
-      title={t("resources.register")}
+      title={t(`resources.register.${kind}`)}
+      width={520}
       initialValues={{
         name: "",
         cidr: "",
@@ -71,7 +75,7 @@ export default function ResourceForm({
               action: "create_address",
               name,
               ip,
-              prefix_id: prefix_id || null,
+              prefix_id: prefix?.id ?? (prefix_id || null),
             });
           case "pools":
             return submit({ action: "create_pool", name, family });
@@ -79,13 +83,17 @@ export default function ResourceForm({
       }}
     >
       <Alert
-        type="info"
+        type={kind === "addresses" ? "warning" : "info"}
         showIcon
+        style={{ marginBottom: 16 }}
+        description={
+          kind === "addresses" ? t("resources.addressHint") : undefined
+        }
         title={t(
           kind === "prefixes"
             ? "resources.prefixHint"
             : kind === "addresses"
-              ? "resources.addressHint"
+              ? "resources.inventoryHint"
               : "resources.poolHint",
         )}
       />
@@ -123,20 +131,24 @@ export default function ResourceForm({
               { required: true, ...fieldRule(validIp, t("resources.ipRule")) },
             ]}
           />
-          <ProFormText
-            name="prefix_id"
-            label={t("resources.prefixId")}
-            fieldProps={{
-              maxLength: schemas.Id.maxLength,
-              autoComplete: "off",
-            }}
-            rules={[
-              fieldRule(
-                (value) => !value || canonicalId(value),
-                t("resources.idRule"),
-              ),
-            ]}
-          />
+          {prefix ? (
+            <Typography.Paragraph style={{ overflowWrap: "anywhere" }}>
+              {prefix.cidr} · {prefix.name}{" "}
+              <Typography.Text code>{prefix.id}</Typography.Text>
+            </Typography.Paragraph>
+          ) : (
+            <ProFormText
+              name="prefix_id"
+              label={t("resources.prefixId")}
+              fieldProps={{ autoComplete: "off" }}
+              rules={[
+                fieldRule(
+                  (value) => !value || canonicalId(value),
+                  t("resources.idRule"),
+                ),
+              ]}
+            />
+          )}
         </>
       )}
       {kind === "pools" && (

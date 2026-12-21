@@ -13,6 +13,7 @@ import {
 } from "antd";
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { HealthCheck, HealthEntry } from "../../api/health";
+import type { Address } from "../../api/routing";
 import { queries } from "../../api/contract";
 import { errorMessage } from "../../api/messages";
 import { useMessages, type MessageKey } from "../../hooks/useMessages";
@@ -37,10 +38,14 @@ function healthAdvice(check: HealthCheck): MessageKey {
 
 export default function Health({
   peer,
+  address,
+  showAll,
   onTarget,
   onBusy,
 }: {
   peer: string | null;
+  address: Address | null;
+  showAll: () => void;
   onTarget: (target: Target | null) => void;
   onBusy: (busy: boolean) => void;
 }) {
@@ -98,21 +103,26 @@ export default function Health({
           >
             {entry.address_id}
           </Link>
+          <Typography.Text type="secondary">
+            {t("resources.revision")}: {entry.address_revision}
+          </Typography.Text>
         </Space>
       ),
     },
     {
-      title: t("resources.revision"),
-      render: (_, { entry }) => entry.address_revision,
-    },
-    {
       title: t("resources.check"),
-      render: (_, { check }) =>
-        t(check.kind === "bind" ? "resources.bind" : "resources.tcp"),
-    },
-    {
-      title: t("resources.target"),
-      render: (_, { check }) => check.target ?? "—",
+      render: (_, { check }) => (
+        <Space orientation="vertical" size={0}>
+          <span>
+            {t(check.kind === "bind" ? "resources.bind" : "resources.tcp")}
+          </span>
+          {check.target && (
+            <Typography.Text code className="managed-identifier">
+              {check.target}
+            </Typography.Text>
+          )}
+        </Space>
+      ),
     },
     {
       title: t("users.state"),
@@ -167,21 +177,29 @@ export default function Health({
   ];
   const snapshot = view.value?.snapshot;
   const rows =
-    snapshot?.entries.flatMap((entry) =>
-      entry.checks.map((check) => ({
-        id: `${entry.address_id}:${check.kind}:${check.target ?? ""}`,
-        entry,
-        check,
-      })),
-    ) ?? [];
+    snapshot?.entries
+      .filter((entry) => !address || address.id === entry.address_id)
+      .flatMap((entry) =>
+        entry.checks.map((check) => ({
+          id: `${entry.address_id}:${check.kind}:${check.target ?? ""}`,
+          entry,
+          check,
+        })),
+      ) ?? [];
   return (
     <Space orientation="vertical" size={16} className="full-width">
-      <Alert
-        type="info"
-        showIcon
-        title={t("resources.observationHint")}
-        description={t("resources.snapshotHint")}
-      />
+      {address && (
+        <Space wrap>
+          <Typography.Text strong style={{ overflowWrap: "anywhere" }}>
+            {address.ip} · {address.name}
+          </Typography.Text>
+          <Typography.Text code className="managed-identifier">
+            {address.id}
+          </Typography.Text>
+          <Button onClick={showAll}>{t("resources.showAll")}</Button>
+        </Space>
+      )}
+      <Alert type="info" showIcon title={t("resources.observationHint")} />
       {view.error && (
         <Alert
           type="error"
@@ -202,6 +220,68 @@ export default function Health({
       )}
       {view.value?.restarted && (
         <Alert type="info" showIcon title={t("resources.restartHint")} />
+      )}
+      <ProTable<CheckRow>
+        className="management-data-table"
+        headerTitle={t("resources.snapshotTitle", {
+          time: time(received),
+        })}
+        rowKey="id"
+        columns={labelledColumns(columns)}
+        dataSource={rows}
+        loading={view.loading || view.blocked}
+        options={false}
+        search={false}
+        pagination={false}
+        locale={{
+          emptyText:
+            snapshot && !view.loading ? (
+              <Typography.Text type="secondary">
+                {t(
+                  address
+                    ? "resources.noAddressObservation"
+                    : "resources.noObservations",
+                )}
+              </Typography.Text>
+            ) : (
+              "—"
+            ),
+        }}
+        toolBarRender={() => [
+          <Button
+            key="refresh"
+            disabled={view.blocked || (peer !== null && view.loading)}
+            loading={view.loading}
+            onClick={view.refresh}
+          >
+            {t("resources.readLatestSnapshot")}
+          </Button>,
+        ]}
+      />
+      <CursorPager
+        pages={pages}
+        next={snapshot?.next_cursor}
+        disabled={view.loading || view.blocked}
+        leading={
+          <>
+            <Typography.Text>{t("resources.pageSize")}</Typography.Text>
+            <Select<number>
+              aria-label={t("resources.pageSize")}
+              value={limit}
+              disabled={view.loading || view.blocked}
+              options={[5, 10, 16].map((value) => ({ value, label: value }))}
+              onChange={(value) => {
+                setLimit(value);
+                pages.reset();
+              }}
+            />
+          </>
+        }
+      />
+      {snapshot && (
+        <Typography.Text type="secondary">
+          {t("resources.snapshotHint")}
+        </Typography.Text>
       )}
       {snapshot && (
         <Descriptions
@@ -247,50 +327,6 @@ export default function Health({
           ]}
         />
       )}
-      <ProTable<CheckRow>
-        className="management-data-table"
-        headerTitle={t("resources.snapshotTitle", {
-          time: time(received),
-        })}
-        rowKey="id"
-        columns={labelledColumns(columns)}
-        dataSource={rows}
-        loading={view.loading || view.blocked}
-        options={false}
-        search={false}
-        pagination={false}
-        scroll={{ x: 1300 }}
-        toolBarRender={() => [
-          <Button
-            key="refresh"
-            disabled={view.blocked || (peer !== null && view.loading)}
-            loading={view.loading}
-            onClick={view.refresh}
-          >
-            {t("resources.readLatestSnapshot")}
-          </Button>,
-        ]}
-      />
-      <CursorPager
-        pages={pages}
-        next={snapshot?.next_cursor}
-        disabled={view.loading || view.blocked}
-        leading={
-          <>
-            <Typography.Text>{t("resources.pageSize")}</Typography.Text>
-            <Select<number>
-              aria-label={t("resources.pageSize")}
-              value={limit}
-              disabled={view.loading || view.blocked}
-              options={[5, 10, 16].map((value) => ({ value, label: value }))}
-              onChange={(value) => {
-                setLimit(value);
-                pages.reset();
-              }}
-            />
-          </>
-        }
-      />
     </Space>
   );
 }

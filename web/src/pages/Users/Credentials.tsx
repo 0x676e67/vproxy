@@ -1,5 +1,6 @@
 import { trafficHref } from "../../routing/scope";
-import { Button, Drawer, Empty, Space, Tag, Typography, Alert } from "antd";
+import { Button, Drawer, Dropdown, Empty, Space, Tag, Typography } from "antd";
+import { DownOutlined } from "@ant-design/icons";
 import type { ColumnsType } from "antd/es/table";
 import CursorPager, { type useCursorPages } from "../../components/CursorPager";
 import Table from "../../components/DataTable";
@@ -12,17 +13,78 @@ import {
 } from "react";
 import { Link } from "@umijs/max";
 import type { Page, ProxyCredential, ProxyUser } from "../../api/proxy";
-import { errorMessage } from "../../api/messages";
 import { useMessages } from "../../hooks/useMessages";
 import type { useSessionRead } from "../../hooks/useSessionRead";
 import ConnectionModal from "../../components/Connections/ConnectionModal";
 import type { Confirmation } from "./Review";
 
+type Confirm = (operation: Confirmation, trigger: HTMLElement) => void;
+
+function CredentialMenu({
+  user,
+  row,
+  disabled,
+  confirm,
+}: {
+  user: ProxyUser;
+  row: ProxyCredential;
+  disabled: boolean;
+  confirm: Confirm;
+}) {
+  const { t } = useMessages();
+  const trigger = useRef<HTMLButtonElement>(null);
+  const stateAction = row.active ? "users.disable" : "users.enable";
+  return (
+    <Dropdown
+      disabled={disabled}
+      trigger={["click"]}
+      menu={{
+        items: [
+          { key: "state", label: t(stateAction) },
+          { type: "divider" },
+          { key: "revoke", label: t("users.revoke"), danger: true },
+        ],
+        onClick: ({ key, domEvent }) => {
+          if ("key" in domEvent) domEvent.preventDefault();
+          if (!trigger.current || disabled) return;
+          const revoke = key === "revoke";
+          confirm(
+            {
+              title: revoke ? "users.revoke" : stateAction,
+              detail: revoke ? "users.revokeHint" : "users.disableHint",
+              user,
+              credential: row,
+              danger: revoke,
+              change: {
+                kind: "credential",
+                data: revoke
+                  ? { action: "revoke_credential", id: row.id }
+                  : {
+                      action: "set_credential_active",
+                      id: row.id,
+                      active: !row.active,
+                    },
+              },
+            },
+            trigger.current,
+          );
+        },
+      }}
+    >
+      <Button
+        ref={trigger}
+        size="small"
+        aria-haspopup="menu"
+        disabled={disabled}
+      >
+        {t("users.moreActions")} <DownOutlined aria-hidden />
+      </Button>
+    </Dropdown>
+  );
+}
+
 export default function Credentials({
   user,
-  policyRevision,
-  createdRevision,
-  refreshPolicy,
   busy,
   readBlocked,
   close,
@@ -35,13 +97,10 @@ export default function Credentials({
   focusRegion,
 }: {
   user: ProxyUser;
-  policyRevision: string;
-  createdRevision?: string;
-  refreshPolicy: () => void;
   busy: boolean;
   readBlocked: boolean;
   close: () => void;
-  confirm: (operation: Confirmation, trigger: HTMLElement) => void;
+  confirm: Confirm;
   notice: ReactNode;
   peer: string | null;
   onReadBusy: (busy: boolean) => void;
@@ -55,9 +114,7 @@ export default function Credentials({
   useEffect(() => {
     if (!generator) generatorTrigger.current?.focus();
   }, [generator]);
-  const revision = view.value?.revision;
-  const changed = !!revision && revision !== policyRevision;
-  const disabled = busy || view.loading || !revision || changed || user.deleted;
+  const disabled = busy || view.loading || !view.value || user.deleted;
   const actions = (
     <Space wrap>
       <Button
@@ -78,11 +135,7 @@ export default function Credentials({
           )
         }
       >
-        {t(
-          createdRevision
-            ? "users.createCredentialAndConnect"
-            : "users.createCredential",
-        )}
+        {t("users.createCredential")}
       </Button>
       <Button
         onClick={view.refresh}
@@ -97,122 +150,88 @@ export default function Credentials({
     {
       title: t("users.login"),
       dataIndex: "login",
-      render: (login: string) => (
-        <Typography.Text code className="managed-identifier">
-          {login}
-        </Typography.Text>
+      render: (login: string, row) => (
+        <Space orientation="vertical" size={4}>
+          <Typography.Text code className="managed-identifier">
+            {login}
+          </Typography.Text>
+          <Typography.Text type="secondary" className="managed-identifier">
+            ID · {row.id}
+          </Typography.Text>
+        </Space>
       ),
     },
     {
       title: t("users.state"),
       render: (_, row) => (
-        <Tag color={row.revoked ? "red" : row.active ? "green" : "default"}>
-          {t(
-            row.revoked
-              ? "users.revoked"
-              : row.active
-                ? "users.enabled"
-                : "users.disabled",
-          )}
-        </Tag>
+        <Space wrap>
+          <Tag color={row.revoked ? "red" : row.active ? "green" : "default"}>
+            {t(
+              row.revoked
+                ? "users.revoked"
+                : row.active
+                  ? "users.enabled"
+                  : "users.disabled",
+            )}
+          </Tag>
+          <Typography.Text type="secondary">
+            {t("users.verifierRevision")} {row.verifier_revision}
+          </Typography.Text>
+        </Space>
       ),
     },
-    { title: t("users.verifierRevision"), dataIndex: "verifier_revision" },
     {
       title: t("users.actions"),
       render: (_, row) => (
         <Space wrap>
+          {!row.revoked && !user.deleted && (
+            <>
+              <Button
+                size="small"
+                disabled={
+                  readBlocked || view.loading || !row.active || !user.active
+                }
+                type="primary"
+                onClick={(event) => {
+                  generatorTrigger.current = event.currentTarget;
+                  setGenerator(row);
+                }}
+              >
+                {t("users.openConnection")}
+              </Button>
+              <Button
+                size="small"
+                disabled={disabled}
+                onClick={(event) =>
+                  confirm(
+                    {
+                      title: "users.rotate",
+                      detail: "users.rotateHint",
+                      user,
+                      credential: row,
+                      danger: true,
+                      change: {
+                        kind: "credential",
+                        data: { action: "rotate_credential", id: row.id },
+                      },
+                    },
+                    event.currentTarget,
+                  )
+                }
+              >
+                {t("users.rotate")}
+              </Button>
+              <CredentialMenu
+                user={user}
+                row={row}
+                disabled={disabled}
+                confirm={confirm}
+              />
+            </>
+          )}
           <Link to={trafficHref({ kind: "credential", id: row.id }, peer)}>
             {t("traffic.open")}
           </Link>
-          <Button
-            size="small"
-            disabled={
-              readBlocked ||
-              view.loading ||
-              row.revoked ||
-              !row.active ||
-              user.deleted ||
-              !user.active
-            }
-            type="primary"
-            onClick={(event) => {
-              generatorTrigger.current = event.currentTarget;
-              setGenerator(row);
-            }}
-          >
-            {t("presets.generator")}
-          </Button>
-          <Button
-            size="small"
-            disabled={disabled || row.revoked}
-            onClick={(event) =>
-              confirm(
-                {
-                  title: row.active ? "users.disable" : "users.enable",
-                  detail: "users.disableHint",
-                  user,
-                  credential: row,
-                  change: {
-                    kind: "credential",
-                    data: {
-                      action: "set_credential_active",
-                      id: row.id,
-                      active: !row.active,
-                    },
-                  },
-                },
-                event.currentTarget,
-              )
-            }
-          >
-            {t(row.active ? "users.disable" : "users.enable")}
-          </Button>
-          <Button
-            size="small"
-            disabled={disabled || row.revoked}
-            onClick={(event) =>
-              confirm(
-                {
-                  title: "users.rotate",
-                  detail: "users.rotateHint",
-                  user,
-                  credential: row,
-                  danger: true,
-                  change: {
-                    kind: "credential",
-                    data: { action: "rotate_credential", id: row.id },
-                  },
-                },
-                event.currentTarget,
-              )
-            }
-          >
-            {t("users.rotate")}
-          </Button>
-          <Button
-            size="small"
-            danger
-            disabled={disabled || row.revoked}
-            onClick={(event) =>
-              confirm(
-                {
-                  title: "users.revoke",
-                  detail: "users.revokeHint",
-                  user,
-                  credential: row,
-                  danger: true,
-                  change: {
-                    kind: "credential",
-                    data: { action: "revoke_credential", id: row.id },
-                  },
-                },
-                event.currentTarget,
-              )
-            }
-          >
-            {t("users.revoke")}
-          </Button>
         </Space>
       ),
     },
@@ -238,42 +257,8 @@ export default function Credentials({
       >
         <div hidden={generator !== null}>
           <Space orientation="vertical" size={16} className="full-width">
-            {createdRevision && (
-              <Alert
-                type="success"
-                showIcon
-                title={t("users.deliveryCreated", {
-                  name: user.name,
-                  revision: createdRevision,
-                })}
-                description={t("users.deliveryNext")}
-              />
-            )}
-            {view.error && (
-              <Alert
-                type="error"
-                showIcon
-                title={t(errorMessage(view.error))}
-                action={
-                  <Button onClick={view.refresh}>{t("users.readAgain")}</Button>
-                }
-              />
-            )}
-            {changed && (
-              <Alert
-                type="warning"
-                showIcon
-                title={t("users.conflict")}
-                action={
-                  <Button onClick={refreshPolicy}>
-                    {t("users.readLatest")}
-                  </Button>
-                }
-              />
-            )}
-            {createdRevision && actions}
             {notice}
-            {!createdRevision && actions}
+            {actions}
             <Table<ProxyCredential>
               rowKey="id"
               columns={columns}
@@ -285,11 +270,13 @@ export default function Credentials({
                 emptyText: <Empty description={t("users.noCredentials")} />,
               }}
             />
-            <CursorPager
-              pages={pages}
-              next={view.value?.next_cursor}
-              disabled={view.loading || readBlocked}
-            />
+            {(pages.cursor || view.value?.next_cursor) && (
+              <CursorPager
+                pages={pages}
+                next={view.value?.next_cursor}
+                disabled={view.loading || readBlocked}
+              />
+            )}
           </Space>
         </div>
       </section>

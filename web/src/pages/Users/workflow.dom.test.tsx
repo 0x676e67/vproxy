@@ -658,11 +658,7 @@ async function openCredentialReview(drawer: HTMLElement, action: string) {
   const button = await waitFor(() => namedButton(action, drawer));
   await waitFor(() => expect(button.disabled).toBe(false));
   fireEvent.click(button);
-  const title =
-    action === "users.createCredentialAndConnect"
-      ? "users.createCredential"
-      : action;
-  return screen.findByLabelText(title, { selector: '[role="dialog"]' });
+  return screen.findByLabelText(action, { selector: '[role="dialog"]' });
 }
 function reviewField(dialog: HTMLElement, label: string) {
   const row = within(dialog).getByText(label).closest("tr");
@@ -705,13 +701,11 @@ describe("safe next steps after user and credential mutations", () => {
     onWrite = () => savedUser(false);
     onRead = (path) => (path === "/proxy/credentials" ? page([]) : undefined);
     await createUser();
-    const drawer = await screen.findByRole("dialog", {
-      name: "users.credentialsFor",
+    const review = await screen.findByRole("dialog", {
+      name: "users.deliveryCreated",
     });
-    const review = await openCredentialReview(
-      drawer,
-      "users.createCredentialAndConnect",
-    );
+    const confirm = namedButton("users.createCredentialAndConnect", review);
+    await waitFor(() => expect(confirm.disabled).toBe(false));
     expect(requestsAt("/proxy/credentials")[0].query.get("user_id")).toBe(
       OTHER_USER,
     );
@@ -719,9 +713,6 @@ describe("safe next steps after user and credential mutations", () => {
       reviewField(review, "users.reviewUser").getByText(OTHER_USER),
     ).toBeTruthy();
     expect(mutations()).toHaveLength(1);
-    const confirm = within(review).getByRole("button", {
-      name: "users.createCredential",
-    });
     const pending = Promise.withResolvers<Response>();
     onWrite = () => pending.promise;
     await act(async () => {
@@ -746,7 +737,7 @@ describe("safe next steps after user and credential mutations", () => {
         }),
       ),
     );
-    await within(drawer).findByText("users.operationSecretMissing");
+    await within(review).findByText("users.operationSecretMissing");
     expect(namedButton("users.createCredentialAndConnect").disabled).toBe(true);
     expect(screen.queryByText("users.secretTitle")).toBeNull();
     expect(mutations()).toHaveLength(2);
@@ -766,17 +757,17 @@ describe("safe next steps after user and credential mutations", () => {
     fireEvent.click(namedButton("users.readAgain"));
     await screen.findByText("users.deliveryCreated");
     expect(mutations().map(({ path }) => path)).toEqual([changes]);
-    const drawer = await screen.findByRole("dialog", {
-      name: "users.credentialsFor",
+    const review = await screen.findByRole("dialog", {
+      name: "users.deliveryCreated",
     });
-    await within(drawer).findByText("users.conflict");
-    const next = namedButton("users.createCredentialAndConnect", drawer);
+    await within(review).findByText("users.conflict");
+    const next = namedButton("users.createCredentialAndConnect", review);
     expect(next.disabled).toBe(true);
     fireEvent.click(next);
     targetRevision = "4";
     onRead = (path) =>
       path === `${remoteProxy}/credentials` ? page([]) : undefined;
-    fireEvent.click(namedButton("users.readLatest", drawer));
+    fireEvent.click(namedButton("users.readLatest", review));
     await screen.findByText("users.reviewChanged");
     expect(namedButton("users.createCredentialAndConnect").disabled).toBe(true);
     expect(mutations()).toHaveLength(1);
@@ -979,7 +970,7 @@ describe("review the exact operation before dispatch", () => {
     for (const name of [
       "users.createCredential",
       "users.rotate",
-      "users.disable",
+      "users.moreActions",
     ]) {
       const button = namedButton(name, refreshed);
       expect(button.disabled).toBe(true);

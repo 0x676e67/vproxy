@@ -133,7 +133,12 @@ describe("exact address lookup", () => {
       peer + exact,
     ]);
     expect(screen.getByText(messages["resources.lookupReadOnly"])).toBeTruthy();
-    for (const key of ["register", "drain", "resume", "retire"] as const)
+    for (const key of [
+      "register.addresses",
+      "drain",
+      "resume",
+      "retire",
+    ] as const)
       expect(
         screen.queryByRole("button", { name: messages[`resources.${key}`] }),
       ).toBeNull();
@@ -175,7 +180,9 @@ describe("exact address lookup", () => {
     fireEvent.click(screen.getByText(messages["resources.lookupBrowse"]));
     await screen.findByText("192.0.2.12");
     expect(router.state.location.search).toBe("");
-    expect(screen.getByText(messages["resources.register"])).toBeTruthy();
+    expect(
+      screen.getByText(messages["resources.register.addresses"]),
+    ).toBeTruthy();
   });
 
   it("separates missing target, missing address, unsupported lookup and failed read", async () => {
@@ -355,7 +362,7 @@ describe("scoped health observations", () => {
     ]) {
       reads[path + "/proxy/policy"] = () =>
         jsonResponse(policyFixture(id, { saved_revision: "9" }));
-      reads[path + "/proxy/prefixes?limit=25"] = () =>
+      reads[path + "/proxy/addresses?limit=25"] = () =>
         jsonResponse({ revision: "9", items: [], next_cursor: null });
     }
   });

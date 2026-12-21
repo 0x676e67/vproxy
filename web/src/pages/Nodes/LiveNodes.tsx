@@ -8,6 +8,7 @@ import {
   Collapse,
   Descriptions,
   Empty,
+  Flex,
   Form,
   Input,
   Modal,
@@ -54,6 +55,7 @@ import NodeOperations from "./NodeOperations";
 import CertificateStatus from "./CertificateStatus";
 import RuntimeStatus from "./RuntimeStatus";
 import ChangeReview from "./ChangeReview";
+import "./nodes.css";
 
 type ControlEdit = Extract<Intent, { kind: "owner" | "target" }>;
 const targetAction = {
@@ -66,7 +68,7 @@ type Confirmation =
   | { action: "takeover"; expectedEpoch: string }
   | { action: (typeof targetAction)[TargetState] | "retire"; target: Target };
 type Editor =
-  | { kind: "setup"; target: Target | null }
+  | { kind: "setup"; target: Target | null; instructions?: boolean }
   | { kind: "configure"; target: Target }
   | { kind: "grant"; expectedEpoch: string }
   | ({ kind: "confirm" } & Confirmation);
@@ -456,11 +458,27 @@ export default function LiveNodes() {
     />
   ) : null;
   const runtimeBlocked = busy || state.busy || loading || !!error;
+  const emptyRegistry =
+    view?.targets?.items.length === 0 && !filter && pages.page === 1;
+
+  function workspaceLinks(peer: string | null) {
+    return (
+      <>
+        <Link to={scopeHref("/users", peer)}>{t("menu.users")}</Link>
+        {peer === null && <Link to="/service">{t("service.title")}</Link>}
+        <Link to={resourcesHref(peer)}>{t("menu.resources")}</Link>
+        <Link to={trafficHref({ kind: "node" }, peer)}>
+          {t("traffic.open")}
+        </Link>
+        <Link to={scopeHref("/alerts", peer)}>{t("menu.alerts")}</Link>
+      </>
+    );
+  }
+
   return (
     <PageContainer
       className="management-page"
       title={t("nodes.title")}
-      content={t("control.nodesDescription")}
       extra={
         <Space wrap>
           <Button
@@ -589,177 +607,191 @@ export default function LiveNodes() {
                 </Space>
               }
               variant="outlined"
-              extra={<Tag>{t("node.apiReadSuccess")}</Tag>}
+              extra={
+                <Space wrap>
+                  <Typography.Text type="secondary">
+                    {t("users.proxyState")}
+                  </Typography.Text>
+                  <Typography.Text strong>
+                    {t(
+                      runtimeBlocked
+                        ? "setup.firstUse.unread"
+                        : policyState(view.policy),
+                    )}
+                  </Typography.Text>
+                </Space>
+              }
             >
-              <Space orientation="vertical" size={16} className="full-width">
-                <Descriptions
-                  className="management-node-summary"
-                  layout="vertical"
-                  column={{ xs: 1, sm: 2, lg: 3 }}
-                  items={[
-                    {
-                      key: "runtime",
-                      label: t("users.proxyState"),
-                      children: t(policyState(view.policy)),
-                    },
-                    {
-                      key: "server-ip",
-                      label: t("control.serverIp"),
-                      children: t("control.serverIpUnregistered"),
-                    },
-                    {
-                      key: "egress-ip",
-                      label: t("control.egressIp"),
-                      children: t("control.egressUnknown"),
-                    },
-                  ]}
-                />
-                <div className="management-node-actions">
-                  <Link to="/service">{t("service.title")}</Link>
+              <Space orientation="vertical" size={12} className="full-width">
+                <div className="management-node-actions node-workspaces">
+                  {workspaceLinks(null)}
                   <EndpointButton
                     peer={null}
                     nodeId={view.node.node_id}
                     disabled={disabled}
                   />
-                  <Link to="/users">{t("control.manageUsers")}</Link>
-                  <Link to={resourcesHref()}>{t("control.manageIps")}</Link>
-                  <Link to={trafficHref({ kind: "node" })}>
-                    {t("traffic.open")}
-                  </Link>
                 </div>
-                <FirstUse policy={view.policy} unavailable={disabled} />
+                <FirstUse
+                  policy={view.policy}
+                  unavailable={disabled}
+                  initialSetup={emptyRegistry}
+                />
                 <NodeOperations
+                  label={t("control.operations")}
+                  forceRender
                   identity={`${epoch}:${view.node.node_id}`}
                   pending={pendingTarget === null}
                 >
-                  <CertificateStatus
-                    disabled={disabled}
-                    nodeId={view.node.node_id}
-                  />
-                  <RuntimeStatus
-                    localNodeId={view.node.node_id}
-                    target={null}
-                    unavailable={runtimeBlocked}
-                  />
-                  <Collapse
-                    ghost
-                    items={[
-                      {
-                        key: "details",
-                        label: t("control.nodeDetails"),
-                        children: (
-                          <Space orientation="vertical" className="full-width">
-                            <Typography.Text type="secondary">
-                              {t("control.healthUnknown")}
-                            </Typography.Text>
-                            <Typography.Text className="managed-identifier">
-                              {view.node.node_id}
-                            </Typography.Text>
-                            <Typography.Text type="secondary">
-                              v{view.node.version} · {view.node.os} /{" "}
-                              {view.node.arch}
-                            </Typography.Text>
+                  <div className="management-node-tools">
+                    <CertificateStatus
+                      disabled={disabled}
+                      nodeId={view.node.node_id}
+                    />
+                    <RuntimeStatus
+                      localNodeId={view.node.node_id}
+                      target={null}
+                      unavailable={runtimeBlocked}
+                    />
+                    <Collapse
+                      ghost
+                      items={[
+                        {
+                          key: "details",
+                          label: t("control.nodeDetails"),
+                          children: (
+                            <Space
+                              orientation="vertical"
+                              className="full-width"
+                            >
+                              <Tag>{t("node.apiReadSuccess")}</Tag>
+                              <Typography.Text type="secondary">
+                                {t("control.healthUnknown")}
+                              </Typography.Text>
+                              <Typography.Text className="managed-identifier">
+                                {view.node.node_id}
+                              </Typography.Text>
+                              <Typography.Text type="secondary">
+                                v{view.node.version} · {view.node.os} /{" "}
+                                {view.node.arch}
+                              </Typography.Text>
 
-                            <Descriptions
-                              column={1}
-                              items={[
-                                {
-                                  key: "saved",
-                                  label: t("users.savedRevision"),
-                                  children: view.policy.saved_revision,
-                                },
-                                {
-                                  key: "applied",
-                                  label: t("users.appliedRevision"),
-                                  children: view.policy.applied_revision ?? "—",
-                                },
-                              ]}
-                            />
-                            <CapabilityButton peer={null} disabled={disabled} />
-                          </Space>
-                        ),
-                      },
-                    ]}
-                  />
-
-                  <Collapse
-                    size="small"
-                    items={[
-                      {
-                        key: "registration",
-                        label: t("control.registrationHelp"),
-                        children: (
-                          <>
-                            <Typography.Paragraph>
-                              {t("control.registryNotice")}
-                            </Typography.Paragraph>
-                            {t("control.grantRequired")}
-                          </>
-                        ),
-                      },
-                    ]}
-                  />
-                  <Collapse
-                    className="management-node-control"
-                    items={[
-                      {
-                        key: "owner",
-                        label: t("control.localOwner"),
-                        children: (
-                          <div>
-                            <Descriptions
-                              column={{ xs: 1, sm: 2 }}
-                              items={[
-                                {
-                                  key: "owner",
-                                  label: t("control.controller"),
-                                  children:
-                                    view.policy.controller_node_id ??
-                                    t("control.localScope"),
-                                },
-                                {
-                                  key: "epoch",
-                                  label: t("control.epoch"),
-                                  children: view.policy.controller_epoch,
-                                },
-                              ]}
-                            />
-                            <Typography.Paragraph type="secondary">
-                              {t("control.ownerHint")}
-                            </Typography.Paragraph>
-                            <Space wrap>
-                              <Button
+                              <Descriptions
+                                column={1}
+                                items={[
+                                  {
+                                    key: "server-ip",
+                                    label: t("control.serverIp"),
+                                    children: t("control.serverIpUnregistered"),
+                                  },
+                                  {
+                                    key: "egress-ip",
+                                    label: t("control.egressIp"),
+                                    children: t("control.egressUnknown"),
+                                  },
+                                  {
+                                    key: "saved",
+                                    label: t("users.savedRevision"),
+                                    children: view.policy.saved_revision,
+                                  },
+                                  {
+                                    key: "applied",
+                                    label: t("users.appliedRevision"),
+                                    children:
+                                      view.policy.applied_revision ?? "—",
+                                  },
+                                ]}
+                              />
+                              <CapabilityButton
+                                peer={null}
                                 disabled={disabled}
-                                onClick={() =>
-                                  openEditor({
-                                    kind: "grant",
-                                    expectedEpoch: view.policy.controller_epoch,
-                                  })
-                                }
-                              >
-                                {t("control.grant")}
-                              </Button>
-                              <Button
-                                danger
-                                disabled={
-                                  disabled || !view.policy.controller_node_id
-                                }
-                                onClick={() =>
-                                  openEditor({
-                                    kind: "confirm",
-                                    action: "takeover",
-                                    expectedEpoch: view.policy.controller_epoch,
-                                  })
-                                }
-                              >
-                                {t("control.takeover")}
-                              </Button>
+                              />
                             </Space>
-                          </div>
-                        ),
-                      },
-                    ]}
-                  />
+                          ),
+                        },
+                      ]}
+                    />
+
+                    <Collapse
+                      size="small"
+                      items={[
+                        {
+                          key: "registration",
+                          label: t("control.registrationHelp"),
+                          children: (
+                            <>
+                              <Typography.Paragraph>
+                                {t("control.registryNotice")}
+                              </Typography.Paragraph>
+                              {t("control.grantRequired")}
+                            </>
+                          ),
+                        },
+                      ]}
+                    />
+                    <Collapse
+                      className="management-node-control"
+                      items={[
+                        {
+                          key: "owner",
+                          label: t("control.localOwner"),
+                          children: (
+                            <div>
+                              <Descriptions
+                                column={{ xs: 1, sm: 2 }}
+                                items={[
+                                  {
+                                    key: "owner",
+                                    label: t("control.controller"),
+                                    children:
+                                      view.policy.controller_node_id ??
+                                      t("control.localScope"),
+                                  },
+                                  {
+                                    key: "epoch",
+                                    label: t("control.epoch"),
+                                    children: view.policy.controller_epoch,
+                                  },
+                                ]}
+                              />
+                              <Typography.Paragraph type="secondary">
+                                {t("control.ownerHint")}
+                              </Typography.Paragraph>
+                              <Space wrap>
+                                <Button
+                                  disabled={disabled}
+                                  onClick={() =>
+                                    openEditor({
+                                      kind: "grant",
+                                      expectedEpoch:
+                                        view.policy.controller_epoch,
+                                    })
+                                  }
+                                >
+                                  {t("control.grant")}
+                                </Button>
+                                <Button
+                                  danger
+                                  disabled={
+                                    disabled || !view.policy.controller_node_id
+                                  }
+                                  onClick={() =>
+                                    openEditor({
+                                      kind: "confirm",
+                                      action: "takeover",
+                                      expectedEpoch:
+                                        view.policy.controller_epoch,
+                                    })
+                                  }
+                                >
+                                  {t("control.takeover")}
+                                </Button>
+                              </Space>
+                            </div>
+                          ),
+                        },
+                      ]}
+                    />
+                  </div>
                 </NodeOperations>
               </Space>
             </ProCard>
@@ -768,232 +800,253 @@ export default function LiveNodes() {
         {view?.targets && !view.targets.controller_available && (
           <Alert type="warning" showIcon title={t("control.tlsUnavailable")} />
         )}
-        <Typography.Title level={2} className="management-section-title">
-          {t("control.registeredNodes")}
-        </Typography.Title>
-        <div className="node-filter-tools">
-          <Input.Search
-            className="node-filter"
-            aria-label={t("control.searchNodes")}
-            placeholder={t("control.searchNodes")}
-            enterButton={t("users.searchSubmit")}
-            allowClear
-            maxLength={queries["/targets"].q.maxLength}
-            value={search.epoch === epoch ? search.draft : ""}
-            disabled={readDisabled}
-            status={
-              search.epoch === epoch && search.invalid ? "error" : undefined
-            }
-            onChange={(event) => {
-              const draft = event.target.value;
-              // Search's clear action calls onSearch before onChange. Retain
-              // that queued filter change instead of restoring this render's value.
-              setSearch((current) => ({
-                epoch,
-                value: current.epoch === epoch ? current.value : "",
-                draft,
-                invalid: false,
-              }));
-            }}
-            onSearch={(value) => searchTargets(value)}
-          />
-          <Checkbox
-            checked={includeRetired}
-            disabled={readDisabled}
-            onChange={(event) => {
-              setIncludeRetired(event.target.checked);
-              reset();
-            }}
+        <Flex align="center" wrap gap={16}>
+          <Typography.Title
+            level={2}
+            className="management-section-title"
+            style={{ margin: 0 }}
           >
-            {t("control.includeRetired")}
-          </Checkbox>
-        </div>
+            {t("control.registeredNodes")}
+          </Typography.Title>
+          <div className="node-filter-tools" style={{ flex: "1 1 320px" }}>
+            <Input.Search
+              className="node-filter"
+              aria-label={t("control.searchNodes")}
+              placeholder={t("control.searchNodes")}
+              enterButton={t("users.searchSubmit")}
+              allowClear
+              maxLength={queries["/targets"].q.maxLength}
+              value={search.epoch === epoch ? search.draft : ""}
+              disabled={readDisabled}
+              status={
+                search.epoch === epoch && search.invalid ? "error" : undefined
+              }
+              onChange={(event) => {
+                const draft = event.target.value;
+                // Search's clear action calls onSearch before onChange. Retain
+                // that queued filter change instead of restoring this render's value.
+                setSearch((current) => ({
+                  epoch,
+                  value: current.epoch === epoch ? current.value : "",
+                  draft,
+                  invalid: false,
+                }));
+              }}
+              onSearch={(value) => searchTargets(value)}
+            />
+            <Checkbox
+              checked={includeRetired}
+              disabled={readDisabled}
+              onChange={(event) => {
+                setIncludeRetired(event.target.checked);
+                reset();
+              }}
+            >
+              {t("control.includeRetired")}
+            </Checkbox>
+          </div>
+        </Flex>
         {search.epoch === epoch && search.invalid && (
           <Alert type="error" showIcon title={t("control.searchInvalid")} />
         )}
-        <div className="node-grid">
-          {view?.targets?.items.map((target) => (
-            <ProCard
-              key={target.node_id}
-              className="node-card live-node-card"
-              title={
-                <Typography.Title level={3} className="node-title">
-                  {target.name}
-                </Typography.Title>
-              }
-              variant="outlined"
-              extra={
-                <Tag color={target.rollback_detected ? "warning" : "default"}>
-                  {t(
-                    target.rollback_detected
-                      ? "control.rollback"
-                      : `control.${target.state}`,
-                  )}
-                </Tag>
-              }
-            >
-              <Space orientation="vertical" className="full-width">
-                <Descriptions
-                  className="management-node-summary"
-                  layout="vertical"
-                  column={{ xs: 1, sm: 2 }}
-                  items={[
-                    {
-                      key: "server-ip",
-                      label: t("control.serverIp"),
-                      children: target.server_ip ? (
-                        <Typography.Text className="managed-identifier">
+        {view?.targets && view.targets.items.length > 0 && (
+          <Typography.Text type="secondary">
+            {t("control.targetUnknown")}
+          </Typography.Text>
+        )}
+        {view?.targets?.items.map((target) => (
+          <ProCard
+            key={target.node_id}
+            className="node-card live-node-card"
+            variant="outlined"
+          >
+            <Flex vertical gap={8} role="group" aria-label={target.name}>
+              <Flex
+                justify="space-between"
+                align="center"
+                wrap
+                gap={12}
+                className="management-node-actions"
+              >
+                <Flex vertical gap={4} style={{ minWidth: 0 }}>
+                  <Space wrap>
+                    <Typography.Title level={3} className="node-title">
+                      {target.name}
+                    </Typography.Title>
+                    <Tag
+                      color={
+                        target.rollback_detected || target.state === "paused"
+                          ? "warning"
+                          : "default"
+                      }
+                    >
+                      {t(
+                        target.rollback_detected
+                          ? "control.rollback"
+                          : `control.${target.state}`,
+                      )}
+                    </Tag>
+                  </Space>
+                  <Space wrap>
+                    <Typography.Text
+                      type="secondary"
+                      className="managed-identifier"
+                    >
+                      {target.origin}
+                    </Typography.Text>
+                    {target.server_ip && (
+                      <Typography.Text type="secondary">
+                        {t("control.serverIp")} ·{" "}
+                        <span className="managed-identifier">
                           {target.server_ip}
-                        </Typography.Text>
-                      ) : (
-                        t("control.serverIpUnregistered")
-                      ),
-                    },
-                    {
-                      key: "egress-ip",
-                      label: t("control.egressIp"),
-                      children: t("control.egressUnknown"),
-                    },
-                  ]}
-                />
-                <Typography.Text type="secondary">
-                  {t("control.targetUnknown")}
-                </Typography.Text>
-                <div className="management-node-actions">
+                        </span>
+                      </Typography.Text>
+                    )}
+                  </Space>
+                </Flex>
+                <div className="node-workspaces">
+                  {workspaceLinks(target.node_id)}
                   <EndpointButton
                     peer={target.node_id}
                     nodeId={target.node_id}
                     disabled={disabled || !targetEligible(target)}
                   />
-                  <Link to={scopeHref("/users", target.node_id)}>
-                    {t("control.manageUsers")}
-                  </Link>
-                  <Link to={resourcesHref(target.node_id)}>
-                    {t("control.manageIps")}
-                  </Link>
-                  <Link to={trafficHref({ kind: "node" }, target.node_id)}>
-                    {t("traffic.open")}
-                  </Link>
+                  <Button
+                    size="small"
+                    disabled={disabled}
+                    onClick={() => openEditor({ kind: "setup", target })}
+                  >
+                    {t("setup.continue")}
+                  </Button>
                 </div>
+              </Flex>
+              <div className="management-node-tools node-remote-tools">
+                <RuntimeStatus
+                  localNodeId={view.node.node_id}
+                  target={target}
+                  unavailable={runtimeBlocked}
+                />
                 <NodeOperations
+                  label={t("control.nodeDetails")}
                   identity={`${epoch}:${target.node_id}`}
-                  pending={
-                    pendingTarget === target.node_id ||
-                    drains.includes(target.node_id)
-                  }
+                  pending={pendingTarget === target.node_id}
                 >
-                  <Typography.Text type="secondary">
-                    {t("control.egressHint")}
-                  </Typography.Text>
-                  <RuntimeStatus
-                    localNodeId={view.node.node_id}
-                    target={target}
-                    unavailable={runtimeBlocked}
-                  />
-                  <Collapse
-                    ghost
-                    items={[
-                      {
-                        key: "details",
-                        label: t("control.nodeDetails"),
-                        children: (
-                          <Space orientation="vertical" className="full-width">
+                  <Space orientation="vertical" className="full-width">
+                    <Descriptions
+                      column={{ xs: 1, md: 2 }}
+                      size="small"
+                      items={[
+                        {
+                          key: "id",
+                          label: t("control.nodeId"),
+                          children: (
                             <Typography.Text className="managed-identifier">
                               {target.node_id}
                             </Typography.Text>
-                            <Typography.Text
-                              className="managed-identifier"
-                              type="secondary"
-                            >
-                              {target.origin}
-                            </Typography.Text>
-                            <Descriptions
-                              column={1}
-                              items={[
-                                {
-                                  key: "revision",
-                                  label: t("control.configRevision"),
-                                  children: target.revision,
-                                },
-                                {
-                                  key: "epoch",
-                                  label: t("control.observedEpoch"),
-                                  children: target.observed?.epoch ?? "—",
-                                },
-                                {
-                                  key: "policy",
-                                  label: t("control.observedPolicy"),
-                                  children:
-                                    target.observed?.policy_revision ?? "—",
-                                },
-                              ]}
-                            />
+                          ),
+                        },
+                        {
+                          key: "revision",
+                          label: t("control.configRevision"),
+                          children: target.revision,
+                        },
+                        {
+                          key: "epoch",
+                          label: t("control.observedEpoch"),
+                          children: target.observed?.epoch ?? "—",
+                        },
+                        {
+                          key: "policy",
+                          label: t("control.observedPolicy"),
+                          children: target.observed?.policy_revision ?? "—",
+                        },
+                      ]}
+                    />
 
-                            <Space wrap>
-                              <Button
-                                disabled={disabled}
-                                onClick={() =>
-                                  openEditor({ kind: "setup", target })
-                                }
-                              >
-                                {t("setup.continue")}
-                              </Button>
-                              <Button
-                                disabled={disabled}
-                                onClick={() =>
-                                  openEditor({ kind: "configure", target })
-                                }
-                              >
-                                {t("control.editTarget")}
-                              </Button>
-                              {(
-                                [targetAction[target.state], "retire"] as const
-                              ).map((action) => (
-                                <Button
-                                  key={action}
-                                  danger={action === "retire"}
-                                  disabled={
-                                    disabled ||
-                                    (action === "retire" &&
-                                      target.state === "retired")
-                                  }
-                                  onClick={() =>
-                                    openEditor({
-                                      kind: "confirm",
-                                      action,
-                                      target,
-                                    })
-                                  }
-                                >
-                                  {t(`control.${action}`)}
-                                </Button>
-                              ))}
-                              <CapabilityButton
-                                peer={target.node_id}
-                                disabled={disabled}
-                              />
-                            </Space>
-                          </Space>
+                    <Space wrap>
+                      <Button
+                        disabled={disabled}
+                        onClick={() =>
+                          openEditor({ kind: "configure", target })
+                        }
+                      >
+                        {t("control.editTarget")}
+                      </Button>
+                      {([targetAction[target.state], "retire"] as const).map(
+                        (action) => (
+                          <Button
+                            key={action}
+                            danger={action === "retire"}
+                            disabled={
+                              disabled ||
+                              (action === "retire" &&
+                                target.state === "retired")
+                            }
+                            onClick={() =>
+                              openEditor({
+                                kind: "confirm",
+                                action,
+                                target,
+                              })
+                            }
+                          >
+                            {t(`control.${action}`)}
+                          </Button>
                         ),
-                      },
-                    ]}
-                  />
+                      )}
+                      <CapabilityButton
+                        peer={target.node_id}
+                        disabled={disabled}
+                      />
+                    </Space>
+                    <Typography.Text type="secondary">
+                      {t("control.egressHint")}
+                    </Typography.Text>
+                  </Space>
                 </NodeOperations>
-              </Space>
-            </ProCard>
-          ))}
-        </div>
-        {!loading && filter && view?.targets?.items.length === 0 && (
+              </div>
+            </Flex>
+          </ProCard>
+        ))}
+        {!loading && !error && view?.targets?.items.length === 0 && (
           <Empty
             image={Empty.PRESENTED_IMAGE_SIMPLE}
-            description={t("control.searchEmpty")}
+            description={t(
+              emptyRegistry ? "control.registryEmpty" : "control.searchEmpty",
+            )}
+          >
+            {emptyRegistry ? (
+              <Button
+                disabled={disabled}
+                onClick={() =>
+                  openEditor({
+                    kind: "setup",
+                    target: null,
+                    instructions: true,
+                  })
+                }
+              >
+                {t("setup.instructions")}
+              </Button>
+            ) : (
+              filter && (
+                <Button
+                  onClick={() => searchTargets("")}
+                  disabled={readDisabled}
+                >
+                  {t("control.clearSearch")}
+                </Button>
+              )
+            )}
+          </Empty>
+        )}
+        {(pages.page > 1 || view?.targets?.next_cursor) && (
+          <CursorPager
+            pages={pages}
+            next={view?.targets?.next_cursor}
+            disabled={readDisabled}
           />
         )}
-        <CursorPager
-          pages={pages}
-          next={view?.targets?.next_cursor}
-          disabled={readDisabled}
-        />
       </Space>
       {editor?.kind === "setup" && view && (
         <NodeSetupGuide
@@ -1001,6 +1054,8 @@ export default function LiveNodes() {
           node={view.node}
           target={editor.target}
           controllerAvailable={view.targets?.controller_available ?? false}
+          showInstructions={!!editor.instructions}
+          notice={notice}
           register={(value, signal) =>
             runChange(
               editor.id,
@@ -1063,6 +1118,7 @@ export default function LiveNodes() {
           onOk={() => grantForm.submit()}
           destroyOnHidden
         >
+          <Typography.Paragraph strong>{view?.node.name}</Typography.Paragraph>
           <Alert type="warning" showIcon title={t("control.grantHint")} />
           {notice}
           <Form
@@ -1113,6 +1169,21 @@ export default function LiveNodes() {
           onOk={() => void submitConfirmation(editor)}
         >
           {notice}
+          {editor.action === "takeover" ? (
+            <Typography.Paragraph>
+              <strong>{view?.node.name}</strong> · {t("control.controller")}{" "}
+              <span className="managed-identifier">
+                {view?.policy.controller_node_id}
+              </span>
+            </Typography.Paragraph>
+          ) : (
+            <Typography.Paragraph>
+              <strong>{editor.target.name}</strong> ·{" "}
+              <span className="managed-identifier">
+                {editor.target.node_id}
+              </span>
+            </Typography.Paragraph>
+          )}
           <Typography.Paragraph>
             {t(
               `control.${editor.action === "resume" ? "pause" : editor.action}Hint`,

@@ -45,6 +45,7 @@ import { useScopeNavigation } from "../../routing/ScopeNavigation";
 import { readUserView, type UserView } from "./userView";
 import LocalOperations from "./LocalOperations";
 import CrossNodeSearch, { type UserLocation } from "./CrossNodeSearch";
+import "./users.css";
 
 type CrossSearchPhase = "closed" | "open" | "locating" | "navigating";
 interface Listing {
@@ -78,6 +79,8 @@ type Editor =
       user: ProxyUser;
       credential: ProxyCredential;
       value: string;
+      trigger?: HTMLElement;
+      returnToCredentials: boolean;
     };
 
 interface Authority {
@@ -223,6 +226,9 @@ function Users({
   const policyEditor =
     editor?.kind === "routing" || editor?.kind === "preset" ? editor : null;
   const created = selected?.created;
+  const credentialConflict =
+    !!credentialView.value &&
+    credentialView.value.revision !== view?.page.revision;
   const listed =
     selected && view?.page.items.find((user) => user.id === selected.user.id);
   const unavailable =
@@ -245,6 +251,8 @@ function Users({
       ? created.revision !== view.page.revision ||
         !sameAuthority(created.authority, view)
       : !listed);
+  const firstCredential = created && !credentialView.value?.items.length;
+  const credentialWriteBlocked = disabled || changed || credentialConflict;
   const requestInProgress = () =>
     isPending() || !!write.current || crossPhaseRef.current !== "closed";
 
@@ -370,12 +378,15 @@ function Users({
           value: result.secret,
           credential: result.credential,
           user: result.user,
+          trigger: selected?.trigger,
+          returnToCredentials: !!selected && !selected.created,
         });
       } else if (change.data.action === "create_user") {
         // Use the exact saved user even if it falls outside the current filter.
         setEditor({
           kind: "credentials",
           user: result.user,
+          trigger: editor?.kind === "form" ? editor.trigger : undefined,
           created: { revision: receipt.revision, authority: authority(view) },
         });
       } else if (!selected) setEditor(null);
@@ -625,31 +636,75 @@ function Users({
       )}
     </>
   );
+  const credentialNotice = !review && (
+    <>
+      {workflowNotice}
+      {credentialView.error && (
+        <Alert
+          type="error"
+          showIcon
+          title={t(errorMessage(credentialView.error))}
+          action={
+            <Button onClick={credentialView.refresh}>
+              {t("users.readAgain")}
+            </Button>
+          }
+        />
+      )}
+      {credentialConflict && (
+        <Alert
+          type="warning"
+          showIcon
+          title={t("users.conflict")}
+          action={
+            <Button onClick={reviewLatest}>{t("users.readLatest")}</Button>
+          }
+        />
+      )}
+      {changed && !firstCredential && (
+        <Alert
+          type="warning"
+          showIcon
+          title={t("users.reviewChanged")}
+          description={t("users.reviewChangedHint")}
+        />
+      )}
+    </>
+  );
   const columns: ColumnsType<ProxyUser> = [
     {
       title: t("users.name"),
+      width: "32%",
       dataIndex: "name",
       render: (name: string, user) => (
-        <Space orientation="vertical" size={0}>
-          <Typography.Text strong>{name}</Typography.Text>
-          <Typography.Text type="secondary" className="managed-identifier">
+        <Space orientation="vertical" size={4}>
+          <Space wrap>
+            <Typography.Text strong className="managed-identifier">
+              {name}
+            </Typography.Text>
+            <Tag
+              color={user.deleted ? "red" : user.active ? "green" : "default"}
+            >
+              {t(
+                user.deleted
+                  ? "users.deleted"
+                  : user.active
+                    ? "users.enabled"
+                    : "users.disabled",
+              )}
+            </Tag>
+            <Typography.Text type="secondary">
+              {t("users.userRevision")} {user.revision}
+            </Typography.Text>
+          </Space>
+          <Typography.Text
+            type="secondary"
+            className="managed-identifier"
+            copyable
+          >
             {user.id}
           </Typography.Text>
         </Space>
-      ),
-    },
-    {
-      title: t("users.state"),
-      render: (_, user) => (
-        <Tag color={user.deleted ? "red" : user.active ? "green" : "default"}>
-          {t(
-            user.deleted
-              ? "users.deleted"
-              : user.active
-                ? "users.enabled"
-                : "users.disabled",
-          )}
-        </Tag>
       ),
     },
     {
@@ -669,10 +724,10 @@ function Users({
           t("users.noProtocols")
         ),
     },
-    { title: t("users.limit"), dataIndex: "concurrent_limit" },
-    { title: t("users.userRevision"), dataIndex: "revision" },
+    { title: t("users.concurrency"), dataIndex: "concurrent_limit" },
     {
       title: t("users.actions"),
+      width: "28%",
       render: (_, user) => (
         <UserActions
           user={user}
@@ -776,33 +831,29 @@ function Users({
               description={t("control.grantRequired")}
             />
           )}
-          {view && !view.policy.proxy_running && (
-            <Alert
-              type="warning"
-              showIcon
-              title={t("users.proxyNotStarted")}
-              description={t("users.proxyNotStartedHint")}
-            />
-          )}
           {(!selected || !view) &&
             editor?.kind !== "form" &&
             !review &&
             workflowNotice}
           <section aria-label={t("users.proxyState")} aria-busy={loading}>
             {view ? (
-              <div className="management-policy-summary">
+              <div className="management-policy-summary user-policy-summary">
                 <Space wrap>
                   <Tag
                     color={
                       {
-                        "users.apiOnly": "default",
+                        "users.apiOnly": "warning",
                         "users.degraded": "error",
                         "users.pending": "warning",
                         "users.running": "green",
                       }[runtime]
                     }
                   >
-                    {t(runtime)}
+                    {t(
+                      view.policy.proxy_running
+                        ? runtime
+                        : "users.proxyNotStarted",
+                    )}
                   </Tag>
                   {!targetId && !view.policy.proxy_running && (
                     <Link to="/service">{t("service.start")}</Link>
@@ -816,6 +867,11 @@ function Users({
                       label: t("users.policy"),
                       children: (
                         <>
+                          {!view.policy.proxy_running && (
+                            <Typography.Paragraph>
+                              {t("users.proxyNotStartedHint")}
+                            </Typography.Paragraph>
+                          )}
                           <Typography.Paragraph type="secondary">
                             {t("users.description")}
                           </Typography.Paragraph>
@@ -892,6 +948,23 @@ function Users({
                 >
                   {t("users.create")}
                 </Button>
+                <Button
+                  type="text"
+                  disabled={
+                    unavailable ||
+                    loading ||
+                    unknown ||
+                    !!editor ||
+                    !!review ||
+                    localOperationsOpen
+                  }
+                  onClick={(event) => {
+                    if (event.currentTarget instanceof HTMLButtonElement)
+                      openCrossSearch(event.currentTarget);
+                  }}
+                >
+                  {t("users.crossOpen")}
+                </Button>
               </Space>
               <Space wrap>
                 <Checkbox
@@ -918,23 +991,6 @@ function Users({
                     {t("users.localOperations")}
                   </Button>
                 )}
-                <Button
-                  type="text"
-                  disabled={
-                    unavailable ||
-                    loading ||
-                    unknown ||
-                    !!editor ||
-                    !!review ||
-                    localOperationsOpen
-                  }
-                  onClick={(event) => {
-                    if (event.currentTarget instanceof HTMLButtonElement)
-                      openCrossSearch(event.currentTarget);
-                  }}
-                >
-                  {t("users.crossOpen")}
-                </Button>
               </Space>
             </div>
             {locateUserId &&
@@ -977,12 +1033,12 @@ function Users({
               </Typography.Paragraph>
             )}
             <Table<ProxyUser>
+              className="user-directory"
               rowKey="id"
               columns={columns}
               dataSource={view?.page.items ?? []}
               loading={loading || state.busy}
               pagination={false}
-              scroll={{ x: 1000 }}
               locale={{
                 emptyText: view ? (
                   <Empty
@@ -1001,54 +1057,74 @@ function Users({
             >
               {t("users.admissionHint")}
             </Typography.Paragraph>
-            <CursorPager
-              pages={pages}
-              next={view?.page.next_cursor}
-              disabled={readDisabled || searchNeedsRestart}
-              beforeChange={() => {
-                if (requestInProgress() || !view || error) return false;
-                invalidateListing();
-                return true;
-              }}
-            />
+            {(pages.cursor || view?.page.next_cursor) && (
+              <CursorPager
+                pages={pages}
+                next={view?.page.next_cursor}
+                disabled={readDisabled || searchNeedsRestart}
+                beforeChange={() => {
+                  if (requestInProgress() || !view || error) return false;
+                  invalidateListing();
+                  return true;
+                }}
+              />
+            )}
           </ProCard>
         </Space>
       </section>
       {crossPhase === "open" && !state.busy && (
         <CrossNodeSearch onClose={closeCrossSearch} onLocate={locateUser} />
       )}
-      {drawerOpen && (
-        <Credentials
-          key={selected.user.id}
-          user={listed ?? selected.user}
-          policyRevision={view.page.revision}
-          createdRevision={created?.revision}
-          busy={disabled || changed}
-          readBlocked={readDisabled}
-          refreshPolicy={reviewLatest}
-          close={closeEditor}
-          confirm={confirm}
-          notice={
-            !review ? (
-              <>
-                {workflowNotice}
-                {changed && (
-                  <Alert
-                    type="warning"
-                    showIcon
-                    title={t("users.reviewChanged")}
-                    description={t("users.reviewChangedHint")}
-                  />
-                )}
-              </>
-            ) : null
-          }
-          peer={targetId}
-          onReadBusy={setConnectionBusy}
-          pages={credentialPages}
-          view={credentialView}
-          focusRegion={credentialsRegion}
+      {drawerOpen && firstCredential ? (
+        <ReviewDialog
+          review={{
+            title: "users.createCredentialAndConnect",
+            detail: "users.deliveryNext",
+            user: selected.user,
+            view,
+          }}
+          notice={credentialNotice}
+          busy={busy}
+          changed={changed}
+          disabled={credentialWriteBlocked || !credentials}
+          cancel={closeEditor}
+          submit={() => {
+            if (
+              credentialWriteBlocked ||
+              !credentials ||
+              credentialView.isPending()
+            )
+              return;
+            void mutate(
+              {
+                kind: "credential",
+                data: {
+                  action: "create_credential",
+                  user_id: selected.user.id,
+                },
+              },
+              "users.createCredential",
+              selected.user.id,
+            );
+          }}
         />
+      ) : (
+        drawerOpen && (
+          <Credentials
+            key={selected.user.id}
+            user={listed ?? selected.user}
+            busy={credentialWriteBlocked}
+            readBlocked={readDisabled}
+            close={closeEditor}
+            confirm={confirm}
+            notice={credentialNotice}
+            peer={targetId}
+            onReadBusy={setConnectionBusy}
+            pages={credentialPages}
+            view={credentialView}
+            focusRegion={credentialsRegion}
+          />
+        )
       )}
       {policyEditor?.kind === "routing" && !state.busy && (
         <RoutingPermission
@@ -1106,7 +1182,15 @@ function Users({
           credential={editor.credential}
           peer={targetId}
           initialSecret={editor.value}
-          close={() => setEditor(null)}
+          close={() => {
+            if (editor.returnToCredentials) {
+              setEditor({
+                kind: "credentials",
+                user: editor.user,
+                trigger: editor.trigger,
+              });
+            } else closeEditor();
+          }}
           onBusy={setConnectionBusy}
           readBlocked={loading}
         />

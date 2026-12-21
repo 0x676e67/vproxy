@@ -11,10 +11,19 @@ Use TCP ports distinct from the management, node mTLS and ACME challenge ports.
 Wait for **Listening** before testing a connection. If you lose the response,
 look up the original service operation before submitting another.
 
-A listener address says where the server accepts connections. When exporting a
-connection for another machine, use a reachable hostname or address instead of
-`127.0.0.1`, `::1` or a wildcard bind address. Web-managed TLS listeners use
+Set **Listen IP** to `127.0.0.1` or `::1` for local access only. Use `0.0.0.0`
+for all IPv4 interfaces, `::` for all IPv6 interfaces, or a specific IP to
+listen only on that address.
+
+For remote clients, set **Client host** to a reachable hostname or IP address.
+Avoid loopback and wildcard addresses here. Web-managed TLS listeners use
 the [management certificate](certificates.md). Choose a client hostname it covers.
+
+Leave **Client port** blank to follow **Listen port**. If a router forwards
+port `8443` to the listener on `18443`, enter `8443` in **Client port**.
+
+**Stop proxy** uses the latest saved configuration. Your unsaved edits stay
+on the page as a draft.
 
 An installation started with a fixed `--proxy-config` uses that file as its startup
 configuration. Its service settings are read-only in the Web interface. Prepare
@@ -27,12 +36,19 @@ a new configuration and launch plan to change that kind of installation.
 2. Create the user, set a concurrency limit and enable the required protocols.
    The HTTP permission includes HTTPS. [Traffic](observability.md#traffic)
    counts them separately.
-3. Open **Connections** and create a proxy credential for the user.
-4. Select **Open connection**. The panel reads its saved password and previews
-   the default endpoint. Choose another endpoint if needed, then generate the
-   updated preview.
-5. Copy the username, password, proxy URL or a curl/Python example. These examples
-   include the password. Keep them private.
+3. After saving, check the node and user ID. Select **Create proxy credential**
+   to issue the first login and password, or **Not now** to finish without one.
+4. The connection panel opens after issuance. Check the endpoint or enter a
+   host and port. After changing the settings, select **Read authorization and
+   generate** to update the preview.
+5. Copy the username, password, proxy URL or a curl/Python example as needed.
+   Keep links and examples that contain a password private.
+
+To manage an existing user, search by display name or full user ID and open
+**Connections**. **Create credential** adds a separate login. On a credential
+row, **Connection and password** reads that credential's saved password.
+Choose **Rotate password** to replace it, or open **More** to disable, enable
+or permanently revoke the credential. Check the login and ID before confirming.
 
 Creating a user alone does not create a usable password. A credential must be
 active, its user must allow the chosen protocol, and the selected listener must
@@ -104,6 +120,13 @@ on the local node, including reservations and recorded results. Each automation
 identity can read only its own records.
 
 ## Routing and device presets
+
+In **IP resources**, filter the current **Addresses** page by name or IP.
+Use **Find an address by ID** to look up a full address ID across pages.
+Under **Shared pools**, open **Members** for the pool. Choose an address
+of the same family by name or IP, or use **Enter ID** for an address on
+another page. Select **Add address** to confirm. Pool membership does
+not grant users access or verify connectivity.
 
 **Allow legacy/default routing** (`legacy_allowed`) lets a user use the node's
 default route and configured CIDR extensions. To restrict a user to specific

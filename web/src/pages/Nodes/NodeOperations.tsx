@@ -1,18 +1,20 @@
 import { Collapse } from "antd";
 import { useState, type ReactNode } from "react";
-import { useMessages } from "../../hooks/useMessages";
 
 /** Keep operation controllers mounted while hidden; a pending review stays open. */
 export default function NodeOperations({
   identity,
+  label,
+  forceRender,
   pending,
   children,
 }: {
   identity: string;
+  label: string;
+  forceRender?: boolean;
   pending: boolean;
   children: ReactNode;
 }) {
-  const { t } = useMessages();
   const [expanded, setExpanded] = useState<string | null>(null);
   return (
     <Collapse
@@ -22,9 +24,9 @@ export default function NodeOperations({
       items={[
         {
           key: "operations",
-          label: t("control.operations"),
-          forceRender: true,
-          children: <div className="management-node-tools">{children}</div>,
+          label,
+          forceRender,
+          children,
         },
       ]}
     />

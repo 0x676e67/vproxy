@@ -7,7 +7,7 @@ import {
   Space,
   Typography,
 } from "antd";
-import { useRef } from "react";
+import { useRef, type ReactNode } from "react";
 import type {
   IdentityChange,
   Page,
@@ -53,12 +53,16 @@ export default function ReviewDialog({
   review,
   busy,
   changed,
+  notice,
+  disabled,
   cancel,
   submit,
 }: {
-  review: Review;
+  review: Omit<Confirmation, "change"> & { view: UserView };
   busy: boolean;
   changed: boolean;
+  notice?: ReactNode;
+  disabled?: boolean;
   cancel: () => void;
   submit: () => void;
 }) {
@@ -67,11 +71,16 @@ export default function ReviewDialog({
   const { target, policy, page } = review.view;
   const origin = target?.origin ?? globalThis.location?.origin;
   const epoch = policy.controller_epoch;
+  const firstCredential = review.title === "users.createCredentialAndConnect";
 
   return (
     <Modal
       open
-      title={t(review.title)}
+      title={
+        firstCredential
+          ? t("users.deliveryCreated", { name: review.user.name })
+          : t(review.title)
+      }
       mask={{ closable: false }}
       focusable={{ focusTriggerAfterClose: false }}
       closable={!busy}
@@ -86,13 +95,13 @@ export default function ReviewDialog({
       footer={
         <Space wrap>
           <Button ref={cancelReview} autoFocus disabled={busy} onClick={cancel}>
-            {t("users.cancel")}
+            {t(firstCredential ? "users.later" : "users.cancel")}
           </Button>
           <Button
             type="primary"
             danger={review.danger}
             loading={busy}
-            disabled={changed || busy}
+            disabled={disabled || changed || busy}
             onClick={submit}
           >
             {t(review.title)}
@@ -100,6 +109,7 @@ export default function ReviewDialog({
         </Space>
       }
     >
+      {notice && <div className="management-form-notice">{notice}</div>}
       {changed && !busy && (
         <Alert
           type="warning"

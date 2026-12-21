@@ -1,0 +1,34 @@
+@media (min-width: 901px) {
+  .connection-preview-jump.ant-btn {
+    display: none;
+  }
+}
+
+@media (max-width: 900px) {
+  .user-policy-summary.management-policy-summary > .ant-collapse {
+    flex-basis: 8rem;
+  }
+
+  .user-directory-search.management-user-search .management-search-query {
+    flex-basis: 7rem;
+  }
+
+  .user-directory.management-data-table tr.ant-table-row {
+    display: flex;
+    flex-direction: column;
+  }
+
+  /* Keep the actions beside the identity, before the read-only limits. */
+  .user-directory.management-data-table td.ant-table-cell:first-child {
+    order: -2;
+  }
+
+  .user-directory.management-data-table td.ant-table-cell:last-child {
+    order: -1;
+  }
+
+  .user-directory.management-data-table
+    td.ant-table-cell:last-child:has(button)::before {
+    display: none;
+  }
+}

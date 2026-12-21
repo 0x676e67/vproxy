@@ -133,7 +133,7 @@ async function confirm(action: "start" | "stop" = "start") {
   fireEvent.click(button(`service.${action}`));
   const dialog = await screen.findByRole("dialog");
   expect(writes).toHaveLength(0);
-  const name = messages[action === "start" ? "service.apply" : "service.stop"];
+  const name = messages[`service.${action}`];
   fireEvent.click(within(dialog).getByRole("button", { name }));
   await waitFor(() => expect(writes).toHaveLength(1));
   const input: ServiceChange = JSON.parse(String(writes[0].body));
@@ -331,6 +331,20 @@ describe("local service setup", () => {
     expect(writes).toHaveLength(1);
   });
 
+  it("preserves a saved client port when retyping the listen port through the same number", async () => {
+    const configuration = serviceConfig();
+    configuration.listeners[0].public_address = "proxy.example:8080";
+    snapshot.saved = { ...savedService, configuration };
+    await mount();
+    const port = screen.getByLabelText(messages["service.port"]);
+    fireEvent.change(port, { target: { value: "8080" } });
+    fireEvent.change(port, { target: { value: "8081" } });
+    fireEvent.click(button("service.start"));
+    const dialog = within(await screen.findByRole("dialog"));
+    expect(dialog.getByText("HTTPS 0.0.0.0:8081")).toBeTruthy();
+    expect(dialog.getByText("proxy.example:8080")).toBeTruthy();
+  });
+
   it("keeps the draft on refresh but stops the latest saved configuration even when already stopped", async () => {
     snapshot.saved = savedService;
     await mount();
@@ -344,6 +358,8 @@ describe("local service setup", () => {
       "value",
       "draft.example",
     );
+    expect(screen.getByText(messages["service.changed"])).toBeTruthy();
+    expect(button("service.start")).toHaveProperty("disabled", true);
 
     const input = await confirm("stop");
     expect(input).toEqual({
@@ -362,6 +378,11 @@ describe("local service setup", () => {
     operation.state = "applied";
     await tick();
     expect(screen.getByText(messages["service.receipt.applied"])).toBeTruthy();
+    expect(screen.getByText(messages["service.draft"])).toBeTruthy();
+    expect(screen.getByLabelText(messages["service.host"])).toHaveProperty(
+      "value",
+      "draft.example",
+    );
     expect(controller.nodeChanges.snapshot()).toHaveLength(0);
     expect(lookups).toEqual([
       `/api/v1/proxy/service/operations/4/${input.request_id}?controller_epoch=2`,

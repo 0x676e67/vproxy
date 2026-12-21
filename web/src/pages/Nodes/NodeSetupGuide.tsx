@@ -6,6 +6,7 @@ import {
   Card,
   Collapse,
   Descriptions,
+  Flex,
   Form,
   Grid,
   Modal,
@@ -15,9 +16,15 @@ import {
   Steps,
   Typography,
 } from "antd";
-import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  type ReactNode,
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+} from "react";
 import type { NodeView } from "../../api/client";
-import { errorMessage } from "../../api/messages";
+import { errorMessage, policyState } from "../../api/messages";
 import {
   targetEligible,
   type Target,
@@ -35,6 +42,8 @@ export default function NodeSetupGuide({
   node,
   target,
   controllerAvailable,
+  notice,
+  showInstructions,
   register,
   close,
   registered,
@@ -42,6 +51,8 @@ export default function NodeSetupGuide({
   node: NodeView;
   target: Target | null;
   controllerAvailable: boolean;
+  notice: ReactNode;
+  showInstructions: boolean;
   register: (
     value: TargetInput,
     signal: AbortSignal,
@@ -54,7 +65,7 @@ export default function NodeSetupGuide({
   const screens = Grid.useBreakpoint();
   const generation = controller.generation();
   const [form] = Form.useForm<TargetInput>();
-  const [step, setStep] = useState(target ? 4 : 0);
+  const [step, setStep] = useState<number | null>(showInstructions ? 0 : null);
   const [saved, setSaved] = useState(target);
   const [registration, setRegistration] = useState<
     "ready" | "saving" | "unknown"
@@ -79,27 +90,25 @@ export default function NodeSetupGuide({
   const proof =
     controllerAvailable && !verificationBlocked ? verification.value : null;
   const heading = useRef<HTMLDivElement | null>(null);
-  const commands = setupCommands(node.node_id, saved?.node_id);
+  const commands =
+    step === null ? null : setupCommands(node.node_id, saved?.node_id);
   // An instruction choice never clears a saved or unconfirmed registration.
   // In either state, hide commands that would create another node identity.
   const existingPreparation =
     !!saved || uncertain || preparation === "existing";
-  const titles = [
-    t("setup.prepare"),
-    t("setup.enroll"),
-    t("setup.grant"),
-    t("setup.save"),
-    t("setup.verify"),
-  ];
+  const titles = [t("setup.prepare"), t("setup.enroll"), t("setup.grant")];
   useEffect(() => () => pending.current?.abort(), []);
-  useEffect(() => heading.current?.focus(), [step]);
+  useEffect(
+    () => heading.current?.focus(),
+    [step, saved, uncertain, proof, error],
+  );
   const dismiss = () => {
     if (pending.current) return;
     verification.cancel();
     close();
   };
-  const selectStep = (next: number) => {
-    if (pending.current || (next === 4 && !saved)) return;
+  const selectStep = (next: number | null) => {
+    if (pending.current) return;
     verification.cancel();
     setVerificationRequested(false);
     setSaveError(null);
@@ -125,7 +134,6 @@ export default function NodeSetupGuide({
     setRegistration(result ? "ready" : "unknown");
     if (result) {
       setSaved(result);
-      setStep(4);
       registered();
     }
   };
@@ -158,64 +166,72 @@ export default function NodeSetupGuide({
   return (
     <Modal
       open
-      title={t("setup.title")}
-      width={880}
+      title={t(target ? "setup.continue" : "setup.title")}
+      width={step === null ? 580 : 880}
       style={{ top: 16 }}
-      maskClosable={false}
+      mask={{ closable: false }}
       closable={!saving}
       keyboard={!saving}
       onCancel={dismiss}
       destroyOnHidden
-      styles={{
-        body: {
-          maxHeight: "min(70vh, calc(100dvh - 220px))",
-          overflowY: "auto",
-        },
-      }}
+      styles={{ body: { maxHeight: "70dvh", overflowY: "auto" } }}
       footer={
-        <Space wrap>
-          <Button onClick={dismiss} disabled={saving}>
-            {t("setup.close")}
-          </Button>
-          {step > 0 && (
-            <Button disabled={saving} onClick={() => selectStep(step - 1)}>
-              {t("setup.previous")}
-            </Button>
-          )}
-          {step < 3 && (
-            <Button type="primary" onClick={() => selectStep(step + 1)}>
-              {t("setup.next")}
-            </Button>
-          )}
-          {step === 3 && !saved && (
+        <Flex gap={8} wrap justify="end">
+          {step !== null ? (
+            <>
+              <Button onClick={() => selectStep(null)}>
+                {t(saved ? "setup.toVerification" : "setup.toForm")}
+              </Button>
+              {step > 0 && (
+                <Button onClick={() => selectStep(step - 1)}>
+                  {t("setup.previous")}
+                </Button>
+              )}
+              {step < titles.length - 1 && (
+                <Button type="primary" onClick={() => selectStep(step + 1)}>
+                  {t("setup.next")}
+                </Button>
+              )}
+            </>
+          ) : uncertain ? (
             <Button
-              type="primary"
-              loading={saving}
-              disabled={uncertain || state.busy}
-              onClick={() => form.submit()}
-            >
-              {t("setup.saveAction")}
-            </Button>
-          )}
-          {step === 3 && saved && (
-            <Button type="primary" onClick={() => selectStep(4)}>
-              {t("setup.next")}
-            </Button>
-          )}
-          {step === 4 && (
-            <Button
-              type="primary"
-              loading={verification.loading}
-              disabled={verificationBlocked || !controllerAvailable}
               onClick={() => {
-                if (!verificationRequested) setVerificationRequested(true);
-                else if (!verification.isPending()) void verification.refresh();
+                registered();
+                dismiss();
               }}
             >
-              {t("setup.verifyAction")}
+              {t("setup.recoverRegistry")}
             </Button>
+          ) : (
+            <>
+              <Button onClick={dismiss} disabled={saving}>
+                {t("setup.close")}
+              </Button>
+              {saved ? (
+                <Button
+                  type={proof ? "default" : "primary"}
+                  loading={verification.loading}
+                  disabled={verificationBlocked || !controllerAvailable}
+                  onClick={() => {
+                    if (!verificationRequested) setVerificationRequested(true);
+                    else if (!verification.isPending())
+                      void verification.refresh();
+                  }}
+                >
+                  {t(proof ? "setup.recheck" : "setup.verifyAction")}
+                </Button>
+              ) : (
+                <Button
+                  type="primary"
+                  loading={saving}
+                  onClick={() => form.submit()}
+                >
+                  {t("setup.saveAction")}
+                </Button>
+              )}
+            </>
           )}
-        </Space>
+        </Flex>
       }
     >
       <Space
@@ -223,38 +239,6 @@ export default function NodeSetupGuide({
         size={12}
         className="full-width node-setup-guide"
       >
-        <Typography.Paragraph type="secondary">
-          {t("setup.progressHint")}
-        </Typography.Paragraph>
-        {screens.sm ? (
-          <Steps
-            size="small"
-            current={step}
-            onChange={selectStep}
-            items={titles.map((title, index) => ({
-              title,
-              status: index === step ? "process" : "wait",
-              disabled: saving || (index === 4 && !saved),
-            }))}
-          />
-        ) : (
-          <Select
-            aria-label={t("setup.stepNavigation")}
-            className="full-width"
-            value={step}
-            disabled={saving}
-            onChange={selectStep}
-            options={titles.map((title, index) => ({
-              value: index,
-              label: t("setup.stepLabel", {
-                current: index + 1,
-                total: titles.length,
-                title,
-              }),
-              disabled: index === 4 && !saved,
-            }))}
-          />
-        )}
         <div
           ref={heading}
           tabIndex={-1}
@@ -262,33 +246,42 @@ export default function NodeSetupGuide({
           aria-level={3}
           className="node-setup-heading"
         >
-          {titles[step]}
+          {step !== null ? titles[step] : (saved?.name ?? t("setup.save"))}
         </div>
-        {error && (
-          <Alert
-            type="error"
-            showIcon
-            title={t(
-              error instanceof SetupIssue
-                ? error.messageKey
-                : errorMessage(error),
+        {step !== null && (
+          <>
+            {screens.sm ? (
+              <Steps
+                size="small"
+                current={step}
+                onChange={selectStep}
+                items={titles.map((title, index) => ({
+                  title,
+                  status: index === step ? "process" : "wait",
+                }))}
+              />
+            ) : (
+              <Select
+                aria-label={t("setup.stepNavigation")}
+                className="full-width"
+                value={step}
+                onChange={selectStep}
+                options={titles.map((title, index) => ({
+                  value: index,
+                  label: t("setup.stepLabel", {
+                    current: index + 1,
+                    total: titles.length,
+                    title,
+                  }),
+                }))}
+              />
             )}
-            description={t(
-              uncertain ? "setup.saveUncertain" : "setup.failureHint",
-            )}
-          />
+            <Typography.Text type="secondary">
+              {t("setup.progressHint")}
+            </Typography.Text>
+          </>
         )}
-        {uncertain && (
-          <Button
-            onClick={() => {
-              registered();
-              dismiss();
-            }}
-          >
-            {t("setup.recoverRegistry")}
-          </Button>
-        )}
-        {step === 0 && (
+        {commands && step === 0 && (
           <>
             {!saved && !uncertain ? (
               <Radio.Group
@@ -483,7 +476,7 @@ export default function NodeSetupGuide({
             />
           </>
         )}
-        {step === 1 && (
+        {commands && step === 1 && (
           <>
             <Alert
               type="warning"
@@ -499,7 +492,7 @@ export default function NodeSetupGuide({
             {details(commands.probeMain + "\n\n" + commands.probeChild)}
           </>
         )}
-        {step === 2 && (
+        {commands && step === 2 && (
           <>
             <Alert
               type="warning"
@@ -528,43 +521,36 @@ export default function NodeSetupGuide({
             </Typography.Paragraph>
           </>
         )}
-        {step === 3 && (
-          <>
-            <Alert
-              type="info"
-              showIcon
-              title={t(saved ? "setup.saved" : "control.enrollmentRequired")}
-              description={t("setup.savedHint")}
-            />
-            {saved && (
-              <Descriptions
-                column={1}
-                items={[
-                  {
-                    key: "id",
-                    label: t("control.nodeId"),
-                    children: (
-                      <Typography.Text className="managed-identifier">
-                        {saved.node_id}
-                      </Typography.Text>
-                    ),
-                  },
-                  {
-                    key: "origin",
-                    label: t("control.origin"),
-                    children: (
-                      <Typography.Text className="managed-identifier">
-                        {saved.origin}
-                      </Typography.Text>
-                    ),
-                  },
-                ]}
-              />
+        {error && (
+          <Alert
+            type="error"
+            showIcon
+            title={t(
+              error instanceof SetupIssue
+                ? error.messageKey
+                : errorMessage(error),
             )}
-          </>
+          />
         )}
+        {uncertain &&
+          (notice ?? (
+            <Alert type="warning" showIcon title={t("setup.saveUncertain")} />
+          ))}
+        {/* Space flattens the instruction fragments. Keep the form mounted
+            at a stable key so opening the guide preserves the draft. */}
         {!saved && (
-          <div hidden={step !== 3}>
+          <div key="registration" hidden={step !== null}>
+            <Typography.Text>{t("control.enrollmentRequired")}</Typography.Text>
+            <div>
+              <Button
+                type="link"
+                style={{ paddingInline: 0 }}
+                disabled={saving || uncertain}
+                onClick={() => selectStep(0)}
+              >
+                {t("setup.instructions")}
+              </Button>
+            </div>
             <TargetFields
               form={form}
               disabled={saving || uncertain}
@@ -572,7 +558,7 @@ export default function NodeSetupGuide({
             />
           </div>
         )}
-        {step === 4 && saved && (
+        {step === null && saved && (
           <>
             <Alert
               type={proof ? "success" : "info"}
@@ -580,7 +566,18 @@ export default function NodeSetupGuide({
               title={t(proof ? "setup.verified" : "setup.saved")}
               description={t(proof ? "setup.verifiedHint" : "setup.savedHint")}
             />
+            {proof && (
+              <Flex align="center" wrap gap={12}>
+                <Link to={scopeHref("/users", saved.node_id)}>
+                  {t("control.manageUsers")}
+                </Link>
+                <Typography.Text>
+                  {t("users.proxyState")} · {t(policyState(proof))}
+                </Typography.Text>
+              </Flex>
+            )}
             <Descriptions
+              size="small"
               column={1}
               items={[
                 {
@@ -601,38 +598,6 @@ export default function NodeSetupGuide({
                     </Typography.Text>
                   ),
                 },
-                ...(proof
-                  ? [
-                      {
-                        key: "owner",
-                        label: t("setup.controllerId"),
-                        children: (
-                          <Typography.Text className="managed-identifier">
-                            {proof.controller_node_id}
-                          </Typography.Text>
-                        ),
-                      },
-                      {
-                        key: "epoch",
-                        label: t("control.epoch"),
-                        children: proof.controller_epoch,
-                      },
-                      {
-                        key: "revision",
-                        label: t("users.savedRevision"),
-                        children: proof.saved_revision,
-                      },
-                      {
-                        key: "proxy",
-                        label: t("users.proxyState"),
-                        children: t(
-                          proof.proxy_running
-                            ? "setup.runtimeObserved"
-                            : "users.apiOnly",
-                        ),
-                      },
-                    ]
-                  : []),
               ]}
             />
             {!controllerAvailable && (
@@ -645,24 +610,70 @@ export default function NodeSetupGuide({
             {verificationBlocked && (
               <Alert type="warning" showIcon title={t("setup.inactive")} />
             )}
-            {proof && (
-              <Link to={scopeHref("/users", saved.node_id)}>
-                {t("control.manageUsers")}
-              </Link>
+            {proof ? (
+              <Collapse
+                size="small"
+                items={[
+                  {
+                    key: "proof",
+                    label: t("setup.readDetails"),
+                    children: (
+                      <Descriptions
+                        size="small"
+                        column={1}
+                        items={[
+                          {
+                            key: "owner",
+                            label: t("setup.controllerId"),
+                            children: (
+                              <Typography.Text className="managed-identifier">
+                                {proof.controller_node_id}
+                              </Typography.Text>
+                            ),
+                          },
+                          {
+                            key: "epoch",
+                            label: t("control.epoch"),
+                            children: proof.controller_epoch,
+                          },
+                          {
+                            key: "revision",
+                            label: t("users.savedRevision"),
+                            children: proof.saved_revision,
+                          },
+                          {
+                            key: "applied",
+                            label: t("users.appliedRevision"),
+                            children: proof.applied_revision ?? "—",
+                          },
+                        ]}
+                      />
+                    ),
+                  },
+                ]}
+              />
+            ) : (
+              <>
+                <Collapse
+                  key={error ? "failed" : "ready"}
+                  size="small"
+                  defaultActiveKey={error ? ["troubleshoot"] : []}
+                  items={[
+                    {
+                      key: "troubleshoot",
+                      label: t("setup.troubleshoot"),
+                      children: t("setup.failureHint"),
+                    },
+                  ]}
+                />
+                <Button
+                  disabled={verification.loading}
+                  onClick={() => selectStep(0)}
+                >
+                  {t("setup.instructions")}
+                </Button>
+              </>
             )}
-            <Collapse
-              items={[
-                {
-                  key: "troubleshoot",
-                  label: t("setup.troubleshoot"),
-                  children: (
-                    <Typography.Paragraph>
-                      {t("setup.failureHint")}
-                    </Typography.Paragraph>
-                  ),
-                },
-              ]}
-            />
           </>
         )}
       </Space>

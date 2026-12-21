@@ -2,12 +2,11 @@ export default {
   "resources.remoteScope": "所选节点的资源",
   "menu.resources": "IP 资源",
   "resources.title": "IP 资源",
-  "resources.description": "管理所选节点的有限出口地址与共享地址池。",
   "resources.localOnly": "仅限本机节点",
   "resources.remoteWriteHint": "请先启用目标节点，并确认该节点已授权本机管理。",
   "resources.upgradeTarget": "此节点不支持当前管理接口。",
   "resources.inventoryHint":
-    "登记不会配置网卡或路由，也不证明地址所有权或健康；具体源地址必须已能在本机使用。",
+    "请先确保源 IP 在所选节点上可用。登记不会配置网卡或路由，也不验证地址归属或连通性。",
   "resources.prefixes": "前缀",
   "resources.addresses": "地址",
   "resources.lookupTitle": "按 ID 查找地址",
@@ -25,6 +24,10 @@ export default {
   "resources.pools": "共享地址池",
   "resources.name": "名称",
   "resources.id": "资源 ID",
+  "resources.addressId": "地址 ID",
+  "resources.poolId": "池 ID",
+  "resources.memberAddress": "成员地址",
+  "resources.selection": "选择状态",
   "resources.cidr": "规范 CIDR",
   "resources.ip": "源 IP",
   "resources.prefixId": "前缀 ID（可选）",
@@ -36,7 +39,16 @@ export default {
   "resources.health": "健康状况",
   "resources.healthHint":
     "资源清单不是健康快照，具体证据请查看健康观测；“启用”仅表示可参与选择，不代表网络可达。",
-  "resources.register": "登记",
+  "resources.register.addresses": "登记地址",
+  "resources.register.pools": "创建地址池",
+  "resources.register.prefixes": "登记前缀",
+  "resources.filter.addresses": "筛选本页名称、IP 或 ID",
+  "resources.filter.pools": "筛选本页池名、地址族或 ID",
+  "resources.filter.prefixes": "筛选本页名称、CIDR 或 ID",
+  "resources.noMatches": "本页没有匹配的资源",
+  "resources.empty.addresses": "暂无地址，可直接登记单个源 IP。",
+  "resources.empty.pools": "暂无共享地址池，创建后可在“成员”中添加地址。",
+  "resources.empty.prefixes": "暂无前缀，登记单个地址时可省略前缀。",
   "resources.details": "详情",
   "resources.retire": "永久退役",
   "resources.drain": "排空",
@@ -52,16 +64,23 @@ export default {
   "resources.prefixHint":
     "使用 192.0.2.0/24 或 2001:db8::/64 等规范网络；前缀仅记录资源，不会展开枚举所有地址。",
   "resources.addressHint":
-    "登记单个具体 IP；填写前缀后，服务器会核验其归属。可从前缀详情复制资源 ID。",
+    "登记单个源 IP。指定前缀时，服务器会检查 IP 是否在该网段内。",
   "resources.poolHint":
-    "地址池是有限、共享且同地址族的集合，只使用显式登记的成员；不提供独享分配或全球健康保证。",
+    "创建后在“成员”中添加同一地址族的地址。加入共享池不会修改用户授权或验证连通性。",
   "resources.cidrRule": "请输入带前缀长度的 IP 网络，规范格式由服务器核验。",
   "resources.ipRule": "请输入单个 IPv4 或 IPv6 地址，不含端口或作用域标识。",
   "resources.idRule": "请输入规范的 22 位资源 ID，不能使用原始 IP。",
   "resources.addMember": "添加地址",
+  "resources.chooseAddress": "按 IP 或名称选择本页地址",
+  "resources.enterId": "输入 ID",
+  "resources.selectFromList": "从列表选择",
+  "resources.noCandidates": "本页没有匹配的同族地址",
+  "resources.emptyMembers": "本页暂无成员",
+  "resources.directoryUnavailable":
+    "无法读取对应版本的地址清单，成员仅显示 ID。",
   "resources.removeMember": "移除成员",
   "resources.memberHint":
-    "成员必须是同地址族的地址 ID；本页按游标分页，不会加载整个池。",
+    "仅列出同地址族、未退役且未出现在本页成员中的地址。池不会为新连接选择排空中的地址。",
   "resources.removeHint": "从共享池中移除此地址，对新流生效，不会断开现有流。",
   "resources.selector": "用户名选择器后缀",
   "resources.selectorHint":
@@ -85,10 +104,13 @@ export default {
   "resources.permissionUnknown":
     "路由权限未知，请成功刷新后再编辑；不会默认授予兼容路由。",
   "resources.observations": "健康观测",
+  "resources.showAll": "查看全部地址",
+  "resources.noAddressObservation": "本页快照没有该地址的观测，连通性未知。",
+  "resources.noObservations": "本页快照暂无观测，连通性未知。",
   "resources.observationHint":
-    "成功仅代表表中这次本地绑定或指定数值 TCP 目标建连成功；仅绑定不能证明公网、UDP、QUIC 或整个前缀健康。缺失或过期的观测保持未知，检查不会修改路由策略。",
+    "结果仅适用于本次本地绑定或指定的 TCP 目标。观测缺失或过期时，连通性未知。读取不会触发探测或改变路由。",
   "resources.snapshotHint":
-    "这是手动读取的快照，不是实时健康状态；读取不会触发探测。年龄由节点在读取时报告，是否过期需重新读取。节点每次启动都会生成新的启动 ID，不沿用旧观测。",
+    "本地绑定不能证明公网、UDP、QUIC 或整个前缀可达。观测时长由节点在读取时报告，需重新读取才能确认是否过期。节点重启后不沿用旧观测。",
   "resources.readLatestSnapshot": "读取最新快照",
   "resources.guidanceTitle": "检查建议",
   "resources.guidance.bindSuccess":

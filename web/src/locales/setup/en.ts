@@ -5,7 +5,7 @@ export default {
   "setup.firstUse.notTested": "Client connectivity has not been tested.",
   "setup.firstUse.users": "1. Users and credentials",
   "setup.firstUse.userHint":
-    "Choose or create a user, then choose or create one of their credentials. Open Connection configuration to view saved passwords.",
+    "Choose or create a user and a credential for that user.",
   "setup.firstUse.ownerUnknown":
     "Control ownership is unconfirmed. Refresh node status.",
   "setup.firstUse.delegated":
@@ -13,16 +13,15 @@ export default {
   "setup.firstUse.manageUsers": "Open local users",
   "setup.firstUse.endpoints": "3. Copy a proxy link",
   "setup.firstUse.endpointHint":
-    "Open Connections for a user, choose a credential, then open Connection configuration to read or enter the password and copy the link. New nodes use the host's default egress; IP resources are optional.",
+    "Open Connections for the user, select a credential, then read or enter the password and copy the link. The host provides the default egress.",
   "setup.firstUse.endpointUnavailable":
     "Refresh node status before checking users and connection configuration.",
   "setup.title": "Connect a node",
-  "setup.continue": "Setup and verification",
+  "setup.continue": "Check control",
   "setup.prepare": "Prepare the child",
   "setup.enroll": "Enroll both identities",
   "setup.grant": "Grant control on the child",
-  "setup.save": "Save the destination",
-  "setup.verify": "Verify a control read",
+  "setup.save": "Register an existing node",
   "setup.stepNavigation": "Choose a setup step",
   "setup.stepLabel": "{current}/{total} · {title}",
   "setup.addressDetails": "Addresses and node identity",
@@ -94,21 +93,20 @@ export default {
     "After stopping the child, read owner status and use its actual current epoch in grant. Never guess 1 or reuse an old epoch. This manager must already be an active enrolled non-self peer on the child. Even granting the same owner advances the epoch.",
   "setup.restartHint":
     "Check owner status again for this manager's exact node ID, then restart the child's existing, verified serve configuration. This guide cannot grant trust on the child's behalf or restart it. If a command's outcome is uncertain, inspect status before deciding any next action; do not automatically replay it.",
-  "setup.close": "Close guide",
-  "setup.previous": "Previous step",
+  "setup.close": "Close",
+  "setup.previous": "Back",
   "setup.next": "Continue",
-  "setup.saveAction": "Save destination once",
-  "setup.saved": "Destination registered · control not yet verified",
+  "setup.saveAction": "Save registration",
+  "setup.saved": "Registered · control unchecked",
   "setup.savedHint":
-    "Saving only changes this manager's registry. It does not prove enrollment, ownership, reachability, proxy availability or egress health. A lost response may still follow a committed save.",
+    "Read this node’s policy to check whether it grants this manager control.",
   "setup.saveUncertain":
     "The save was not confirmed and may have committed. Do not submit it again here. Close this guide, refresh the registry and inspect the exact node ID before deciding what to do next.",
   "setup.recoverRegistry": "Close and refresh the node registry",
-  "setup.verifyAction": "Read and verify control permission",
+  "setup.verifyAction": "Read and verify",
   "setup.verified": "This control read was verified",
   "setup.verifiedHint":
-    "The selected registered node and this manager's controller ID matched the verified policy response. This is a one-time observation, not continuous authorization, a proxy test or an IP health check. Ownership can change afterwards.",
-  "setup.runtimeObserved": "Proxy runtime reported running · not health-tested",
+    "The node and controller IDs matched for this read. Control can change. Proxy connectivity and IP health were not tested.",
   "setup.changed":
     "The node ID or destination configuration changed. Refresh the registry and open the intended node again.",
   "setup.inactive":
@@ -118,4 +116,9 @@ export default {
   "setup.troubleshoot": "What to check if verification fails",
   "setup.failureHint":
     "Check the fixed node origin, both exact certificate registrations and revisions, CA trust, certificate validity/SAN and dual serverAuth/clientAuth usages, the child's owner status and the software version on both nodes. An authorization error alone does not identify which side is misconfigured. Do not disable TLS checks, automatically trust a new certificate or replay a mutation to diagnose it.",
+  "setup.toForm": "Go to registration",
+  "setup.toVerification": "Back to verification",
+  "setup.instructions": "Installation, certificates and control",
+  "setup.recheck": "Verify again",
+  "setup.readDetails": "Controller and revisions for this read",
 };

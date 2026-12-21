@@ -1,3 +1,4 @@
+import { useState } from "react";
 import { Link } from "@umijs/max";
 import { Collapse, Typography } from "antd";
 import { policyState } from "../../api/messages";
@@ -7,19 +8,24 @@ import { useMessages } from "../../hooks/useMessages";
 /** Guidance uses the card's observation, not a separate readiness check. */
 export default function FirstUse({
   policy,
+  initialSetup = true,
   unavailable,
 }: {
+  initialSetup?: boolean;
   policy: PolicyStatus | null;
   unavailable: boolean;
 }) {
   const { t } = useMessages();
+  const [expanded, setExpanded] = useState<boolean>();
+  const showGuide = expanded ?? (initialSetup && !policy?.proxy_running);
   const runtime =
     unavailable || !policy ? "setup.firstUse.unread" : policyState(policy);
   return (
     <section aria-label={t("setup.firstUse.title")}>
       <Collapse
         size="small"
-        defaultActiveKey={policy?.proxy_running ? [] : ["first-use"]}
+        activeKey={showGuide ? ["first-use"] : []}
+        onChange={(keys) => setExpanded(keys.length > 0)}
         items={[
           {
             key: "first-use",

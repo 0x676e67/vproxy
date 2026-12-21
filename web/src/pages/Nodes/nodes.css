@@ -1,0 +1,52 @@
+.live-node-card .node-workspaces {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  min-width: 0;
+  gap: 8px 16px;
+}
+
+.live-node-card .ant-tag {
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.node-remote-tools.management-node-tools {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.node-setup-guide .node-setup-heading {
+  overflow-wrap: anywhere;
+  outline-offset: -2px;
+}
+
+.node-setup-guide .node-setup-heading:focus-visible {
+  outline: 2px solid var(--ant-color-primary, #9b4500);
+}
+
+.node-setup-guide a {
+  font-weight: 600;
+}
+
+@media (max-width: 900px) {
+  .node-remote-tools.management-node-tools {
+    grid-template-columns: minmax(0, 1fr);
+    row-gap: 4px;
+  }
+}
+
+@media (max-width: 900px), (pointer: coarse) {
+  .live-node-card .node-workspaces {
+    row-gap: 4px;
+  }
+
+  .live-node-card .node-workspaces a,
+  .live-node-card .management-first-use a,
+  .node-setup-guide a {
+    display: inline-flex;
+    align-items: center;
+    min-height: 44px;
+    min-width: 44px;
+  }
+}

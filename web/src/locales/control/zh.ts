@@ -36,8 +36,6 @@ export default {
   "control.invalidScopeHint":
     "链接中的节点或筛选条件无效，或存在重复参数；未请求任何节点数据。请返回节点页，明确选择需要管理的节点。",
   "control.localScope": "本机 · 本地策略",
-  "control.nodesDescription":
-    "管理本机和明确登记的目标节点。每个节点独立保存代理策略并运行代理服务。",
   "control.changePending": "正在保存节点配置",
   "control.changePendingHint": "请勿重复提交。离开此页不会撤销已经发出的请求。",
   "control.changeRejectedHint":
@@ -73,27 +71,26 @@ export default {
   "control.grantRequired":
     "先离线登记双方节点证书，再在子节点明确将策略控制权授予本控制节点的 ID。在此添加目标地址不会授予控制权限。",
   "control.enrollmentRequired":
-    "节点 ID 与证书必须已在本机登记。此表单仅保存目标地址，不会信任新证书。",
+    "先在本机登记对端的节点 ID 和证书。保存只更新本机配置，不会授信或授予控制权。",
   "control.addTarget": "添加目标节点",
   "control.editTarget": "配置目标地址",
   "control.nodeId": "已登记的节点 ID",
   "control.idRule": "请输入登记时生成的规范 22 字符节点 ID",
   "control.origin": "节点 mTLS 源地址",
   "control.originHint":
-    "使用节点监听地址，而非后台或代理端口。只填写 HTTPS 源地址，不含路径、凭证、查询参数或末尾斜杠。",
+    "使用节点监听器的 HTTPS 地址，不含路径、凭证、参数或末尾斜杠。",
   "control.originRule":
     "请输入规范 HTTPS 源地址，例如 https://node.example:9443",
   "control.serverIp": "服务器 IP（登记）",
   "control.serverIpHint":
-    "可选填 IPv4/IPv6，留空清除。该值仅保存在本管理端用于展示，不参与连接、证书校验或代理路由，也不能证明公网可达性或代理出口 IP。",
+    "选填 IPv4 或 IPv6，留空清除。仅用于展示，不影响连接、证书或路由，也不能证明公网可达或出口 IP。",
   "control.serverIpRule":
     "请输入不带端口、方括号或网段前缀的 IPv4/IPv6 地址；未指定地址、广播和组播地址不可用。",
   "control.serverIpUnregistered": "未登记",
   "control.egressIp": "代理出口 IP",
   "control.egressUnknown": "动态选择 · 尚未观测",
   "control.egressHint":
-    "出口由代理策略、IP 池和会话选择；卡片未执行公网出口探测。服务器登记和本地绑定健康不代表公网出口观测。",
-  "control.manageIps": "管理 IP 资源",
+    "出口由策略、IP 池和会话决定。这里未探测公网出口，登记的服务器 IP 仅用于识别节点。",
   "control.managementEnabled": "启用远程管理",
   "control.localOwner": "本机策略控制归属",
   "control.nodeDetails": "节点详情与配置",
@@ -108,12 +105,12 @@ export default {
   "control.takeoverHint":
     "撤销当前控制归属并推进代次，使用旧代次的远程请求将被拒绝。此操作不会删除用户或终止已有代理连接。",
   "control.locallyManaged": "本机策略已授予远端控制节点，本地编辑已禁用。",
-  "control.includeRetired": "包含已退役的目标",
-  "control.searchNodes": "查找已登记节点",
+  "control.includeRetired": "包含已退役节点",
+  "control.searchNodes": "名称、地址、IP 或节点 ID",
   "control.searchInvalid": "搜索内容过长或包含控制字符。",
   "control.searchEmpty": "没有匹配的已登记节点",
-  "control.active": "已启用",
-  "control.paused": "已暂停",
+  "control.active": "管理已启用",
+  "control.paused": "管理已暂停",
   "control.retired": "已退役",
   "control.rollback": "检测到回退，已停止远程管理",
   "control.pause": "暂停管理",
@@ -133,7 +130,7 @@ export default {
   "control.healthUnknown":
     "IP 健康与流量可在资源、流量专页按需读取；此卡片不加载这些指标。",
   "control.targetUnknown":
-    "登记配置不代表节点可达或健康。进入用户管理后才会执行受验证的远端读取。",
+    "这里显示本机登记的管理配置，未检查节点在线状态或代理健康。",
   "control.manageUsers": "管理代理用户",
   "control.sequence": "操作序号",
   "control.changed": "节点登记、归属或策略已变化，请重新读取后核对。",
@@ -141,4 +138,6 @@ export default {
     "节点归属、登记授权或目标配置已不允许此次操作，请核对最新状态。",
   "control.unavailable": "节点不可用，请检查节点状态、地址和 TLS 配置。",
   "control.timeout": "节点连接超时，请检查节点是否在线。",
+  "control.registryEmpty": "列表里还没有节点。已登记证书的节点可直接接入。",
+  "control.clearSearch": "清除搜索",
 };

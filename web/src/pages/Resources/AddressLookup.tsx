@@ -11,6 +11,7 @@ import {
 import { useCallback, useEffect, useId, useState } from "react";
 import { errorMessage } from "../../api/messages";
 import { canonicalId } from "../../api/proxy";
+import type { Address } from "../../api/routing";
 import type { Target } from "../../api/targets";
 import { useMessages } from "../../hooks/useMessages";
 import { useSessionRead } from "../../hooks/useSessionRead";
@@ -35,6 +36,7 @@ export function AddressFinder({
   return (
     <form
       aria-label={t("resources.lookupTitle")}
+      style={{ marginBottom: address ? 0 : 16 }}
       onSubmit={(event) => {
         event.preventDefault();
         if (blocked) return;
@@ -50,6 +52,7 @@ export function AddressFinder({
         <label htmlFor={inputId}>{t("resources.lookupId")}</label>
         <div className="management-filter-bar management-address-search">
           <Input
+            autoFocus={address === null}
             id={inputId}
             value={draft}
             maxLength={128}
@@ -85,12 +88,14 @@ export default function AddressLookup({
   onTarget,
   onLoading,
   browse,
+  onHealth,
 }: {
   peer: string | null;
   id: string;
   onTarget: (target: Target | null) => void;
   onLoading: (loading: boolean) => void;
   browse: () => void;
+  onHealth: (address: Address) => void;
 }) {
   const { t } = useMessages();
   const [stage, setStage] = useState<"target" | "address">("address");
@@ -187,7 +192,7 @@ export default function AddressLookup({
               },
               {
                 key: "state",
-                label: t("users.state"),
+                label: t("resources.selection"),
                 children: <Tag>{t(`resources.${item.state}`)}</Tag>,
               },
               {
@@ -214,6 +219,11 @@ export default function AddressLookup({
           {loading && (
             <Button disabled={blocked} onClick={cancel}>
               {t("users.cancel")}
+            </Button>
+          )}
+          {item && (
+            <Button disabled={blocked} onClick={() => onHealth(item)}>
+              {t("resources.health")}
             </Button>
           )}
           <Button onClick={browse} disabled={blocked}>

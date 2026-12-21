@@ -20,7 +20,7 @@ import {
   jsonResponse,
   sessionFixture,
 } from "../../api/client.fixtures";
-import type { Pool } from "../../api/routing";
+import type { Address, Pool } from "../../api/routing";
 import { POOL, capabilityFixture } from "../../api/presets.fixtures";
 import { ManagementProvider } from "../../auth/context";
 import ManagementGate from "../../components/ManagementGate";
@@ -68,12 +68,13 @@ function mount(
     controller_epoch: peer ? "2" : "1",
   });
   const catalog = {
+    addresses: [] as Address[],
     pools: [] as Pool[],
     members: [] as string[],
     offline: false,
   };
   const writes: { body: unknown; signal?: AbortSignal | null }[] = [];
-  const page = (items: Pool[] | string[]) =>
+  const page = (items: Address[] | Pool[] | string[]) =>
     jsonResponse({ revision: policy.saved_revision, items, next_cursor: null });
   unexpected = [];
   vi.stubGlobal(
@@ -102,7 +103,7 @@ function mount(
         if (peer && path === base) return jsonResponse(target);
         if (path === proxy + "/policy")
           return catalog.offline ? unavailable() : jsonResponse(policy);
-        if (path === proxy + "/prefixes") return page([]);
+        if (path === proxy + "/addresses") return page(catalog.addresses);
         if (path === proxy + "/pools") return page(catalog.pools);
         if (path === `${proxy}/pools/${POOL}/members`)
           return page(catalog.members);
@@ -154,13 +155,23 @@ async function openPools() {
   const tab = await screen.findByRole("tab", {
     name: messages["resources.pools"],
   });
-  await waitFor(() => expect(button("users.refresh").disabled).toBe(false));
+  await waitFor(() => expect(tab.getAttribute("aria-disabled")).toBe("false"));
   fireEvent.click(tab);
-  await waitFor(() => expect(button("users.refresh").disabled).toBe(false));
+  await waitFor(() => {
+    expect(tab.getAttribute("aria-selected")).toBe("true");
+    expect(button("users.refresh").disabled).toBe(false);
+  });
+}
+
+async function openPreset() {
+  fireEvent.click(button("users.moreActions"));
+  fireEvent.click(
+    await screen.findByRole("menuitem", { name: messages["presets.title"] }),
+  );
 }
 
 async function submitPool() {
-  fireEvent.click(button("resources.register"));
+  fireEvent.click(button("resources.register.pools"));
   const dialog = await screen.findByRole("dialog");
   fireEvent.change(within(dialog).getByLabelText(messages["resources.name"]), {
     target: { value: pool.name },
@@ -177,7 +188,7 @@ describe("direct resource changes", () => {
     // The editor must reread both revisions after the pool list loads.
     policy.saved_revision = "5";
     target.revision = "8";
-    fireEvent.click(button("presets.title"));
+    await openPreset();
     const drawer = await screen.findByRole("dialog");
     fireEvent.mouseDown(
       await within(drawer).findByLabelText(messages["presets.default"]),
@@ -238,7 +249,7 @@ describe("direct resource changes", () => {
     expect(screen.queryByText(messages["change.unknown"])).toBeNull();
     fireEvent.click(button("users.refresh"));
     await waitFor(() =>
-      expect(button("resources.register").disabled).toBe(false),
+      expect(button("resources.register.pools").disabled).toBe(false),
     );
     expect(writes).toHaveLength(1);
     expect(writes[0].body).toEqual({
@@ -255,7 +266,7 @@ describe("direct resource changes", () => {
     });
     await submitPool();
     await screen.findByText(messages["change.unknown"]);
-    expect(button("resources.register").disabled).toBe(true);
+    expect(button("resources.register.pools").disabled).toBe(true);
     catalog.offline = true;
     fireEvent.click(button("users.refresh"));
     await screen.findByText(messages["control.unavailable"]);
@@ -265,7 +276,7 @@ describe("direct resource changes", () => {
     catalog.pools = [{ ...pool, revision: "2" }];
     fireEvent.click(button("users.refresh"));
     await screen.findByText(pool.name);
-    expect(button("resources.register").disabled).toBe(false);
+    expect(button("resources.register.pools").disabled).toBe(false);
     expect(screen.queryByText(messages["change.unknown"])).toBeNull();
     expect(screen.queryByText(messages["change.saved"])).toBeNull();
     expect(writes).toHaveLength(2);
@@ -277,8 +288,8 @@ describe("direct resource changes", () => {
     catalog.pools = [{ ...pool, member_count: 1 }];
     catalog.members = [ADDRESS];
     await openPools();
-    expect(button("resources.register").disabled).toBe(true);
-    fireEvent.click(button("presets.title"));
+    expect(button("resources.register.pools").disabled).toBe(true);
+    await openPreset();
     await screen.findByLabelText(messages["presets.default"]);
     expect(button("users.save").disabled).toBe(true);
     fireEvent.click(button("users.cancel"));
@@ -287,9 +298,46 @@ describe("direct resource changes", () => {
     );
     fireEvent.click(button("resources.members"));
     await screen.findByText(ADDRESS);
+    expect(button("resources.enterId").disabled).toBe(true);
     expect(button("resources.addMember").disabled).toBe(true);
     expect(button("resources.removeMember").disabled).toBe(true);
     expect(writes).toHaveLength(0);
+  });
+
+  it("binds the selected address to the pool only on explicit add", async () => {
+    const { catalog, writes } = mount(null, savedPool("2", 1));
+    catalog.pools = [pool];
+    const address: Address = {
+      id: ADDRESS,
+      ip: "192.0.2.1",
+      name: "Egress",
+      state: "active",
+      prefix_id: null,
+      revision: "1",
+    };
+    catalog.addresses = [
+      address,
+      { ...address, id: "BAQEBAQEBAQEBAQEBAQEBA", ip: "2001:db8::1" },
+    ];
+    await openPools();
+    fireEvent.click(button("resources.members"));
+    const picker = await screen.findByLabelText(
+      messages["resources.chooseAddress"],
+    );
+    await waitFor(() => expect(picker).toHaveProperty("disabled", false));
+    fireEvent.mouseDown(picker);
+    const option = await screen.findByText(/192\.0\.2\.1 · Egress/);
+    expect(screen.queryByText(/2001:db8::1/)).toBeNull();
+    fireEvent.click(option);
+    expect(writes).toHaveLength(0);
+    await act(async () => fireEvent.click(button("resources.addMember")));
+    expect(writes).toHaveLength(1);
+    expect(writes[0].body).toMatchObject({
+      change: {
+        kind: "routing",
+        data: { action: "add_pool_member", pool_id: POOL, address_id: ADDRESS },
+      },
+    });
   });
 
   it("removes a member at the reread list revision even if it advanced past the add receipt", async () => {
@@ -303,18 +351,22 @@ describe("direct resource changes", () => {
     fireEvent.click(button("resources.members"));
     const drawer = await screen.findByRole("dialog");
     await waitFor(() =>
-      expect(button("resources.addMember", drawer).disabled).toBe(false),
+      expect(button("resources.enterId", drawer).disabled).toBe(false),
     );
-    fireEvent.click(button("resources.addMember", drawer));
-    const input = await screen.findByLabelText(messages["resources.id"]);
+    fireEvent.click(button("resources.enterId", drawer));
+    const input = await screen.findByLabelText<HTMLInputElement>(
+      messages["resources.lookupId"],
+    );
     fireEvent.change(input, { target: { value: ADDRESS } });
     policy.saved_revision = "5";
     catalog.members = [ADDRESS];
-    await act(async () => fireEvent.click(button("users.save")));
+    await act(async () =>
+      fireEvent.click(button("resources.addMember", drawer)),
+    );
     const memberCell = (await within(drawer).findByText(ADDRESS)).closest("td");
     expect(writes).toHaveLength(1);
     expect(memberCell?.getAttribute("data-label")).toBe(
-      messages["resources.id"],
+      messages["resources.memberAddress"],
     );
     expect(memberCell?.closest(".management-data-table")).not.toBeNull();
     fireEvent.click(button("resources.removeMember", drawer));
@@ -323,7 +375,8 @@ describe("direct resource changes", () => {
     policy.saved_revision = "6";
     await act(async () => fireEvent.click(button("users.confirm")));
     await waitFor(() => {
-      expect(button("resources.addMember", drawer).disabled).toBe(false);
+      expect(input.disabled).toBe(false);
+      expect(input.value).toBe("");
       expect(within(drawer).queryByText(ADDRESS)).toBeNull();
     });
     expect(writes.map(({ body }) => body)).toEqual(

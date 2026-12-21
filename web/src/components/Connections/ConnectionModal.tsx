@@ -9,6 +9,7 @@ import {
   Button,
   Collapse,
   Descriptions,
+  Flex,
   Form,
   Input,
   Modal,
@@ -266,6 +267,7 @@ export default function ConnectionModal({
     identity: string;
     epoch: number;
     connection: ConnectionExport;
+    explicit: boolean;
     effective: Preset | null;
     diagnostic: ReturnType<typeof diagnosticProfile>;
     expires: number;
@@ -284,7 +286,7 @@ export default function ConnectionModal({
   const [labels, setLabels] = useState<ConnectionLabels | ApiError | null>(
     null,
   );
-  const [manualOpen, setManualOpen] = useState(true);
+  const previewTitle = useRef<HTMLHeadingElement>(null);
   const [deviceOpen, setDeviceOpen] = useState(false);
   const [draftUnavailable, setDraftUnavailable] = useState(false);
   const initialEndpoint = useRef(false);
@@ -341,7 +343,6 @@ export default function ConnectionModal({
       if (draft.endpoint !== undefined && !matchesEndpoint(choices, draft)) {
         // Keep the previous address visible, but require a new selection.
         form.setFieldValue("endpoint", undefined);
-        setManualOpen(true);
       }
       return;
     }
@@ -366,7 +367,6 @@ export default function ConnectionModal({
         protocol: allowed ? draft.protocol : undefined,
         operation: allowed ? operationFor(draft.protocol) : undefined,
       });
-      setManualOpen(true);
     } else {
       const endpoint = choices.find((entry) =>
         allowedProtocols.includes(entry.protocol),
@@ -591,6 +591,7 @@ export default function ConnectionModal({
         ...preview,
         identity,
         epoch,
+        explicit: !initial,
         expires: performance.now() + DIAGNOSTIC_PREVIEW_MS,
       });
     }
@@ -614,6 +615,15 @@ export default function ConnectionModal({
     !pending.current &&
     epoch === controller.generation();
   const connection = preview?.connection;
+  function showPreview() {
+    const title = previewTitle.current;
+    title?.focus();
+    if (window.matchMedia("(max-width: 900px)").matches)
+      title?.scrollIntoView({ block: "start" });
+  }
+  useEffect(() => {
+    if (preview?.explicit) showPreview();
+  }, [connection, preview?.explicit]);
   const currentPreview = () =>
     !!connection &&
     currentCredential() &&
@@ -722,7 +732,7 @@ export default function ConnectionModal({
             )}
           </Button>
           <Button
-            type="primary"
+            type={preview ? "default" : "primary"}
             htmlType="submit"
             form={formId}
             loading={blocked}
@@ -736,24 +746,29 @@ export default function ConnectionModal({
       close={closeWorkspace}
     >
       <Space orientation="vertical" size={16} className="full-width">
-        {initialSecret && (
-          <Alert type="warning" showIcon title={t("users.secretWarning")} />
-        )}
-        <Descriptions
-          column={1}
-          size="small"
-          items={[
-            {
-              key: "scope",
-              label: t("control.scope"),
-              children: (
-                <Typography.Text className="managed-identifier">
-                  {peer ?? t("control.localScope")}
-                </Typography.Text>
-              ),
-            },
-          ]}
-        />
+        <Flex align="center" gap={12} wrap justify="space-between">
+          <Space wrap>
+            <Typography.Text strong className="managed-identifier">
+              {user.name}
+            </Typography.Text>
+            <Typography.Text code className="managed-identifier">
+              {credential.login}
+            </Typography.Text>
+            <Typography.Text type="secondary" className="managed-identifier">
+              {t("control.scope")} · {peer ?? t("control.localScope")}
+            </Typography.Text>
+          </Space>
+          <Flex wrap gap={8}>
+            {preview && (
+              <Button className="connection-preview-jump" onClick={showPreview}>
+                {t("connections.preview")}
+              </Button>
+            )}
+            <Button size="small" disabled={blocked} onClick={() => void load()}>
+              {t("users.refresh")}
+            </Button>
+          </Flex>
+        </Flex>
         {error && (
           <Alert
             type="error"
@@ -766,9 +781,6 @@ export default function ConnectionModal({
             )}
           />
         )}
-        <Button size="small" disabled={blocked} onClick={() => void load()}>
-          {t("users.refresh")}
-        </Button>
         {view && (
           <>
             {view.proxyRunning && runtime === "users.running" ? (
@@ -838,19 +850,8 @@ export default function ConnectionModal({
               submitter={false}
               scrollToFirstError={{ focus: true }}
               onFinish={(fields) => generate(fields)}
-              onFinishFailed={({ errorFields }) => {
-                if (
-                  errorFields.some(({ name }) =>
-                    name.some((field) =>
-                      ["host", "port", "protocol"].includes(String(field)),
-                    ),
-                  )
-                )
-                  setManualOpen(true);
-              }}
               onValuesChange={(changed) => {
                 clearPreview();
-                if (changed.endpoint === "manual") setManualOpen(true);
                 if (changed.endpoint && changed.endpoint !== "manual") {
                   const endpoint = endpoints.find(
                     (entry) => entry.key === changed.endpoint,
@@ -932,50 +933,39 @@ export default function ConnectionModal({
                 />
               )}
               {endpoint === "manual" || endpointChanged ? (
-                <Collapse
-                  className="management-form-notice"
-                  activeKey={manualOpen ? ["manual"] : []}
-                  onChange={(keys) => setManualOpen(keys.includes("manual"))}
-                  items={[
-                    {
-                      key: "manual",
-                      label: t("connections.manual"),
-                      forceRender: true,
-                      children: (
-                        <>
-                          <Typography.Paragraph type="secondary">
-                            {t("presets.endpointHint")}
-                          </Typography.Paragraph>
-                          <ProFormText
-                            name="host"
-                            label={t("presets.host")}
-                            disabled={blocked}
-                            fieldProps={{ autoComplete: "off", maxLength: 253 }}
-                            rules={[{ required: true }]}
-                          />
-                          <ProFormText
-                            name="port"
-                            label={t("presets.port")}
-                            disabled={blocked}
-                            fieldProps={{ inputMode: "numeric", maxLength: 5 }}
-                            rules={[{ required: true }]}
-                          />
-                          <ProFormSelect
-                            name="protocol"
-                            label={t("presets.protocol")}
-                            disabled={blocked}
-                            options={allowedProtocols.map((value) => ({
-                              value,
-                              label: value.toUpperCase(),
-                            }))}
-                            fieldProps={{ allowClear: false }}
-                            rules={[{ required: true }]}
-                          />
-                        </>
-                      ),
-                    },
-                  ]}
-                />
+                <>
+                  <Flex wrap gap="0 12px">
+                    <div style={{ flex: "1 1 180px", minWidth: 0 }}>
+                      <ProFormText
+                        name="host"
+                        label={t("presets.host")}
+                        disabled={blocked}
+                        fieldProps={{ autoComplete: "off", maxLength: 253 }}
+                        rules={[{ required: true }]}
+                      />
+                    </div>
+                    <div style={{ flex: "1 1 104px", minWidth: 0 }}>
+                      <ProFormText
+                        name="port"
+                        label={t("presets.port")}
+                        disabled={blocked}
+                        fieldProps={{ inputMode: "numeric", maxLength: 5 }}
+                        rules={[{ required: true }]}
+                      />
+                    </div>
+                  </Flex>
+                  <ProFormSelect
+                    name="protocol"
+                    label={t("presets.protocol")}
+                    disabled={blocked}
+                    options={allowedProtocols.map((value) => ({
+                      value,
+                      label: value.toUpperCase(),
+                    }))}
+                    fieldProps={{ allowClear: false }}
+                    rules={[{ required: true }]}
+                  />
+                </>
               ) : (
                 <>
                   <Form.Item name="host" hidden>
@@ -1065,10 +1055,96 @@ export default function ConnectionModal({
             className="connection-workspace-preview"
             aria-label={t("connections.preview")}
           >
-            <Typography.Title level={2} className="connection-preview-title">
+            <Typography.Title
+              ref={previewTitle}
+              tabIndex={-1}
+              level={2}
+              className="connection-preview-title"
+              style={{ scrollMarginBlockStart: inline ? 136 : 16 }}
+            >
               {t("connections.preview")}
             </Typography.Title>
-            <Form.Item label={t("users.secret")}>
+            <Alert
+              type="warning"
+              showIcon
+              className="management-form-notice"
+              title={t("users.secretWarning")}
+              description={
+                connection && (
+                  <Space orientation="vertical" size={4}>
+                    {t(
+                      connection.protocol === "masque"
+                        ? "connections.masqueAuth"
+                        : "connections.clipboardWarning",
+                    )}
+                    {(connection.protocol === "http" ||
+                      connection.protocol === "socks5") &&
+                      t("connections.unencryptedProxy")}
+                  </Space>
+                )
+              }
+            />
+            {connection && (
+              <Space orientation="vertical" className="full-width">
+                {connection.protocol !== "masque" && (
+                  <>
+                    {authenticatedUrl && (
+                      <Typography.Paragraph
+                        code
+                        aria-label={t("connections.proxyUrl")}
+                        className="managed-identifier"
+                      >
+                        {authenticatedUrl}
+                      </Typography.Paragraph>
+                    )}
+                    <Space wrap className="connection-form-actions">
+                      <Button
+                        type="primary"
+                        disabled={!canExport()}
+                        onClick={() => {
+                          if (canExport() && authenticatedUrl)
+                            void copy(authenticatedUrl);
+                        }}
+                      >
+                        {t("connections.copyAuthenticatedUrl")}
+                      </Button>
+                      <Button
+                        disabled={!canExport()}
+                        onClick={downloadAuthenticatedUrl}
+                      >
+                        {t("connections.downloadAuthenticatedUrl")}
+                      </Button>
+                    </Space>
+                    <Typography.Paragraph type="secondary">
+                      {t("connections.downloadWarning")}
+                    </Typography.Paragraph>
+                  </>
+                )}
+                {downloadStatus && (
+                  <Alert
+                    type={downloadStatus === "requested" ? "info" : "error"}
+                    showIcon
+                    title={t(
+                      downloadStatus === "requested"
+                        ? "connections.downloadRequested"
+                        : "connections.downloadFailed",
+                    )}
+                  />
+                )}
+              </Space>
+            )}
+            {copyStatus && (
+              <Alert
+                type={copyStatus === "copied" ? "success" : "error"}
+                showIcon
+                title={t(
+                  copyStatus === "copied"
+                    ? "connections.copied"
+                    : "connections.copyFailed",
+                )}
+              />
+            )}
+            <Form.Item label={t("users.secret")} style={{ marginBlock: 16 }}>
               <Input
                 aria-label={t("users.secret")}
                 autoComplete="off"
@@ -1122,19 +1198,6 @@ export default function ConnectionModal({
                       </Typography.Text>
                     ),
                   },
-                  ...(authenticatedUrl
-                    ? [
-                        {
-                          key: "authenticated-url",
-                          label: t("connections.proxyUrl"),
-                          children: (
-                            <Typography.Text code>
-                              {authenticatedUrl}
-                            </Typography.Text>
-                          ),
-                        },
-                      ]
-                    : []),
                   {
                     key: "username",
                     label: t("users.login"),
@@ -1155,71 +1218,6 @@ export default function ConnectionModal({
                   },
                 ]}
               />
-            )}
-            {connection && (
-              <Space orientation="vertical" className="full-width">
-                <Alert
-                  type="warning"
-                  showIcon
-                  title={t(
-                    connection.protocol === "masque"
-                      ? "connections.masqueAuth"
-                      : "connections.clipboardWarning",
-                  )}
-                  description={
-                    connection.protocol === "http" ||
-                    connection.protocol === "socks5"
-                      ? t("connections.unencryptedProxy")
-                      : undefined
-                  }
-                />
-                {connection.protocol !== "masque" && (
-                  <>
-                    <Space wrap className="connection-form-actions">
-                      <Button
-                        disabled={!canExport()}
-                        onClick={() => {
-                          if (canExport() && authenticatedUrl)
-                            void copy(authenticatedUrl);
-                        }}
-                      >
-                        {t("connections.copyAuthenticatedUrl")}
-                      </Button>
-                      <Button
-                        disabled={!canExport()}
-                        onClick={downloadAuthenticatedUrl}
-                      >
-                        {t("connections.downloadAuthenticatedUrl")}
-                      </Button>
-                    </Space>
-                    <Typography.Paragraph type="secondary">
-                      {t("connections.downloadWarning")}
-                    </Typography.Paragraph>
-                  </>
-                )}
-                {copyStatus && (
-                  <Alert
-                    type={copyStatus === "copied" ? "success" : "error"}
-                    showIcon
-                    title={t(
-                      copyStatus === "copied"
-                        ? "connections.copied"
-                        : "connections.copyFailed",
-                    )}
-                  />
-                )}
-                {downloadStatus && (
-                  <Alert
-                    type={downloadStatus === "requested" ? "info" : "error"}
-                    showIcon
-                    title={t(
-                      downloadStatus === "requested"
-                        ? "connections.downloadRequested"
-                        : "connections.downloadFailed",
-                    )}
-                  />
-                )}
-              </Space>
             )}
             {readyExamples && (
               <ClientExamples value={readyExamples} canCopy={canExport} />

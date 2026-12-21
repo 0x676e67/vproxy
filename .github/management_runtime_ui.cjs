@@ -54,9 +54,10 @@ async function exercise(page, { port, password, child, origin }) {
   await button("工具").click();
   await page.getByRole("menuitem", { name: "English" }).click();
   await button("Open navigation").click();
-  await link("IP resources").waitFor();
+  const navigation = page.locator(".ant-drawer");
+  await link("IP resources", navigation).waitFor();
   await page.keyboard.press("Escape");
-  await link("IP resources").waitFor({ state: "hidden" });
+  await link("IP resources", navigation).waitFor({ state: "hidden" });
   await page.locator('html[lang="en-US"][data-console-theme=dark]').waitFor();
   assert.equal(await search.inputValue(), "draft");
   const guide = page.getByRole("region", { name: "Get started" });
@@ -74,16 +75,19 @@ async function exercise(page, { port, password, child, origin }) {
   console.log("Register the enrolled child and verify its delegated policy");
   await button("Connect a node").click();
   const wizard = dialog("Connect a node");
-  await wizard.getByRole("combobox", { name: "Choose a setup step" }).click();
-  await page
-    .locator(".ant-select-item-option-content")
-    .filter({ hasText: "Save the destination" })
-    .click();
-  await wizard.getByLabel("Enrolled node ID").fill(child);
-  await wizard.getByLabel("Node mTLS origin").fill(origin);
+  const nodeId = wizard.getByLabel("Enrolled node ID");
+  const nodeOrigin = wizard.getByLabel("Node mTLS origin");
+  await nodeId.fill(child);
+  await nodeOrigin.fill(origin);
+  await button("Installation, certificates and control", wizard).press("Enter");
+  await button("Go to registration", wizard).click();
+  assert.equal(await nodeId.inputValue(), child);
+  assert.equal(await nodeOrigin.inputValue(), origin);
   assert.deepEqual(writes, ["/api/v1/auth/login"]);
-  await button("Save destination once", wizard).click();
-  await button("Read and verify control permission", wizard).click();
+  await button("Save registration", wizard).click();
+  await text("Registered · control unchecked");
+  assert.equal(await link("Manage proxy users", wizard).count(), 0);
+  await button("Read and verify", wizard).click();
   await text("This control read was verified");
   await link("Manage proxy users", wizard).click();
   await page.waitForURL(url + "/#/users?target=" + child);
@@ -109,6 +113,8 @@ async function exercise(page, { port, password, child, origin }) {
   await page.keyboard.press("Escape");
   await finder.waitFor({ state: "hidden" });
   await across.and(page.locator(":focus")).waitFor();
+  await button("Clear").click();
+  assert.equal(await draft.inputValue(), "");
   assert.equal(searches, 0);
 
   console.log("Create a user and separately confirm its credential");
@@ -122,13 +128,13 @@ async function exercise(page, { port, password, child, origin }) {
   await button("Save", form).click();
   const saved = await (await created).json();
   const { user } = saved.result.data;
-  await button("Create proxy credential").click();
-  const review = dialog("Create credential");
+  const review = dialog("User created · Example");
+  await button("Not now", review).and(page.locator(":focus")).waitFor();
   await review.getByText(user.id, { exact: true }).waitFor();
   await review.getByText(child, { exact: true }).waitFor();
   assert.deepEqual(writes.slice(1), ["/api/v1/targets", changes]);
   const issued = page.waitForResponse(url + changes);
-  await button("Create credential", review).dblclick();
+  await button("Create proxy credential", review).dblclick();
   const response = await issued;
   const { credential, secret } = (await response.json()).result.data;
   assert.equal(credential.user_id, user.id);
@@ -184,15 +190,18 @@ async function exercise(page, { port, password, child, origin }) {
     .waitFor();
 
   await button("Connections").click();
-  const revoke = button("Permanently revoke");
-  await revoke.click();
+  const actions = button("More", dialog("Connections · Example"));
+  await actions.click();
+  await page
+    .getByRole("menuitem", { name: "Permanently revoke" })
+    .press("Enter");
   const warning = dialog("Permanently revoke");
   await warning.getByText(credential.id, { exact: true }).waitFor();
   await warning.getByText(user.id, { exact: true }).waitFor();
   await warning.getByText(/can never be enabled or rotated/).waitFor();
   await button("Cancel", warning).and(page.locator(":focus")).press("Escape");
   await warning.waitFor({ state: "hidden" });
-  await revoke
+  await actions
     .or(page.getByRole("region", { name: /Connections · Example/ }))
     .and(page.locator(":focus"))
     .waitFor();
@@ -201,7 +210,7 @@ async function exercise(page, { port, password, child, origin }) {
   await link("IP resources").click();
   await page.waitForURL(url + "/#/resources?target=" + child);
   await page.getByRole("tab", { name: "Shared pools" }).click();
-  await button("Register").click();
+  await button("Create pool").click();
   const pool = page.getByRole("dialog");
   await pool.getByLabel("Name").fill("Shared");
   await button("Save", pool).click();

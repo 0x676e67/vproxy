@@ -4,41 +4,42 @@ import {
   scopeHref,
   trafficHref,
 } from "../../routing/scope";
-import {
-  PageContainer,
-  ProTable,
-  type ProColumns,
-} from "@ant-design/pro-components";
+import { PageContainer, ProCard } from "@ant-design/pro-components";
+import { DownOutlined, SearchOutlined } from "@ant-design/icons";
 import {
   Alert,
   Button,
-  Collapse,
   Descriptions,
   Drawer,
+  Dropdown,
+  Input,
   Modal,
   Space,
   Tabs,
   Tag,
   Typography,
 } from "antd";
-import { useCallback, useEffect, useState } from "react";
+import type { ColumnsType } from "antd/es/table";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Link, useLocation } from "@umijs/max";
 import { policyState } from "../../api/messages";
+import { canonicalId } from "../../api/proxy";
 import { queries } from "../../api/contract";
 import { readPolicyView, type Saved } from "../../api/scope";
 import { useManagement } from "../../auth/context";
 import { usePolicyEditor } from "../../hooks/usePolicyEditor";
 import {
-  resourceKinds,
   routingToken,
+  type Address,
   type Pool,
+  type Prefix,
   type Resource,
   type ResourceKind,
   type RoutingMutation,
 } from "../../api/routing";
 import { type Target } from "../../api/targets";
 import CursorPager, { useCursorPages } from "../../components/CursorPager";
-import { labelledColumns } from "../../components/DataTable";
+import Table from "../../components/DataTable";
 import { useMessages, type MessageKey } from "../../hooks/useMessages";
 import Members from "./Members";
 import ResourceForm from "./ResourceForm";
@@ -50,27 +51,37 @@ import { useScopeNavigation } from "../../routing/ScopeNavigation";
 import AddressLookup, { AddressFinder } from "./AddressLookup";
 
 type Dialog =
-  | { kind: "create" }
+  | { kind: "create"; prefix?: Prefix }
   | { kind: "details"; resource: Resource }
   | { kind: "members" | "preset"; pool: Pool }
   | {
       kind: "confirm";
-      name: string;
+      resource: Resource;
       title: MessageKey;
       hint: MessageKey;
       change: RoutingMutation;
     };
+
+function valueOfResource(row: Resource) {
+  if ("cidr" in row) return row.cidr;
+  if ("ip" in row) return row.ip;
+  return `IP${row.family}`;
+}
 
 function Catalog({
   kind,
   onBusy,
   peer,
   onTarget,
+  onHealth,
+  onFind,
 }: {
   kind: ResourceKind;
   onBusy: (busy: boolean) => void;
   peer: string | null;
   onTarget: (target: Target | null) => void;
+  onHealth: (address: Address) => void;
+  onFind: (id: string) => void;
 }) {
   const { t } = useMessages();
   const pages = useCursorPages();
@@ -96,11 +107,22 @@ function Catalog({
   );
   const [dialog, setDialog] = useState<Dialog | null>(null);
   const [saved, setSaved] = useState<Saved | null>(null);
+  const [filter, setFilter] = useState("");
+  const [lookup, setLookup] = useState(false);
+  const returnFocus = useRef<HTMLElement | null>(null);
   const busy = loading || dialog !== null;
   const disabled = writeBlocked || dialog !== null;
   const page = view?.data;
   const policy = view?.context.policy;
   const detail = dialog?.kind === "details" ? dialog.resource : null;
+  const term = filter.trim();
+  const query = term.toLowerCase();
+  const rows = page?.items.filter(
+    (row) =>
+      row.name.toLowerCase().includes(query) ||
+      valueOfResource(row).toLowerCase().includes(query) ||
+      row.id.includes(term),
+  );
   useEffect(() => {
     if (view) onTarget(view.context.target);
   }, [view, onTarget]);
@@ -109,6 +131,11 @@ function Catalog({
     onBusy(true);
     return () => onBusy(false);
   }, [busy, onBusy]);
+  useEffect(() => {
+    if (busy || !returnFocus.current) return;
+    returnFocus.current.focus();
+    returnFocus.current = null;
+  }, [busy]);
 
   function openDialog(next: Dialog) {
     setSaved(null);
@@ -138,13 +165,15 @@ function Catalog({
       }
     />
   );
-  const columns: ProColumns<Resource>[] = [
+  const columns: ColumnsType<Resource> = [
     {
       title: t("resources.name"),
       dataIndex: "name",
       render: (_, row) => (
         <Space orientation="vertical" size={0}>
-          <Typography.Text strong>{row.name}</Typography.Text>
+          <Typography.Text strong style={{ overflowWrap: "anywhere" }}>
+            {row.name}
+          </Typography.Text>
           <Typography.Text code copyable className="managed-identifier">
             {row.id}
           </Typography.Text>
@@ -159,17 +188,14 @@ function Catalog({
             ? "resources.ip"
             : "resources.family",
       ),
-      render: (_, row) =>
-        "cidr" in row
-          ? row.cidr
-          : "ip" in row
-            ? row.ip
-            : row.family === "v4"
-              ? "IPv4"
-              : "IPv6",
+      render: (_, row) => (
+        <Typography.Text style={{ overflowWrap: "anywhere" }}>
+          {valueOfResource(row)}
+        </Typography.Text>
+      ),
     },
     {
-      title: t("users.state"),
+      title: t(kind === "prefixes" ? "users.state" : "resources.selection"),
       render: (_, row) => {
         const status =
           "retired" in row
@@ -201,21 +227,15 @@ function Catalog({
           },
         ]
       : []),
-    { title: t("resources.revision"), dataIndex: "revision" },
     {
       title: t("users.actions"),
       render: (_, row) => {
         const retired =
           "retired" in row ? row.retired : row.state === "retired";
+        const active = "state" in row && row.state === "active";
+        const stateTitle = active ? "resources.drain" : "resources.resume";
         return (
           <Space wrap>
-            <Button
-              size="small"
-              disabled={busy}
-              onClick={() => openDialog({ kind: "details", resource: row })}
-            >
-              {t("resources.details")}
-            </Button>
             {"member_count" in row && (
               <Button
                 size="small"
@@ -225,71 +245,104 @@ function Catalog({
                 {t("resources.members")}
               </Button>
             )}
-            {"member_count" in row && (
+            {"ip" in row && (
               <Button
                 size="small"
                 disabled={busy}
-                onClick={() => openDialog({ kind: "preset", pool: row })}
+                onClick={() => onHealth(row)}
               >
-                {t("presets.title")}
+                {t("resources.health")}
               </Button>
             )}
-            {!("retired" in row) && (
+            {"cidr" in row && (
               <Button
                 size="small"
                 disabled={disabled || retired}
-                onClick={() => {
-                  const next = row.state === "active" ? "draining" : "active";
-                  openDialog({
-                    kind: "confirm",
-                    name: row.name,
-                    title:
-                      next === "active"
-                        ? "resources.resume"
-                        : "resources.drain",
-                    hint: "resources.drainHint",
-                    change: {
-                      action:
-                        "ip" in row ? "set_address_state" : "set_pool_state",
-                      id: row.id,
-                      state: next,
-                    },
-                  });
-                }}
+                onClick={() => openDialog({ kind: "create", prefix: row })}
               >
-                {t(
-                  row.state === "active"
-                    ? "resources.drain"
-                    : "resources.resume",
-                )}
+                {t("resources.register.addresses")}
               </Button>
             )}
             <Button
               size="small"
-              danger
-              disabled={disabled || retired}
-              onClick={() => {
-                openDialog({
-                  kind: "confirm",
-                  name: row.name,
-                  title: "resources.retire",
-                  hint: "resources.retireHint",
-                  change:
-                    "retired" in row
-                      ? { action: "retire_prefix", id: row.id }
-                      : {
-                          action:
-                            "ip" in row
-                              ? "set_address_state"
-                              : "set_pool_state",
-                          id: row.id,
-                          state: "retired",
-                        },
-                });
+              disabled={busy}
+              onClick={() => openDialog({ kind: "details", resource: row })}
+            >
+              {t("resources.details")}
+            </Button>
+            <Dropdown
+              trigger={["click"]}
+              autoFocus
+              disabled={busy}
+              onOpenChange={(open, info) => {
+                if (!open && info.source === "trigger")
+                  returnFocus.current = null;
+              }}
+              menu={{
+                items: [
+                  "family" in row
+                    ? { key: "preset", label: t("presets.title") }
+                    : null,
+                  "family" in row ? { type: "divider" } : null,
+                  "state" in row
+                    ? {
+                        key: "state",
+                        label: t(stateTitle),
+                        disabled: disabled || retired,
+                      }
+                    : null,
+                  {
+                    key: "retire",
+                    label: t("resources.retire"),
+                    danger: true,
+                    disabled: disabled || retired,
+                  },
+                ],
+                onClick: ({ key, domEvent }) => {
+                  if ("key" in domEvent) domEvent.preventDefault();
+                  if (key === "preset" && "family" in row) {
+                    openDialog({ kind: "preset", pool: row });
+                    return;
+                  }
+                  const retire = key === "retire";
+                  const state = retire
+                    ? "retired"
+                    : active
+                      ? "draining"
+                      : "active";
+                  openDialog({
+                    kind: "confirm",
+                    resource: row,
+                    title: retire ? "resources.retire" : stateTitle,
+                    hint: retire
+                      ? "resources.retireHint"
+                      : "resources.drainHint",
+                    change:
+                      "cidr" in row
+                        ? { action: "retire_prefix", id: row.id }
+                        : {
+                            action:
+                              "ip" in row
+                                ? "set_address_state"
+                                : "set_pool_state",
+                            id: row.id,
+                            state,
+                          },
+                  });
+                },
               }}
             >
-              {t("resources.retire")}
-            </Button>
+              <Button
+                size="small"
+                disabled={busy}
+                aria-haspopup="menu"
+                onClick={(event) => {
+                  returnFocus.current = event.currentTarget;
+                }}
+              >
+                {t("users.moreActions")} <DownOutlined aria-hidden />
+              </Button>
+            </Dropdown>
           </Space>
         );
       },
@@ -326,51 +379,100 @@ function Catalog({
         </Typography.Text>
         {policy && <Tag>{t(policyState(policy))}</Tag>}
       </Space>
-      <ProTable<Resource>
-        className="management-data-table"
-        rowKey="id"
-        columns={labelledColumns(columns)}
-        dataSource={page?.items ?? []}
-        loading={loading}
-        search={false}
-        options={false}
-        pagination={false}
-        scroll={{ x: 1100 }}
-        headerTitle={t(`resources.${kind}`)}
-        toolBarRender={() => [
-          <Button
-            key="refresh"
-            aria-label={t("users.refresh")}
-            aria-busy={loading}
-            loading={loading}
-            disabled={busy}
-            onClick={refresh}
-          >
-            {t("users.refresh")}
-          </Button>,
-          <Button
-            key="register"
-            type="primary"
-            disabled={disabled}
-            onClick={() => openDialog({ kind: "create" })}
-          >
-            {t("resources.register")}
-          </Button>,
-        ]}
-      />
-      <CursorPager pages={pages} next={page?.next_cursor} disabled={busy} />
+      <ProCard variant="outlined">
+        <div className="management-list-toolbar">
+          <Input
+            type="search"
+            prefix={<SearchOutlined aria-hidden />}
+            aria-label={t(`resources.filter.${kind}`)}
+            placeholder={t(`resources.filter.${kind}`)}
+            style={{ flex: "1 1 240px", maxWidth: 380 }}
+            autoComplete="off"
+            allowClear
+            value={filter}
+            onChange={(event) => setFilter(event.target.value)}
+          />
+          <Space wrap>
+            {kind === "addresses" && (
+              <Button
+                aria-expanded={lookup}
+                disabled={busy}
+                onClick={() => {
+                  if (!lookup && canonicalId(term)) onFind(term);
+                  else setLookup(!lookup);
+                }}
+              >
+                {t("resources.lookupTitle")}
+              </Button>
+            )}
+            <Button
+              aria-label={t("users.refresh")}
+              aria-busy={loading}
+              loading={loading}
+              disabled={busy}
+              onClick={refresh}
+            >
+              {t("users.refresh")}
+            </Button>
+            <Button
+              type="primary"
+              disabled={disabled}
+              onClick={() => openDialog({ kind: "create" })}
+            >
+              {t(`resources.register.${kind}`)}
+            </Button>
+          </Space>
+        </div>
+        {lookup && (
+          <AddressFinder address={null} blocked={busy} onFind={onFind} />
+        )}
+        <Table<Resource>
+          size="middle"
+          rowKey="id"
+          columns={columns}
+          dataSource={rows}
+          loading={loading}
+          pagination={false}
+          locale={{
+            emptyText: page ? (
+              <Typography.Text type="secondary">
+                {query
+                  ? t("resources.noMatches")
+                  : t(`resources.empty.${kind}`)}
+              </Typography.Text>
+            ) : (
+              "—"
+            ),
+          }}
+        />
+        {(cursor || page?.next_cursor) && (
+          <div className="management-admission-note">
+            <CursorPager
+              pages={pages}
+              next={page?.next_cursor}
+              disabled={busy}
+            />
+          </div>
+        )}
+      </ProCard>
       {dialog?.kind === "create" && (
         <ResourceForm
-          kind={kind}
+          kind={dialog.prefix ? "addresses" : kind}
+          prefix={dialog.prefix}
           busy={saving}
           close={close}
-          submit={(change) => save(change, complete)}
+          submit={(change) =>
+            save(change, (result) => {
+              if (result) setFilter("");
+              complete(result);
+            })
+          }
         />
       )}
       {dialog?.kind === "confirm" && (
         <Modal
           open
-          title={t(dialog.title) + " — " + dialog.name}
+          title={t(dialog.title) + " — " + dialog.resource.name}
           onOk={() => void save(dialog.change, complete)}
           onCancel={() => !saving && close()}
           okText={t("users.confirm")}
@@ -381,6 +483,10 @@ function Catalog({
           closable={!saving}
           mask={{ closable: false }}
         >
+          <Typography.Paragraph>
+            {valueOfResource(dialog.resource)}{" "}
+            <Typography.Text code>{dialog.resource.id}</Typography.Text>
+          </Typography.Paragraph>
           <Typography.Paragraph>{t(dialog.hint)}</Typography.Paragraph>
         </Modal>
       )}
@@ -423,14 +529,7 @@ function Catalog({
                     : "ip" in detail
                       ? t("resources.ip")
                       : t("resources.family"),
-                children:
-                  "cidr" in detail
-                    ? detail.cidr
-                    : "ip" in detail
-                      ? detail.ip
-                      : detail.family === "v4"
-                        ? "IPv4"
-                        : "IPv6",
+                children: valueOfResource(detail),
               },
               ...("prefix_id" in detail
                 ? [
@@ -458,9 +557,11 @@ function Catalog({
                 : []),
             ]}
           />
-          <Typography.Paragraph type="secondary">
-            {t("resources.selectorHint")}
-          </Typography.Paragraph>
+          {!("cidr" in detail) && (
+            <Typography.Paragraph type="secondary">
+              {t("resources.selectorHint")}
+            </Typography.Paragraph>
+          )}
         </Drawer>
       )}
       {dialog?.kind === "members" && (
@@ -498,23 +599,26 @@ function Resources({
 }) {
   const { controller } = useManagement();
   const { t } = useMessages();
-  const [kind, setKind] = useState<ResourceKind | "observations">(
-    address === null ? "prefixes" : "addresses",
-  );
+  const [kind, setKind] = useState<ResourceKind | "observations">("addresses");
+  const [observed, setObserved] = useState<Address | null>(null);
   const [busy, setBusy] = useState(false);
   const [selected, setSelected] = useState<Target | null>(null);
   const [lookupReading, setLookupReading] = useState(false);
   const [lookupVersion, setLookupVersion] = useState(0);
-  const [lookupOpen, setLookupOpen] = useState(address !== null);
-  useEffect(() => {
-    if (address !== null) setLookupOpen(true);
-  }, [address]);
+
+  function lookup(id: string) {
+    if (id === address) setLookupVersion((version) => version + 1);
+    findAddress(id);
+  }
+
+  function showHealth(row: Address) {
+    setObserved(row);
+    setKind("observations");
+    if (address !== null) findAddress(null);
+  }
+
   return (
-    <PageContainer
-      className="management-page"
-      title={t("resources.title")}
-      content={t("resources.description")}
-    >
+    <PageContainer className="management-page" title={t("resources.title")}>
       <Space orientation="vertical" size={16} className="full-width">
         <ScopePicker
           value={peer}
@@ -522,30 +626,13 @@ function Resources({
           disabled={busy}
           selected={selected}
         />
-        <Collapse
-          size="small"
-          activeKey={lookupOpen ? ["lookup"] : []}
-          onChange={(keys) => setLookupOpen(keys.length > 0)}
-          items={[
-            {
-              key: "lookup",
-              label: t("resources.lookupTitle"),
-              children: (
-                <AddressFinder
-                  address={address}
-                  blocked={busy || lookupReading}
-                  onFind={(id) => {
-                    setKind("addresses");
-                    if (id === address)
-                      setLookupVersion((version) => version + 1);
-                    findAddress(id);
-                  }}
-                />
-              ),
-            },
-          ]}
-        />
-        <Alert type="warning" showIcon title={t("resources.inventoryHint")} />
+        {address !== null && (
+          <AddressFinder
+            address={address}
+            blocked={lookupReading}
+            onFind={lookup}
+          />
+        )}
         {address !== null ? (
           <AddressLookup
             key={`${peer ?? "local"}:${address}:${lookupVersion}`}
@@ -553,6 +640,7 @@ function Resources({
             id={address}
             onTarget={setSelected}
             onLoading={setLookupReading}
+            onHealth={showHealth}
             browse={() => {
               setKind("addresses");
               findAddress(null);
@@ -563,18 +651,27 @@ function Resources({
             <Tabs
               activeKey={kind}
               onChange={(value) => {
-                if (!busy) setKind(value as ResourceKind | "observations");
+                if (!busy) {
+                  setObserved(null);
+                  setKind(value as ResourceKind | "observations");
+                }
               }}
-              items={([...resourceKinds, "observations"] as const).map(
-                (key) => ({
-                  key,
-                  label: t(`resources.${key}`),
-                  disabled: busy && kind !== key,
-                }),
-              )}
+              items={(
+                ["addresses", "pools", "prefixes", "observations"] as const
+              ).map((key) => ({
+                key,
+                label: t(`resources.${key}`),
+                disabled: busy && kind !== key,
+              }))}
             />
             {kind === "observations" ? (
-              <Health peer={peer} onTarget={setSelected} onBusy={setBusy} />
+              <Health
+                peer={peer}
+                address={observed}
+                showAll={() => setObserved(null)}
+                onTarget={setSelected}
+                onBusy={setBusy}
+              />
             ) : (
               <Catalog
                 key={`${controller.generation()}:${kind}`}
@@ -582,6 +679,8 @@ function Resources({
                 onBusy={setBusy}
                 peer={peer}
                 onTarget={setSelected}
+                onFind={lookup}
+                onHealth={showHealth}
               />
             )}
           </>

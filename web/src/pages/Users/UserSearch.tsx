@@ -14,14 +14,16 @@ export function UserSearchFields({
 }) {
   const { t } = useMessages();
   const form = Form.useFormInstance<UserSearchInput>();
+  const mode = Form.useWatch("mode", form);
   return (
     <>
       <Form.Item
         name="mode"
-        label={t("users.searchMode")}
+        label={crossNode && t("users.searchMode")}
         className={crossNode ? undefined : "management-search-mode"}
       >
         <Select
+          aria-label={t("users.searchMode")}
           style={crossNode ? { width: 140 } : undefined}
           onChange={() => void form.validateFields(["q"]).catch(() => {})}
           options={[
@@ -32,7 +34,7 @@ export function UserSearchFields({
       </Form.Item>
       <Form.Item
         name="q"
-        label={t("users.searchQuery")}
+        label={crossNode && t("users.searchQuery")}
         dependencies={["mode"]}
         className={crossNode ? undefined : "management-search-query"}
         style={crossNode ? { flex: "1 1 240px", minWidth: 0 } : undefined}
@@ -51,7 +53,11 @@ export function UserSearchFields({
           },
         ]}
       >
-        <Input autoComplete="off" />
+        <Input
+          autoComplete="off"
+          aria-label={t("users.searchQuery")}
+          placeholder={t(mode === "id" ? "users.fullId" : "users.name")}
+        />
       </Form.Item>
     </>
   );
@@ -70,6 +76,7 @@ export default function UserSearch({
 }) {
   const { t } = useMessages();
   const [form] = Form.useForm<UserSearchInput>();
+  const draft = Form.useWatch("q", form);
   useEffect(() => {
     // A new selection replaces the draft even when it locates the same ID.
     form.setFieldsValue(value ?? { mode: "name", q: "" });
@@ -82,7 +89,7 @@ export default function UserSearch({
       initialValues={{ mode: "name", q: "" }}
       disabled={disabled}
       aria-label={t("users.searchTitle")}
-      className="management-user-search"
+      className="management-user-search user-directory-search"
       onFinish={(value) => {
         if (!disabled) submit({ mode: value.mode, q: trimSearch(value.q) });
       }}
@@ -91,15 +98,14 @@ export default function UserSearch({
         <UserSearchFields />
         <Form.Item className="management-search-actions">
           <Space wrap>
-            <Button htmlType="submit" type="primary">
-              {t("users.searchSubmit")}
-            </Button>
+            <Button htmlType="submit">{t("users.searchSubmit")}</Button>
             <Button
-              disabled={disabled || !value}
+              type="text"
+              disabled={disabled || (!draft && !value)}
               onClick={() => {
                 if (disabled) return;
                 form.resetFields();
-                clear();
+                if (value) clear();
               }}
             >
               {t("users.searchClear")}

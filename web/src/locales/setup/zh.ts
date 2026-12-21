@@ -4,24 +4,22 @@ export default {
   "setup.firstUse.unread": "状态未确认",
   "setup.firstUse.notTested": "尚未测试客户端连通。",
   "setup.firstUse.users": "1. 用户与凭证",
-  "setup.firstUse.userHint":
-    "选择或创建用户，再选择或创建该用户的凭证。在连接配置中可以查看已保存的密码。",
+  "setup.firstUse.userHint": "选择或创建用户，再为该用户选择或创建凭证。",
   "setup.firstUse.ownerUnknown": "控制归属未确认，请刷新节点状态。",
   "setup.firstUse.delegated":
     "本机由其他节点控制。此处可查看，更改请到控制节点。",
   "setup.firstUse.manageUsers": "打开本机用户",
   "setup.firstUse.endpoints": "3. 复制代理链接",
   "setup.firstUse.endpointHint":
-    "打开用户的“连接配置”，选择凭证，再读取或输入密码并复制链接。新节点默认使用主机出口，无需先添加 IP 资源。",
+    "在用户的“连接配置”中选择凭证，读取或输入密码后复制链接。默认走主机出口。",
   "setup.firstUse.endpointUnavailable":
     "先刷新节点状态，再核对用户与连接配置。",
   "setup.title": "接入节点",
-  "setup.continue": "接入与验证",
+  "setup.continue": "验证控制权限",
   "setup.prepare": "准备子节点",
   "setup.enroll": "登记双方身份",
   "setup.grant": "在子节点授予控制权",
-  "setup.save": "保存目标地址",
-  "setup.verify": "验证控制读取",
+  "setup.save": "登记已有节点",
   "setup.stepNavigation": "选择接入步骤",
   "setup.stepLabel": "{current}/{total} · {title}",
   "setup.addressDetails": "地址与节点身份说明",
@@ -90,21 +88,19 @@ export default {
     "停止子节点后，先读取 owner status，再将实际当前 epoch 填入 grant。不要猜测为 1，也不要复用旧代次。本管理端须已作为非自身的启用 peer 登记在子节点上；即使授予同一控制端，也会推进代次。",
   "setup.restartHint":
     "再次用 owner status 核对控制节点 ID 与本管理端完全一致，再使用原先已核验的 serve 配置启动子节点。向导不能代子节点授信或重启。命令结果不确定时，先检查 status，再决定下一步，不要自动重放。",
-  "setup.close": "关闭向导",
+  "setup.close": "关闭",
   "setup.previous": "上一步",
   "setup.next": "继续查看",
-  "setup.saveAction": "保存一次目标配置",
-  "setup.saved": "目标已登记 · 尚未验证控制读取",
-  "setup.savedHint":
-    "保存只修改本管理端的登记，不证明证书登记、控制归属、可达性、代理可用或出口健康。响应丢失时，保存仍可能已提交。",
+  "setup.saveAction": "保存登记",
+  "setup.saved": "已登记，尚未验证控制权限",
+  "setup.savedHint": "读取该节点的策略，核对它是否已授权本机管理。",
   "setup.saveUncertain":
     "未确认保存结果，配置可能已经提交。不要在此重复提交；请关闭向导、刷新节点列表，按确切节点 ID 核对后再决定下一步。",
   "setup.recoverRegistry": "关闭并刷新节点列表",
-  "setup.verifyAction": "读取并验证控制权限",
+  "setup.verifyAction": "读取并验证",
   "setup.verified": "本次控制读取已核实",
   "setup.verifiedHint":
-    "选定的登记节点与本管理端控制节点 ID 已和受验证的策略响应匹配。这只是一次观察，不代表持续授权、代理连通或 IP 健康，控制归属之后仍可能变化。",
-  "setup.runtimeObserved": "报告代理运行中 · 未测试健康",
+    "本次读取的节点和控制方 ID 均匹配。授权可能变化，未测试代理连通或 IP 健康。",
   "setup.changed":
     "节点 ID 或目标配置已变化，请刷新列表后重新打开要管理的节点。",
   "setup.inactive":
@@ -114,4 +110,9 @@ export default {
   "setup.troubleshoot": "验证失败时应检查什么",
   "setup.failureHint":
     "请核对固定的 node 源地址、双方确切证书登记及版本、CA 信任、证书有效期/SAN 与 serverAuth/clientAuth 双用途、子节点 owner status，以及两端的软件版本。仅凭授权错误无法判断哪一端配置有误。不要关闭 TLS 校验、自动信任新证书，或重放变更来排查。",
+  "setup.toForm": "返回登记",
+  "setup.toVerification": "返回验证",
+  "setup.instructions": "安装、证书与授权说明",
+  "setup.recheck": "重新验证",
+  "setup.readDetails": "本次读取的控制方与版本",
 };
