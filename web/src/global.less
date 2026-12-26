@@ -395,6 +395,36 @@ textarea {
   }
 }
 
+.managed-scope-target {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  column-gap: 8px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+
+  > :last-child {
+    font-size: 13px;
+    font-weight: 400;
+    font-variant-numeric: tabular-nums;
+    // Fractional row heights accumulate when Select scrolls by keyboard.
+    line-height: 20px;
+  }
+}
+
+// Keep the ID visible in the field. The open list shows the full name.
+.managed-scope .managed-scope-target > :not(:last-child) {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.management-scope-recovery {
+  display: inline-block;
+  padding: 12px 16px;
+}
+
 .management-policy-summary {
   display: flex;
   align-items: flex-start;
@@ -739,12 +769,21 @@ textarea {
     display: none;
   }
 
+  .managed-scope-target > :last-child {
+    flex-basis: 100%;
+  }
+
   .management-page .ant-descriptions-row > td {
     padding-block-end: 8px;
   }
 }
 
 @media (max-width: 900px), (pointer: coarse) {
+  .ant-select-item.managed-scope-option {
+    align-items: center;
+    min-height: 44px;
+  }
+
   // Portaled editors are outside .management-page. Keep their actual controls
   // usable with touch, including wide phones, numbers and affixed passwords.
   .management-page,

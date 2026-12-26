@@ -1,0 +1,68 @@
+.traffic-page .ant-pro-card-body {
+  font-variant-numeric: tabular-nums;
+}
+
+.traffic-summary {
+  display: grid;
+  grid-template-columns: 2fr 1fr 1fr;
+  align-items: end;
+  gap: 12px;
+  margin: 0;
+}
+
+.traffic-summary dt {
+  color: var(--console-secondary);
+}
+
+.traffic-summary dd {
+  margin: 0;
+  font-size: 18px;
+  font-weight: 600;
+}
+
+.traffic-summary > div:first-child dd {
+  font-size: 28px;
+}
+
+.traffic-bytes {
+  white-space: nowrap;
+}
+
+.traffic-history .ant-space-item {
+  white-space: nowrap;
+}
+
+.traffic-page .ant-alert-description ul {
+  margin: 0;
+  padding-inline-start: 16px;
+}
+
+@media (max-width: 600px) {
+  .traffic-page section .ant-btn {
+    padding-inline: 8px;
+  }
+
+  .traffic-summary {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .traffic-summary > div:first-child {
+    grid-column: 1 / -1;
+  }
+
+  .traffic-summary dd {
+    font-size: 16px;
+  }
+}
+
+@media (max-width: 900px) {
+  .traffic-page .management-filter-identifier a {
+    display: inline-flex;
+    align-items: center;
+    min-height: 44px;
+  }
+
+  .traffic-page .management-data-table tr.ant-table-row td.ant-table-cell {
+    padding-block: 4px;
+  }
+}

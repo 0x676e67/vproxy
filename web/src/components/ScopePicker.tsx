@@ -6,6 +6,18 @@ import { TARGET_PAGE_SIZE, type Target } from "../api/targets";
 import { useMessages } from "../hooks/useMessages";
 import { useSessionRead } from "../hooks/useSessionRead";
 
+function targetOption(id: string, name?: string) {
+  return {
+    value: id,
+    label: (
+      <span className="managed-scope-target">
+        {name && <span>{name}</span>}
+        <span>{id}</span>
+      </span>
+    ),
+  };
+}
+
 /** Fetch one local registry page, never every remote node or a per-card poll. */
 export default function ScopePicker({
   value,
@@ -36,26 +48,24 @@ export default function ScopePicker({
   );
   const targets = page?.items ?? [];
   const options = [
-    { value: "local", label: t("control.localScope") },
-    ...targets.map((target) => ({
-      value: target.node_id,
-      label: `${target.name} · ${target.node_id}`,
-    })),
+    { value: "local", label: t("node.local") },
+    ...targets.map((target) => targetOption(target.node_id, target.name)),
   ];
   if (value && !targets.some((item) => item.node_id === value))
-    options.push({
-      value,
-      label: selected?.name ? `${selected.name} · ${value}` : value,
-    });
+    options.push(targetOption(value, selected?.name));
   return (
     <Space orientation="vertical" className="full-width">
       <div className="management-scope-bar">
         <Typography.Text strong>{t("control.scope")}</Typography.Text>
         <Select
           className="managed-scope"
+          classNames={{ popup: { listItem: "managed-scope-option" } }}
+          styles={{ content: { opacity: 1 } }}
           aria-label={t("control.scope")}
           value={value ?? "local"}
           options={options}
+          // One registry page is bounded. Allow each name and ID to wrap.
+          virtual={false}
           loading={loading}
           disabled={disabled}
           onChange={(id) => onChange(id === "local" ? null : id)}

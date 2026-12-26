@@ -78,6 +78,12 @@ export function consoleTheme(
         controlItemBgActive: palette.selected,
         controlItemBgActiveHover: palette.selected,
       },
+      Select: {
+        ...previous.components?.Select,
+        optionSelectedColor: palette.accent,
+        optionSelectedBg: palette.selected,
+        controlItemBgActiveHover: palette.selected,
+      },
       Menu: {
         ...previous.components?.Menu,
         itemColor: palette.text,

@@ -1,5 +1,5 @@
 export default {
-  "menu.service": "代理服务",
+  "menu.service": "本机代理服务",
   "service.title": "代理服务",
   "service.refresh": "刷新状态",
   "service.changed": "已保存的配置有更新。请先载入并核对，当前草稿将被替换。",

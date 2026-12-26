@@ -1,5 +1,4 @@
-import { Link, useIntl, useLocation, useNavigate } from "@umijs/max";
-import { useNavigationType } from "react-router-dom";
+import { history, Link, useIntl, useLocation, useNavigate } from "@umijs/max";
 import { useLayoutEffect, useRef, type ReactNode } from "react";
 import { checkedScopeHref, menuScopeHref } from "./scope";
 
@@ -7,13 +6,13 @@ import { checkedScopeHref, menuScopeHref } from "./scope";
  * retain their own position instead of being treated as a new menu visit. */
 export function PageScrollReset({ children }: { children: ReactNode }) {
   const { pathname } = useLocation();
-  const action = useNavigationType();
   const previous = useRef(pathname);
   useLayoutEffect(() => {
-    if (previous.current !== pathname && action !== "POP")
+    // Umi passes no navigationType to Router, whose hook always reports POP.
+    if (previous.current !== pathname && history.action !== "POP")
       window.scrollTo({ top: 0, left: 0, behavior: "instant" });
     previous.current = pathname;
-  }, [pathname, action]);
+  }, [pathname]);
   return children;
 }
 
@@ -24,6 +23,8 @@ export function ScopeMenuLink({
   onNavigate,
   label,
   messageId,
+  // ProLayout's collapsed menu attaches tooltip events and a ref to its child.
+  ...tooltipProps
 }: {
   path: string | undefined;
   children: ReactNode;
@@ -35,10 +36,14 @@ export function ScopeMenuLink({
   const location = useLocation();
   const href = menuScopeHref(path, location);
   return href === null ? (
-    <span aria-disabled="true">{children}</span>
+    <span {...tooltipProps} aria-disabled="true">
+      {children}
+    </span>
   ) : (
     <Link
+      {...tooltipProps}
       to={href}
+      aria-current={path === location.pathname ? "page" : undefined}
       aria-label={
         messageId
           ? intl.formatMessage({ id: messageId, defaultMessage: label })

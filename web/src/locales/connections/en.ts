@@ -2,10 +2,15 @@ import type zh from "./zh";
 
 export default {
   "connections.backToCredentials": "Back to credentials",
-  "connections.settings": "Connection settings",
-  "connections.preview": "Connection preview",
-  "connections.previewHint": "Choose an endpoint to generate a connection.",
+  "connections.settings": "Settings",
+  "connections.preview": "Connection",
+  "connections.previewHint":
+    "Check the settings, then select Read authorization and generate.",
+  "connections.inactive":
+    "The user or credential is disabled. Enable both before connecting.",
   "connections.copyPassword": "Copy password",
+  "connections.copyLogin": "Copy login",
+  "connections.copyEndpoint": "Copy endpoint",
   "connections.proxyUrl": "Proxy URL",
   "connections.examplesPasswordHint":
     "These examples include the password. Keep them private. Generating code does not test the connection.",
@@ -70,7 +75,7 @@ export default {
   "connections.endpointHint":
     "Clients connect through these endpoints. Management addresses, server IPs, listen addresses and egress IPs are not substitutes.",
   "connections.observedState": "Proxy state in this response",
-  "connections.notTested": "Configuration only · connection not tested",
+  "connections.notTested": "Connection not tested",
   "connections.policyObservationHint":
     "Policy and endpoint state are separate observations; refresh to read them again. Saved or applied policy does not prove client DNS, TLS, authentication, target connectivity or egress IP. Configuration can still be exported when the proxy is stopped.",
   "connections.running": "Proxy running in this process",
@@ -117,19 +122,19 @@ export default {
     "Names could not be read at the current policy version, so authorized IDs are still shown. Refresh authorization and try again; no other node's or older names are substituted.",
   "connections.copyAuthenticatedUrl": "Copy proxy URL",
   "connections.clipboardWarning":
-    "Copied passwords can be read by clipboard history, sync or other apps. Use a trusted device and clear the clipboard afterward.",
+    "Clipboard history can sync. Clear it after use.",
   "connections.copied": "Copied",
   "connections.copyFailed":
     "Copy failed. Check the browser's clipboard permission and try again.",
-  "connections.downloadAuthenticatedUrl": "Download proxy URL",
+  "connections.downloadAuthenticatedUrl": "Download",
   "connections.downloadWarning":
-    "The file contains a username and password in plain text. Save it in a private folder, away from shared or synced locations. Repeated downloads create more copies. This page cannot confirm the save location or file permissions.",
+    "Files contain the login and plaintext password. Keep copies private and out of sync folders.",
   "connections.downloadRequested":
     "Download requested. Check your browser to confirm the file was saved.",
   "connections.downloadFailed":
     "Download request failed. Check your browser settings and try again; you do not need to issue another credential.",
   "connections.masqueAuth":
-    "MASQUE uses an HTTPS URI template. Configure authentication separately in a CONNECT-UDP client; credentials are not embedded in the template, and no quic:// link is generated.",
+    "Use this HTTPS URI template in a MASQUE CONNECT-UDP client. Enter the login and password separately.",
   "connections.exportUrl": "Export proxy URL",
   "connections.clientExamples": "Developer client examples",
   "connections.copyExample": "Copy example code",
@@ -144,7 +149,7 @@ export default {
   "connections.examplesTls":
     "The client must trust the HTTPS proxy certificate normally; the destination certificate is verified separately. Configure private CAs according to the client documentation. Do not disable TLS verification.",
   "connections.unencryptedProxy":
-    "HTTP/SOCKS5 do not encrypt proxy authentication; destination HTTPS does not protect it. Use a trusted network or an HTTPS proxy.",
+    "Even for HTTPS sites, proxy login is plaintext. Use a trusted network or HTTPS proxy.",
   "connections.diagnostic": "Test this connection on your computer",
   "connections.diagnosticHint":
     "Download the checked connection profile, then run vproxy locally. The browser does not connect to the proxy or run this command. The CLI uses the fixed destination https://example.com/ and produces real proxy traffic that may be metered.",
@@ -153,7 +158,7 @@ export default {
   "connections.downloadDiagnostic":
     "Download connection test profile (no password)",
   "connections.diagnosticExpired":
-    "Regenerate the checked preview before downloading. This browser limits profile downloads to one minute after reading the metadata; it is not a server permission expiry or a connection test.",
+    "Select Refresh to download a new profile. The one-minute download limit applies only in this browser. Server permissions are unchanged and no test has run.",
   "connections.diagnosticRequested":
     "Profile download requested. Check the saved file; no connection test has run.",
   "connections.diagnosticFailed":

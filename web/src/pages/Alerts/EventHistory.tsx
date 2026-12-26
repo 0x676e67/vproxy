@@ -29,10 +29,12 @@ import { schemas } from "../../api/contract";
 import { canonicalRevision } from "../../api/proxy";
 import { errorMessage } from "../../api/messages";
 import { useManagement } from "../../auth/context";
-import { scopeHref } from "../../routing/scope";
+import { alertHistoryHref, scopeHref } from "../../routing/scope";
+import { useScopeNavigation } from "../../routing/ScopeNavigation";
 import type { AckReview } from "../../auth/alert-acknowledgements";
 import { useMessages } from "../../hooks/useMessages";
 import EpisodeReview, { recordedTime } from "./EpisodeReview";
+import { AlertDestination, sourceItems } from "./AlertDetails";
 
 export default function EventHistory({
   origin,
@@ -43,6 +45,7 @@ export default function EventHistory({
 }) {
   const { controller, state } = useManagement(),
     { t, intl } = useMessages();
+  const select = useScopeNavigation();
   const epoch = controller.generation(),
     session = state.session;
   const binding = useMemo(
@@ -177,13 +180,14 @@ export default function EventHistory({
       if (pending.current === request) pending.current = null;
     }
   };
-  const exact = (id: string) => {
-    if (!canonicalRevision(id)) {
+  const lookup = () => {
+    if (!canonicalRevision(idInput)) {
       setInvalid(true);
       return;
     }
     setInvalid(false);
-    return read({ sequence: id });
+    if (idInput === initialEvent) return read({ sequence: idInput });
+    return select(alertHistoryHref(origin, idInput));
   };
   const finishMissingReview = async () => {
     if (!finishMissing || readBlocked || !validMissing(finishMissing)) return;
@@ -201,7 +205,7 @@ export default function EventHistory({
   };
   useEffect(() => {
     mounted.current = true;
-    if (initialEvent) void exact(initialEvent);
+    if (initialEvent) void read({ sequence: initialEvent });
     else void read({ path: [undefined] });
     return () => {
       mounted.current = false;
@@ -215,15 +219,38 @@ export default function EventHistory({
       : (recordedTime(value, intl.locale) ??
         t("alertEvents.outsideDate", { value }));
   const reason = (event: AlertEvent) => t(`alerts.code.${event.code}`);
+  const transition = (event: AlertEvent) => {
+    if (event.end_reason) return t(`alertEvents.end.${event.end_reason}`);
+    if (event.transition === "opened" && event.kind === "traffic_continuity")
+      return t("alertEvents.historyRisk");
+    if (event.acknowledged_transition_sequence)
+      return t("alertEvents.transition.acknowledged", {
+        id: event.acknowledged_transition_sequence,
+      });
+    return t(`alertEvents.transition.${event.transition}`);
+  };
   const columns: ColumnsType<AlertEvent> = [
-    { title: t("alertEvents.sequence"), dataIndex: "sequence" },
     {
       title: t("alertEvents.transition"),
-      render: (_, row) => t(`alertEvents.transition.${row.transition}`),
+      render: (_, row) => (
+        <Space wrap>
+          <Link to={alertHistoryHref(origin, row.sequence)}>
+            {t("inbox.details", { id: row.sequence })}
+          </Link>
+          {transition(row)}
+        </Space>
+      ),
     },
     {
       title: t("alerts.kind"),
-      render: (_, row) => t(`alerts.kind.${row.kind}`),
+      render: (_, row) => (
+        <Space orientation="vertical" size={4}>
+          <Typography.Text strong>{reason(row)}</Typography.Text>
+          <Typography.Text type="secondary">
+            {t(`alerts.kind.${row.kind}`)}
+          </Typography.Text>
+        </Space>
+      ),
     },
     {
       title: t("alerts.subject"),
@@ -246,7 +273,6 @@ export default function EventHistory({
         </Space>
       ),
     },
-    { title: t("alerts.reason"), render: (_, row) => reason(row) },
     {
       title: t("alertEvents.recorded"),
       render: (_, row) => time(row.recorded_at_unix_ms),
@@ -264,29 +290,41 @@ export default function EventHistory({
       ),
     },
   ];
+  const episode =
+    current?.episode &&
+    current.missing?.review.intent.episodeId !== current.episode.id
+      ? current.episode
+      : null;
+  const listAction = t(
+    initialEvent ? "alertEvents.back" : "alertEvents.refresh",
+  );
   const retained = notes.filter(
     (note) =>
       note.intent.administratorId === session?.administrator.id &&
-      note.intent.nodeId === current?.node,
+      note.intent.nodeId === current?.node &&
+      note.intent.episodeId !== episode?.id,
   );
   return (
     <Space orientation="vertical" size={16} className="full-width">
-      <Typography.Paragraph type="secondary" style={{ marginBottom: 0 }}>
+      <Typography.Text type="secondary">
         {t("alertEvents.scope")}
-      </Typography.Paragraph>
-      <Alert showIcon type="info" title={t("alertEvents.warning")} />
+      </Typography.Text>
       {current?.page?.trimmed !== undefined && current.page.trimmed !== "0" && (
         <Alert showIcon type="warning" title={t("alertEvents.trimmed")} />
       )}
       <div className="management-filter-bar">
         <Button
-          aria-label={t("alertEvents.refresh")}
+          aria-label={listAction}
           aria-busy={!!current?.loading}
           loading={!!current?.loading}
           disabled={readBlocked}
-          onClick={() => void read({ path: [undefined] })}
+          onClick={() =>
+            initialEvent
+              ? select(alertHistoryHref(origin))
+              : void read({ path: [undefined] })
+          }
         >
-          {t("alertEvents.refresh")}
+          {listAction}
         </Button>
         <Space.Compact className="management-id-lookup">
           <Input
@@ -301,9 +339,9 @@ export default function EventHistory({
               setIdInput(event.target.value);
               setInvalid(false);
             }}
-            onPressEnter={() => void exact(idInput)}
+            onPressEnter={() => void lookup()}
           />
-          <Button disabled={readBlocked} onClick={() => void exact(idInput)}>
+          <Button disabled={readBlocked} onClick={() => void lookup()}>
             {t("alertEvents.lookup")}
           </Button>
         </Space.Compact>
@@ -324,86 +362,74 @@ export default function EventHistory({
           )}
         />
       )}
-      {retained.map((note) => (
-        <Alert
-          key={note.intent.episodeId}
-          showIcon
-          type="warning"
-          title={t(
-            note.phase === "pending"
-              ? "alertEvents.confirming"
-              : "alertEvents.unknown",
-          )}
-          description={
-            <Space wrap>
-              <Typography.Text>
-                {t("alertEvents.episode")}: {note.intent.episodeId},{" "}
-                {t("alertEvents.latest")}: {note.intent.transitionSequence}
-              </Typography.Text>
-              <Button
-                disabled={readBlocked}
-                onClick={() => void read({ episodeId: note.intent.episodeId })}
-              >
-                {t("alertEvents.readOriginal")}
-              </Button>
-              {current?.missing?.review === note && (
-                <Space orientation="vertical" size={8}>
-                  <Typography.Text>
-                    {t("alertEvents.missingReview")}
-                  </Typography.Text>
-                  <Button
-                    disabled={readBlocked}
-                    onClick={() => setFinishMissing(current.missing)}
-                  >
-                    {t("alertEvents.finish")}
-                  </Button>
-                </Space>
-              )}
-            </Space>
-          }
-        />
-      ))}
+      {(["unknown", "pending"] as const).map((phase) => {
+        const group = retained.filter((note) => note.phase === phase);
+        if (!group.length) return null;
+        return (
+          <Alert
+            key={phase}
+            showIcon
+            type="warning"
+            title={t(
+              phase === "pending"
+                ? "alertEvents.confirming"
+                : "alertEvents.unknown",
+            )}
+            description={
+              <Space orientation="vertical" size={8}>
+                {group.map((note) => (
+                  <Space wrap key={note.intent.episodeId}>
+                    <Typography.Text>
+                      {t("alertEvents.episode")} {note.intent.episodeId} ·{" "}
+                      {t("alertEvents.reviewSequence", {
+                        id: note.intent.transitionSequence,
+                      })}
+                    </Typography.Text>
+                    <Button
+                      disabled={readBlocked}
+                      onClick={() =>
+                        void read({ episodeId: note.intent.episodeId })
+                      }
+                    >
+                      {t("alertEvents.readOriginal")}
+                    </Button>
+                    {current?.missing?.review === note && (
+                      <Space orientation="vertical" size={8}>
+                        <Typography.Text>
+                          {t("alertEvents.missingReview")}
+                        </Typography.Text>
+                        <Button
+                          disabled={readBlocked}
+                          onClick={() => setFinishMissing(current.missing)}
+                        >
+                          {t("alertEvents.finish")}
+                        </Button>
+                      </Space>
+                    )}
+                  </Space>
+                ))}
+              </Space>
+            }
+          />
+        );
+      })}
       {current?.event && (
         <Card
           size="small"
-          title={`${t("alertEvents.sequence")} ${current.event.sequence}`}
+          title={t("inbox.details", { id: current.event.sequence })}
         >
           <Space orientation="vertical" className="full-width">
             <Typography.Text>
-              {t(`alertEvents.transition.${current.event.transition}`)}:{" "}
-              {reason(current.event)}
+              {transition(current.event)} ·{" "}
+              <strong>{reason(current.event)}</strong>
             </Typography.Text>
             <Descriptions
               column={{ xs: 1, sm: 2 }}
               size="small"
               items={[
-                {
-                  key: "origin",
-                  label: t("alerts.subject"),
-                  children: (
-                    <Typography.Text code>
-                      {current.event.origin_node_id}
-                    </Typography.Text>
-                  ),
-                },
-                {
-                  key: "observer",
-                  label: t("alertEvents.observer"),
-                  children: (
-                    <Typography.Text code>
-                      {current.event.node_id}
-                    </Typography.Text>
-                  ),
-                },
-                {
-                  key: "boot",
-                  label: t("alertEvents.boot"),
-                  children: (
-                    <Typography.Text code>
-                      {current.event.boot_id}
-                    </Typography.Text>
-                  ),
-                },
+                ...(episode?.id === current.event.episode_id
+                  ? []
+                  : sourceItems(current.event, t)),
                 {
                   key: "episode",
                   label: t("alertEvents.episode"),
@@ -411,7 +437,7 @@ export default function EventHistory({
                 },
                 {
                   key: "observed",
-                  label: t("alerts.observed"),
+                  label: t("alertEvents.changedAt"),
                   children: time(current.event.observed_at_unix_ms),
                 },
                 {
@@ -419,17 +445,6 @@ export default function EventHistory({
                   label: t("alertEvents.recorded"),
                   children: time(current.event.recorded_at_unix_ms),
                 },
-                ...(current.event.end_reason
-                  ? [
-                      {
-                        key: "end",
-                        label: t("alertEvents.endReason"),
-                        children: t(
-                          `alertEvents.end.${current.event.end_reason}`,
-                        ),
-                      },
-                    ]
-                  : []),
                 ...(current.event.administrator_id
                   ? [
                       {
@@ -445,44 +460,48 @@ export default function EventHistory({
                   : []),
               ]}
             />
-            <Button
-              disabled={readBlocked}
-              onClick={() => {
-                if (current.event)
-                  void read({ episodeId: current.event.episode_id });
-              }}
-            >
-              {t("alertEvents.openEpisode")}
-            </Button>
+            {episode?.id !== current.event.episode_id && (
+              <Space wrap>
+                <AlertDestination row={current.event} />
+                <Button
+                  disabled={readBlocked}
+                  onClick={() => {
+                    if (current.event)
+                      void read({ episodeId: current.event.episode_id });
+                  }}
+                >
+                  {t("alertEvents.openEpisode")}
+                </Button>
+              </Space>
+            )}
           </Space>
         </Card>
       )}
-      {current?.episode &&
-        current.missing?.review.intent.episodeId !== current.episode.id && (
-          <EpisodeReview
-            key={`${epoch}:${current.episode.node_id}:${current.episode.id}`}
-            value={current.episode}
-            fresh={current.fresh}
-            blocked={!!current.loading}
-            current={belongs}
-            onRead={(id) => void read({ episodeId: id })}
-            onValue={(value) =>
-              setView((previous) =>
-                previous?.binding === binding
-                  ? { ...previous, episode: value, fresh: true, error: null }
-                  : previous,
-              )
-            }
-            onInvalid={() =>
-              setView((previous) =>
-                previous?.binding === binding
-                  ? { ...previous, fresh: false }
-                  : previous,
-              )
-            }
-            onBusy={(value) => setWriteBinding(value ? binding : null)}
-          />
-        )}
+      {episode && current && (
+        <EpisodeReview
+          key={`${epoch}:${episode.node_id}:${episode.id}`}
+          value={episode}
+          fresh={current.fresh}
+          blocked={!!current.loading}
+          current={belongs}
+          onRead={(id) => void read({ episodeId: id })}
+          onValue={(value) =>
+            setView((previous) =>
+              previous?.binding === binding
+                ? { ...previous, episode: value, fresh: true, error: null }
+                : previous,
+            )
+          }
+          onInvalid={(error) =>
+            setView((previous) =>
+              previous?.binding === binding
+                ? { ...previous, fresh: false, error }
+                : previous,
+            )
+          }
+          onBusy={(value) => setWriteBinding(value ? binding : null)}
+        />
+      )}
       <Modal
         open={finishMissing !== null && validMissing(finishMissing)}
         title={t("alertEvents.finish")}
@@ -508,36 +527,41 @@ export default function EventHistory({
             dataSource={current.page.items}
             loading={current.loading}
             pagination={false}
-            scroll={{ x: 1050 }}
+            scroll={{ x: 900 }}
             locale={{
               emptyText: <Empty description={t("alertEvents.empty")} />,
             }}
           />
-          <Space wrap>
-            <Button
-              disabled={readBlocked || current.path.length <= 1}
-              onClick={() => void read({ path: current.path.slice(0, -1) })}
-            >
-              {t("users.previous")}
-            </Button>
-            <Button
-              disabled={
-                readBlocked ||
-                !!current.error ||
-                current.page.next_cursor === null
-              }
-              onClick={() => {
-                if (current.page?.next_cursor)
-                  void read({
-                    path: [...current.path, current.page.next_cursor],
-                  });
-              }}
-            >
-              {t("users.next")}
-            </Button>
-          </Space>
+          {(current.path.length > 1 || current.page.next_cursor) && (
+            <Space wrap>
+              <Button
+                disabled={readBlocked || current.path.length <= 1}
+                onClick={() => void read({ path: current.path.slice(0, -1) })}
+              >
+                {t("users.previous")}
+              </Button>
+              <Button
+                disabled={
+                  readBlocked ||
+                  !!current.error ||
+                  current.page.next_cursor === null
+                }
+                onClick={() => {
+                  if (current.page?.next_cursor)
+                    void read({
+                      path: [...current.path, current.page.next_cursor],
+                    });
+                }}
+              >
+                {t("users.next")}
+              </Button>
+            </Space>
+          )}
         </>
       )}
+      <Typography.Text type="secondary">
+        {t("alertEvents.warning")}
+      </Typography.Text>
     </Space>
   );
 }

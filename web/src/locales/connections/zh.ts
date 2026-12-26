@@ -2,8 +2,11 @@ export default {
   "connections.backToCredentials": "返回凭证列表",
   "connections.settings": "连接设置",
   "connections.preview": "连接预览",
-  "connections.previewHint": "选择代理入口后生成连接。",
+  "connections.previewHint": "确认连接设置后，点「读取授权并生成」。",
+  "connections.inactive": "用户或凭证已停用，启用后才能连接。",
   "connections.copyPassword": "复制密码",
+  "connections.copyLogin": "复制登录名",
+  "connections.copyEndpoint": "复制入口",
   "connections.proxyUrl": "代理 URL",
   "connections.examplesPasswordHint":
     "示例含密码，请勿分享。生成代码不代表连接测试通过。",
@@ -109,18 +112,17 @@ export default {
   "connections.namesFailed":
     "名称未能按当前策略版本读取，仍显示授权 ID。可刷新授权后重试；不会使用其它节点或旧版本名称替代。",
   "connections.copyAuthenticatedUrl": "复制代理 URL",
-  "connections.clipboardWarning":
-    "复制的密码可能被剪贴板历史、同步或其它应用读取。仅在可信设备使用，用后清除剪贴板。",
+  "connections.clipboardWarning": "剪贴板可能同步，用后清除。",
   "connections.copied": "已复制",
   "connections.copyFailed": "复制失败，请检查浏览器剪贴板权限后重试。",
   "connections.downloadAuthenticatedUrl": "下载代理 URL",
   "connections.downloadWarning":
-    "文件含用户名和明文密码，请保存到私有目录，避免共享或同步。重复下载会生成更多副本，本界面无法确认保存位置或文件权限。",
+    "文件含登录名和明文密码，请私密保存，避免共享或同步。",
   "connections.downloadRequested": "已请求浏览器下载，请检查文件是否已保存。",
   "connections.downloadFailed":
     "下载请求失败，请检查浏览器设置后重试，无需重新签发凭证。",
   "connections.masqueAuth":
-    "MASQUE 使用 HTTPS URI 模板；认证信息需在支持 CONNECT-UDP 的客户端中单独配置，不会写入模板，也不生成 quic:// 链接。",
+    "在支持 MASQUE CONNECT-UDP 的客户端中使用此 HTTPS URI 模板，另填登录名和密码。",
   "connections.exportUrl": "导出代理 URL",
   "connections.clientExamples": "开发者客户端示例",
   "connections.copyExample": "复制示例代码",
@@ -135,7 +137,7 @@ export default {
   "connections.examplesTls":
     "HTTPS 代理要求客户端正常信任代理证书，目标网站证书也会单独验证。私有 CA 需按客户端文档配置，不要关闭 TLS 验证。",
   "connections.unencryptedProxy":
-    "HTTP/SOCKS5 不加密代理认证，目标网站的 HTTPS 也不能保护这段认证。请使用可信网络或 HTTPS 代理。",
+    "访问 HTTPS 网站时代理认证仍为明文。请用可信网络或 HTTPS 代理。",
   "connections.diagnostic": "在本机测试此连接",
   "connections.diagnosticHint":
     "下载已核对的连接配置，再在本机运行 vproxy。浏览器不会连接代理或执行命令。CLI 目标固定为 https://example.com/，会产生真实代理流量，可能计入用量。",
@@ -143,7 +145,7 @@ export default {
     "JSON 含代理入口、完整用户名及路由扩展，不含密码。请保存在可信目录，它能标识账号及选择的出口或池。",
   "connections.downloadDiagnostic": "下载连接测试配置（不含密码）",
   "connections.diagnosticExpired":
-    "请重新生成已核对的预览后再下载。浏览器只允许在读取配置后一分钟内下载，这不是服务端权限期限，也不代表执行了连接测试。",
+    "请点「刷新」后再下载。一分钟的下载时限仅适用于此浏览器，不影响服务端权限，也不会执行连接测试。",
   "connections.diagnosticRequested":
     "已请求下载诊断配置，请核对保存的文件；尚未执行连接测试。",
   "connections.diagnosticFailed":

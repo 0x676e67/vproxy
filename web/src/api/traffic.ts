@@ -53,7 +53,7 @@ export function trafficQuery<Scope extends TrafficScope>(
   return { ...options, scope: kind, ...subject };
 }
 
-function sameScope(actual: TrafficScope, requested: TrafficScope) {
+export function sameScope(actual: TrafficScope, requested: TrafficScope) {
   if (actual.kind === "node") return requested.kind === "node";
   return actual.kind === requested.kind && actual.id === requested.id;
 }
@@ -131,11 +131,41 @@ export function remoteTraffic<T extends RemoteTraffic>(
   return value;
 }
 
-/** The client has checked the counter. Derive both labels from one exact value. */
-export function formatBytes(value: Schema<"Counter"> | null, locale: string) {
+/** Each validated row has either a complete live reading or only a checkpoint.
+ * Both cover the same scope and epoch. Sum across protocols, never readings. */
+export function trafficSummary(items: TrafficTotal[]) {
+  const rows = items.map((item) => ({
+    ...item,
+    upload: item.live_upload_bytes ?? item.durable_upload_bytes,
+    download: item.live_download_bytes ?? item.durable_download_bytes,
+    saturated: item.live_saturated ?? item.durable_saturated,
+  }));
+  let upload = 0n;
+  let download = 0n;
+  for (const row of rows) {
+    upload += BigInt(row.upload);
+    download += BigInt(row.download);
+  }
+  return {
+    rows,
+    total: String(upload + download),
+    upload: String(upload),
+    download: String(download),
+    saturated: rows.some((row) => row.saturated),
+  };
+}
+
+/** Format counters and their exact sums. Truncate lower bounds so even the
+ * compact label never promises more bytes than the reading establishes. */
+export function formatBytes(
+  value: string | null,
+  locale: string,
+  lowerBound = false,
+) {
   if (value === null) return { exact: "—", compact: "—" };
   const bytes = BigInt(value);
-  const exact = `${bytes.toLocaleString(locale)} B`;
+  const bound = lowerBound ? "≥ " : "";
+  const exact = `${bound}${bytes.toLocaleString(locale)} B`;
   const units = ["B", "KiB", "MiB", "GiB", "TiB", "PiB", "EiB"];
   let unit = 0,
     divisor = 1n;
@@ -149,7 +179,8 @@ export function formatBytes(value: Schema<"Counter"> | null, locale: string) {
     new Intl.NumberFormat(locale)
       .formatToParts(1.1)
       .find((part) => part.type === "decimal")?.value ?? ".";
-  const compact = `${bytes % divisor === 0n ? "" : "≈ "}${(hundredths / 100n).toLocaleString(locale)}${separator}${(hundredths % 100n).toString().padStart(2, "0")} ${units[unit]}`;
+  const prefix = lowerBound || bytes % divisor === 0n ? bound : "≈ ";
+  const compact = `${prefix}${(hundredths / 100n).toLocaleString(locale)}${separator}${(hundredths % 100n).toString().padStart(2, "0")} ${units[unit]}`;
   return { exact, compact };
 }
 

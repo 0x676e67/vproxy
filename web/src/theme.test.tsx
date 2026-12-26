@@ -164,6 +164,16 @@ it.each(["light", "dark"] as const)(
         `${mode} selected dropdown: ${background}`,
       ).toBeGreaterThanOrEqual(4.5);
     }
+    const select = consoleTheme(mode).components?.Select;
+    for (const background of [
+      select?.optionSelectedBg,
+      select?.controlItemBgActiveHover,
+    ]) {
+      expect(
+        contrast(String(select?.optionSelectedColor), String(background)),
+        `${mode} selected option: ${background}`,
+      ).toBeGreaterThanOrEqual(4.5);
+    }
     const tag = consoleTagTokens[mode];
     for (const [foreground, background] of [
       [tokens.blue7, tokens.blue1],

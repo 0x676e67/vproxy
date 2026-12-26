@@ -38,11 +38,15 @@ a new configuration and launch plan to change that kind of installation.
    counts them separately.
 3. After saving, check the node and user ID. Select **Create proxy credential**
    to issue the first login and password, or **Not now** to finish without one.
-4. The connection panel opens after issuance. Check the endpoint or enter a
-   host and port. After changing the settings, select **Read authorization and
-   generate** to update the preview.
-5. Copy the username, password, proxy URL or a curl/Python example as needed.
-   Keep links and examples that contain a password private.
+4. After issuance or rotation, check the node, endpoint and full login in the
+   connection preview. On a phone, **Settings** takes you to the endpoint
+   selector. Switching a published endpoint in a ready preview rechecks the
+   new destination automatically. For a manual address or other edits, select
+   **Read authorization and generate**.
+5. For HTTP, HTTPS or SOCKS5, **Copy proxy URL** and **Download** include the
+   login and plaintext password. Keep each copy private. If the client uses
+   separate fields, copy the endpoint, full login and password individually.
+   The full login includes any selected route and TCP preset extensions.
 
 To manage an existing user, search by display name or full user ID and open
 **Connections**. **Create credential** adds a separate login. On a credential
@@ -76,16 +80,18 @@ curl --proxy https://proxy.example.com:18443 --proxy-cacert proxy-ca.pem \
   --proxy-user EXPORTED_USERNAME https://example.com
 ```
 
-For SOCKS5, use `socks5h://HOST:PORT` with a compatible client. MASQUE requires an
-HTTP/3 CONNECT-UDP client. Exporting a format does not establish that a client
-implements every protocol feature.
+The SOCKS5 URL uses `socks5://`. The curl and Python examples use `socks5h://`
+so the proxy resolves the destination hostname. For MASQUE, copy the HTTPS
+URI template into an HTTP/3 CONNECT-UDP client and supply the login and
+password separately.
 
-For a local diagnostic, download the connection profile from the preview.
+For a local diagnostic, open **Test this connection on your computer** and
+download the password-free JSON profile. Select **Refresh** if it has expired.
 For an HTTPS proxy with a private CA, run the following and enter the proxy
 password when prompted.
 
 ```sh
-vproxy manage test-connection --profile connection.json --proxy-ca proxy-ca.pem
+vproxy manage test-connection --profile vproxy-connection-profile.json --proxy-ca proxy-ca.pem
 ```
 
 The diagnostic sends real, metered traffic to `https://example.com/`. It supports
@@ -94,8 +100,12 @@ HTTP, HTTPS and SOCKS5 CONNECT. For HTTP or SOCKS5, omit `--proxy-ca` and use
 
 ## Find the connection again
 
-After a refresh or restart, sign in and open the same user's connection panel.
-The browser can remember endpoint settings. It does not store the password.
+Open **Connections** on the same node and user. Check the login, then choose
+**Connection and password**. The browser can remember the endpoint for this
+credential. It does not store the password or routing selections.
+**Refresh** checks the current settings. **Reload password** also reads the
+saved password and updates the preview when the settings are complete.
+
 The node needs both the encrypted password in its database and the key in
 `secrets/proxy-secrets.key` under its state directory. A database backup alone
 cannot recover passwords. If the key is unavailable or the integrity check

@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 // @vitest-environment-options {"url":"https://manager.example/"}
-import { act, fireEvent, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import { ConfigProvider } from "antd";
 import { MemoryRouter } from "react-router-dom";
 import { expect, it, vi } from "vitest";
@@ -9,7 +9,6 @@ import {
   NODE,
   SUBJECT,
   history,
-  metadata,
   remote,
   totals,
 } from "../../api/traffic.fixtures";
@@ -97,34 +96,45 @@ it("distinguishes unavailable, empty and missing remote history from zero bytes"
   );
   expect(screen.queryByText(messages["traffic.noHistory"])).toBeNull();
   expect(screen.getByText(messages["traffic.gap"])).toBeTruthy();
-  const http = screen.getByRole("row", { name: /HTTP 0 B / });
-  const https = screen.getByRole("row", { name: /HTTPS — — / });
-  expect(http.textContent).toContain(messages["traffic.normal"]);
-  expect(https.textContent).toContain(messages["traffic.unknown"]);
+  const table = within(
+    screen.getByRole("region", { name: messages["traffic.history"] }),
+  );
+  const [header, bucket] = table.getAllByRole("row");
+  expect(within(header).getByText("HTTP")).toBeTruthy();
+  expect(within(header).getByText("HTTPS")).toBeTruthy();
+  const [, http, https] = within(bucket).getAllByRole("cell");
+  expect(within(http).getByText("0 B")).toBeTruthy();
+  expect(
+    within(https).getByTitle(messages["traffic.unknown"]).textContent,
+  ).toBe("—");
+
+  cumulative = unavailable;
+  await refresh(unavailable());
+  expect(screen.getByText(messages["traffic.previous"])).toBeTruthy();
+  expect(screen.getByText("71 B")).toBeTruthy();
 });
 
 it("clears checkpoint failures on recovery and keeps them off remote snapshots", () => {
-  const value = { ...metadata, loss_possible: false, history_gap: false };
-  const { rerender } = render(
-    <Completeness value={value} checkpointError checkpointStage="store" />,
-  );
+  const value = { ...totals(), loss_possible: false, history_gap: false };
+  const failed = {
+    ...value,
+    checkpoint_error: true,
+    checkpoint_failure_stage: "store" as const,
+  };
+  const { rerender } = render(<Completeness value={failed} />);
   expect(screen.getByRole("listitem").textContent).toBe(
     `${messages["traffic.checkpointError"]} ${messages["traffic.checkpointStage.store"]}`,
   );
-  rerender(<Completeness value={value} checkpointError />);
+  rerender(
+    <Completeness value={{ ...failed, checkpoint_failure_stage: null }} />,
+  );
   expect(screen.getByRole("listitem").textContent).toBe(
     messages["traffic.checkpointError"],
   );
-  rerender(<Completeness value={value} checkpointStage="store" />);
+  rerender(<Completeness value={value} />);
   expect(screen.queryByRole("alert")).toBeNull();
-  rerender(
-    <Completeness
-      value={value}
-      checkpointError
-      checkpointStage="store"
-      remote
-    />,
-  );
+  expect(screen.getByText(messages["traffic.noWarnings"])).toBeTruthy();
+  rerender(<Completeness value={failed} remote />);
   expect(screen.getByRole("listitem").textContent).toBe(
     messages["traffic.remoteOpenRun"],
   );

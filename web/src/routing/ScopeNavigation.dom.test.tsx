@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { fireEvent, render, screen } from "@testing-library/react";
-import { MemoryRouter, useNavigate } from "react-router-dom";
+import { history } from "@umijs/max";
+import { MemoryRouter, Router } from "react-router-dom";
 import { expect, it, vi } from "vitest";
 import { PageScrollReset, ScopeMenuLink } from "./ScopeNavigation";
 
@@ -10,7 +11,9 @@ vi.mock("@umijs/max", async () => {
     Link: router.Link,
     useLocation: router.useLocation,
     useNavigate: router.useNavigate,
-    useNavigationType: router.useNavigationType,
+    history: (await import("history")).createMemoryHistory({
+      initialEntries: ["/nodes"],
+    }),
     useIntl: () => ({
       formatMessage: ({ defaultMessage }: { defaultMessage?: string }) =>
         defaultMessage,
@@ -36,37 +39,35 @@ it("closes mobile navigation for an ordinary page visit, not a modified new-tab 
   expect(close).not.toHaveBeenCalled();
   fireEvent.click(link);
   expect(close).toHaveBeenCalledTimes(1);
+  expect(link.getAttribute("aria-current")).toBe("page");
 });
 it("starts a new page at the top without overriding query changes or Back navigation", () => {
   const scroll = vi.spyOn(window, "scrollTo").mockImplementation(() => {});
-  function Host() {
-    const navigate = useNavigate();
-    return (
-      <PageScrollReset>
-        <button onClick={() => navigate("/users")}>Users</button>
-        <button onClick={() => navigate("/users?target=one")}>Scope</button>
-        <button onClick={() => navigate("/traffic")}>Traffic</button>
-        <button onClick={() => navigate(-1)}>Back</button>
-      </PageScrollReset>
-    );
-  }
-  render(
-    <MemoryRouter initialEntries={["/nodes"]}>
-      <Host />
-    </MemoryRouter>,
+  // Like Umi's renderer, pass location and navigator without navigationType.
+  const page = () => (
+    <Router location={history.location} navigator={history}>
+      <PageScrollReset>{history.location.pathname}</PageScrollReset>
+    </Router>
   );
+  const { rerender } = render(page());
   expect(scroll).not.toHaveBeenCalled();
-  fireEvent.click(screen.getByText("Users"));
+  history.push("/users");
+  rerender(page());
   expect(scroll).toHaveBeenCalledTimes(1);
   expect(scroll).toHaveBeenLastCalledWith({
     top: 0,
     left: 0,
     behavior: "instant",
   });
-  fireEvent.click(screen.getByText("Scope"));
+  history.push("/users?target=one");
+  rerender(page());
   expect(scroll).toHaveBeenCalledTimes(1);
-  fireEvent.click(screen.getByText("Traffic"));
+  history.push("/traffic");
+  rerender(page());
   expect(scroll).toHaveBeenCalledTimes(2);
-  fireEvent.click(screen.getByText("Back"));
+  history.back();
+  rerender(page());
+  history.forward();
+  rerender(page());
   expect(scroll).toHaveBeenCalledTimes(2);
 });

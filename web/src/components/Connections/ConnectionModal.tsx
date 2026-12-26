@@ -48,7 +48,6 @@ import {
   type EndpointProtocol,
 } from "../../api/endpoints";
 import { readPresetView, type Preset } from "../../api/presets";
-import { readPolicyContext, type PolicyContext } from "../../api/scope";
 import {
   validCredentialSecret,
   type ProxyCredential,
@@ -161,6 +160,7 @@ function ConnectionSurface({
     <Modal
       open
       width={1040}
+      styles={{ container: { paddingInline: "clamp(16px, 4vw, 24px)" } }}
       style={{
         top: 16,
         margin: "0 auto",
@@ -260,14 +260,14 @@ export default function ConnectionModal({
     "snapshot",
   );
   const pending = useRef<AbortController | null>(null);
-  const blocked = reading !== null || !state.session || state.busy;
+  const blocked =
+    readBlocked || reading !== null || !state.session || state.busy;
   const canClose =
     reading === null || (reading === "snapshot" && peer === null);
   const [generated, setGenerated] = useState<{
     identity: string;
     epoch: number;
     connection: ConnectionExport;
-    explicit: boolean;
     effective: Preset | null;
     diagnostic: ReturnType<typeof diagnosticProfile>;
     expires: number;
@@ -379,28 +379,8 @@ export default function ConnectionModal({
     passwordGeneration.current = epoch;
     secret.current = typeof value === "string" ? value : "";
     setPasswordInput({ identity, value });
-    clearPreview();
   }
-  async function readPassword(initial?: PolicyContext) {
-    if (!readable || readBlocked || pending.current) return false;
-    replacePassword("");
-    const value = await read(async (client, csrf, signal) => {
-      const context =
-        initial ?? (await readPolicyContext(client, peer, signal));
-      const result = await client.credentialSecret(
-        context,
-        credential,
-        csrf,
-        signal,
-      );
-      return result.secret;
-    });
-    if (value === undefined) return false;
-    replacePassword(value);
-    return true;
-  }
-
-  async function load() {
+  async function load(reloadPassword = false) {
     if (
       !state.session ||
       state.busy ||
@@ -409,6 +389,8 @@ export default function ConnectionModal({
       pending.current
     )
       return;
+    const needPassword = reloadPassword || passwordResult === null;
+    if (needPassword) replacePassword("");
     setView(null);
     setError(null);
     clearPreview();
@@ -426,7 +408,19 @@ export default function ConnectionModal({
     restoreForm(current, state.session.administrator.id);
     // A missing saved password does not prevent a non-secret preview. Keep
     // the failure visible until the operator explicitly requests another read.
-    if (passwordResult === null && !(await readPassword(current))) return;
+    if (needPassword) {
+      const value = await read(async (client, csrf, signal) => {
+        const result = await client.credentialSecret(
+          current,
+          credential,
+          csrf,
+          signal,
+        );
+        return result.secret;
+      });
+      if (value === undefined) return;
+      replacePassword(value);
+    }
     const fields = form.getFieldsValue(true);
     if (
       fields.endpoint &&
@@ -591,9 +585,9 @@ export default function ConnectionModal({
         ...preview,
         identity,
         epoch,
-        explicit: !initial,
         expires: performance.now() + DIAGNOSTIC_PREVIEW_MS,
       });
+      if (!initial) showPreview();
     }
     return false;
   }
@@ -611,7 +605,6 @@ export default function ConnectionModal({
   const currentCredential = () =>
     activeCredential &&
     !blocked &&
-    !readBlocked &&
     !pending.current &&
     epoch === controller.generation();
   const connection = preview?.connection;
@@ -621,9 +614,6 @@ export default function ConnectionModal({
     if (window.matchMedia("(max-width: 900px)").matches)
       title?.scrollIntoView({ block: "start" });
   }
-  useEffect(() => {
-    if (preview?.explicit) showPreview();
-  }, [connection, preview?.explicit]);
   const currentPreview = () =>
     !!connection &&
     currentCredential() &&
@@ -639,7 +629,7 @@ export default function ConnectionModal({
   const canExportDiagnostic = () =>
     !!preview?.diagnostic && currentPreview() && !diagnosticExpired();
   async function copy(text: string) {
-    setFeedback((previous) => ({ ...previous, copy: undefined }));
+    setFeedback({});
     let copy: "copied" | "failed";
     try {
       await navigator.clipboard.writeText(text);
@@ -647,8 +637,22 @@ export default function ConnectionModal({
     } catch {
       copy = "failed";
     }
-    if (epoch === controller.generation())
-      setFeedback((previous) => ({ ...previous, copy }));
+    if (epoch === controller.generation()) setFeedback({ copy });
+  }
+  function copyableField(value: string, label: string, action: string) {
+    return (
+      <Typography.Text
+        style={{
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "space-between",
+        }}
+        aria-label={label}
+        copyable={{ text: value, tooltips: [action, t("connections.copied")] }}
+      >
+        <code>{value}</code>
+      </Typography.Text>
+    );
   }
   const authenticatedUrl =
     canExport() && connection
@@ -703,7 +707,7 @@ export default function ConnectionModal({
       "vproxy-proxy-url.txt",
       "text/plain;charset=utf-8",
     );
-    setFeedback((previous) => ({ ...previous, download }));
+    setFeedback({ download });
   }
   function downloadDiagnostic() {
     if (!canExportDiagnostic() || !preview?.diagnostic) return;
@@ -712,7 +716,7 @@ export default function ConnectionModal({
       DIAGNOSTIC_FILENAME,
       "application/json;charset=utf-8",
     );
-    setFeedback((previous) => ({ ...previous, diagnostic }));
+    setFeedback({ diagnostic });
   }
   return (
     <ConnectionSurface
@@ -731,44 +735,38 @@ export default function ConnectionModal({
                   : "connections.close",
             )}
           </Button>
-          <Button
-            type={preview ? "default" : "primary"}
-            htmlType="submit"
-            form={formId}
-            loading={blocked}
-            disabled={blocked || !view || !routes.length || !activeCredential}
-          >
-            {t("presets.generate")}
+          <Button disabled={blocked} onClick={() => void load()}>
+            {t("users.refresh")}
           </Button>
+          {!preview && view && (
+            <Button
+              type="primary"
+              htmlType="submit"
+              form={formId}
+              loading={blocked}
+              disabled={blocked || !routes.length || !activeCredential}
+            >
+              {t("presets.generate")}
+            </Button>
+          )}
         </Space>
       }
       canClose={canClose}
       close={closeWorkspace}
     >
-      <Space orientation="vertical" size={16} className="full-width">
-        <Flex align="center" gap={12} wrap justify="space-between">
-          <Space wrap>
+      <Flex vertical gap={16}>
+        <Space wrap>
+          {!inline && (
             <Typography.Text strong className="managed-identifier">
               {user.name}
             </Typography.Text>
-            <Typography.Text code className="managed-identifier">
-              {credential.login}
-            </Typography.Text>
-            <Typography.Text type="secondary" className="managed-identifier">
-              {t("control.scope")} · {peer ?? t("control.localScope")}
-            </Typography.Text>
-          </Space>
-          <Flex wrap gap={8}>
-            {preview && (
-              <Button className="connection-preview-jump" onClick={showPreview}>
-                {t("connections.preview")}
-              </Button>
-            )}
-            <Button size="small" disabled={blocked} onClick={() => void load()}>
-              {t("users.refresh")}
-            </Button>
-          </Flex>
-        </Flex>
+          )}
+          <Typography.Text type="secondary" className="managed-identifier">
+            {peer
+              ? `${view?.target?.name ?? t("control.scope")} · ${peer}`
+              : t("control.localScope")}
+          </Typography.Text>
+        </Space>
         {error && (
           <Alert
             type="error"
@@ -830,11 +828,185 @@ export default function ConnectionModal({
         )}
         <div className="connection-workspace-grid">
           <section
+            className="connection-workspace-preview"
+            aria-label={t("connections.preview")}
+          >
+            <Flex vertical gap={8}>
+              <Flex align="center" justify="space-between" gap={8} wrap>
+                <Typography.Title
+                  ref={previewTitle}
+                  tabIndex={-1}
+                  level={2}
+                  className="connection-preview-title"
+                  style={{
+                    margin: 0,
+                    scrollMarginBlockStart: inline ? 136 : 16,
+                  }}
+                >
+                  {t("connections.preview")}
+                </Typography.Title>
+                <Button
+                  className="connection-preview-jump"
+                  disabled={blocked}
+                  onClick={() =>
+                    form.scrollToField("endpoint", {
+                      focus: true,
+                      block: "center",
+                    })
+                  }
+                >
+                  {t("connections.settings")}
+                </Button>
+              </Flex>
+              {connection ? (
+                <>
+                  {copyableField(
+                    connectionUrl(connection),
+                    t("presets.endpoint"),
+                    t("connections.copyEndpoint"),
+                  )}
+                  {copyableField(
+                    connection.username,
+                    t("users.login"),
+                    t("connections.copyLogin"),
+                  )}
+                </>
+              ) : (
+                <>
+                  <Typography.Text code className="managed-identifier">
+                    {credential.login}
+                  </Typography.Text>
+                  {view && !blocked && (
+                    <Typography.Text type="secondary">
+                      {t(
+                        activeCredential
+                          ? "connections.previewHint"
+                          : "connections.inactive",
+                      )}
+                    </Typography.Text>
+                  )}
+                </>
+              )}
+              <Alert
+                type="warning"
+                title={
+                  <>
+                    {t("users.secretWarning")}{" "}
+                    {t("connections.clipboardWarning")}{" "}
+                    {(connection?.protocol === "http" ||
+                      connection?.protocol === "socks5") &&
+                      t("connections.unencryptedProxy")}
+                  </>
+                }
+              />
+              {connection?.protocol === "masque" && (
+                <Typography.Text>{t("connections.masqueAuth")}</Typography.Text>
+              )}
+              {connection && connection.protocol !== "masque" && (
+                <>
+                  <Space wrap className="connection-form-actions">
+                    <Button
+                      type="primary"
+                      style={{ paddingInline: 8 }}
+                      disabled={!canExport()}
+                      onClick={() => {
+                        if (canExport() && authenticatedUrl)
+                          void copy(authenticatedUrl);
+                      }}
+                    >
+                      {t("connections.copyAuthenticatedUrl")}
+                    </Button>
+                    <Button
+                      style={{ paddingInline: 8 }}
+                      disabled={!canExport()}
+                      onClick={downloadAuthenticatedUrl}
+                    >
+                      {t("connections.downloadAuthenticatedUrl")}
+                    </Button>
+                  </Space>
+                  {downloadStatus && (
+                    <Alert
+                      type={downloadStatus === "requested" ? "info" : "error"}
+                      showIcon
+                      title={t(
+                        downloadStatus === "requested"
+                          ? "connections.downloadRequested"
+                          : "connections.downloadFailed",
+                      )}
+                    />
+                  )}
+                </>
+              )}
+              {copyStatus && (
+                <Alert
+                  type={copyStatus === "copied" ? "success" : "error"}
+                  showIcon
+                  title={t(
+                    copyStatus === "copied"
+                      ? "connections.copied"
+                      : "connections.copyFailed",
+                  )}
+                />
+              )}
+              {authenticatedUrl && (
+                <>
+                  <Typography.Text type="secondary">
+                    {t("connections.downloadWarning")}
+                  </Typography.Text>
+                  <Typography.Text
+                    code
+                    aria-label={t("connections.proxyUrl")}
+                    className="managed-identifier"
+                  >
+                    {authenticatedUrl}
+                  </Typography.Text>
+                </>
+              )}
+              <Form.Item label={t("users.secret")} style={{ marginBottom: 0 }}>
+                <Input
+                  aria-label={t("users.secret")}
+                  autoComplete="off"
+                  name="proxy-password-preview"
+                  value={password}
+                  spellCheck={false}
+                  readOnly
+                  className="connection-secret"
+                  suffix={
+                    <Button
+                      type="text"
+                      icon={<CopyOutlined aria-hidden />}
+                      style={{ minWidth: 44 }}
+                      aria-label={t("connections.copyPassword")}
+                      disabled={!canUsePassword()}
+                      onClick={() => {
+                        if (canUsePassword()) void copy(secret.current);
+                      }}
+                    />
+                  }
+                />
+                <Button
+                  type="link"
+                  disabled={blocked || !readable}
+                  onClick={() => void load(true)}
+                >
+                  {t("users.readPassword")}
+                </Button>
+                {passwordResult instanceof ApiError && (
+                  <Alert
+                    type="warning"
+                    showIcon
+                    title={t(errorMessage(passwordResult))}
+                  />
+                )}
+              </Form.Item>
+            </Flex>
+          </section>
+          <section
             className="connection-workspace-settings"
             aria-label={t("connections.settings")}
           >
             <ProForm<Fields>
-              autoFocusFirstInput={!inline}
+              autoFocusFirstInput={false}
               id={formId}
               form={form}
               initialValues={{
@@ -856,10 +1028,14 @@ export default function ConnectionModal({
                   const endpoint = endpoints.find(
                     (entry) => entry.key === changed.endpoint,
                   );
-                  if (endpoint)
+                  if (endpoint) {
                     form.setFieldsValue(
                       selectEndpoint(endpoint, form.getFieldValue("operation")),
                     );
+                    // A complete preview can switch listeners in one step.
+                    // Recheck the new destination without reading the password.
+                    if (preview) void generate(form.getFieldsValue(true));
+                  }
                 }
                 if (
                   changed.host !== undefined ||
@@ -983,6 +1159,8 @@ export default function ConnectionModal({
                 name="operation"
                 label={t("presets.operation")}
                 disabled={blocked}
+                hidden={operations.length === 1}
+                fieldProps={{ allowClear: false }}
                 options={operations.map((value) => ({
                   value,
                   label: t(`presets.${value}`),
@@ -1050,189 +1228,26 @@ export default function ConnectionModal({
                 ]}
               />
             </ProForm>
-          </section>
-          <section
-            className="connection-workspace-preview"
-            aria-label={t("connections.preview")}
-          >
-            <Typography.Title
-              ref={previewTitle}
-              tabIndex={-1}
-              level={2}
-              className="connection-preview-title"
-              style={{ scrollMarginBlockStart: inline ? 136 : 16 }}
-            >
-              {t("connections.preview")}
-            </Typography.Title>
-            <Alert
-              type="warning"
-              showIcon
-              className="management-form-notice"
-              title={t("users.secretWarning")}
-              description={
-                connection && (
-                  <Space orientation="vertical" size={4}>
-                    {t(
-                      connection.protocol === "masque"
-                        ? "connections.masqueAuth"
-                        : "connections.clipboardWarning",
-                    )}
-                    {(connection.protocol === "http" ||
-                      connection.protocol === "socks5") &&
-                      t("connections.unencryptedProxy")}
-                  </Space>
-                )
-              }
-            />
-            {connection && (
-              <Space orientation="vertical" className="full-width">
-                {connection.protocol !== "masque" && (
-                  <>
-                    {authenticatedUrl && (
-                      <Typography.Paragraph
-                        code
-                        aria-label={t("connections.proxyUrl")}
-                        className="managed-identifier"
-                      >
-                        {authenticatedUrl}
-                      </Typography.Paragraph>
-                    )}
-                    <Space wrap className="connection-form-actions">
-                      <Button
-                        type="primary"
-                        disabled={!canExport()}
-                        onClick={() => {
-                          if (canExport() && authenticatedUrl)
-                            void copy(authenticatedUrl);
-                        }}
-                      >
-                        {t("connections.copyAuthenticatedUrl")}
-                      </Button>
-                      <Button
-                        disabled={!canExport()}
-                        onClick={downloadAuthenticatedUrl}
-                      >
-                        {t("connections.downloadAuthenticatedUrl")}
-                      </Button>
-                    </Space>
-                    <Typography.Paragraph type="secondary">
-                      {t("connections.downloadWarning")}
-                    </Typography.Paragraph>
-                  </>
-                )}
-                {downloadStatus && (
-                  <Alert
-                    type={downloadStatus === "requested" ? "info" : "error"}
-                    showIcon
-                    title={t(
-                      downloadStatus === "requested"
-                        ? "connections.downloadRequested"
-                        : "connections.downloadFailed",
-                    )}
-                  />
-                )}
-              </Space>
-            )}
-            {copyStatus && (
-              <Alert
-                type={copyStatus === "copied" ? "success" : "error"}
-                showIcon
-                title={t(
-                  copyStatus === "copied"
-                    ? "connections.copied"
-                    : "connections.copyFailed",
-                )}
-              />
-            )}
-            <Form.Item label={t("users.secret")} style={{ marginBlock: 16 }}>
-              <Input
-                aria-label={t("users.secret")}
-                autoComplete="off"
-                name="proxy-password-preview"
-                value={password}
-                spellCheck={false}
-                readOnly
-                className="connection-secret"
-                suffix={
-                  <Button
-                    type="text"
-                    icon={<CopyOutlined aria-hidden />}
-                    aria-label={t("connections.copyPassword")}
-                    disabled={!canUsePassword()}
-                    onClick={() => {
-                      if (canUsePassword()) void copy(secret.current);
-                    }}
-                  />
-                }
-              />
-              <Button
-                type="link"
-                disabled={blocked || readBlocked || !readable}
-                onClick={() => void readPassword()}
-              >
-                {t("users.readPassword")}
-              </Button>
-              {passwordResult instanceof ApiError && (
-                <Alert
-                  type="warning"
-                  showIcon
-                  title={t(errorMessage(passwordResult))}
-                />
-              )}
-            </Form.Item>
-            {!preview && (
-              <Typography.Paragraph type="secondary">
-                {t("connections.previewHint")}
-              </Typography.Paragraph>
-            )}
-            {preview && connection && (
-              <Descriptions
-                column={1}
-                items={[
-                  {
-                    key: "endpoint",
-                    label: t("presets.endpoint"),
-                    children: (
-                      <Typography.Text code copyable>
-                        {connectionUrl(connection)}
-                      </Typography.Text>
-                    ),
-                  },
-                  {
-                    key: "username",
-                    label: t("users.login"),
-                    children: (
-                      <Typography.Text
-                        code
-                        copyable
-                        className="managed-identifier"
-                      >
-                        {connection.username}
-                      </Typography.Text>
-                    ),
-                  },
-                  {
-                    key: "preset",
-                    label: t("presets.effective"),
-                    children: preview.effective ?? t("presets.native"),
-                  },
-                ]}
-              />
-            )}
-            {readyExamples && (
-              <ClientExamples value={readyExamples} canCopy={canExport} />
-            )}
-            {preview && (
-              <DiagnosticProfile
-                value={preview.diagnostic}
-                disabled={!canExportDiagnostic()}
-                expired={diagnosticExpired()}
-                status={feedback.diagnostic ?? null}
-                download={downloadDiagnostic}
-              />
+            {preview && supportsPreset(preview.connection.operation) && (
+              <Typography.Text type="secondary">
+                {t("presets.effective")} ·{" "}
+                {preview.effective ?? t("presets.native")}
+              </Typography.Text>
             )}
           </section>
         </div>
+        {readyExamples && (
+          <ClientExamples value={readyExamples} canCopy={canExport} />
+        )}
+        {preview && (
+          <DiagnosticProfile
+            value={preview.diagnostic}
+            disabled={!canExportDiagnostic()}
+            expired={diagnosticExpired()}
+            status={feedback.diagnostic ?? null}
+            download={downloadDiagnostic}
+          />
+        )}
         {view && (
           <Collapse
             items={[
@@ -1274,7 +1289,7 @@ export default function ConnectionModal({
             ]}
           />
         )}
-      </Space>
+      </Flex>
     </ConnectionSurface>
   );
 }

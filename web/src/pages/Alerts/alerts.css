@@ -1,0 +1,19 @@
+.notification-inbox-body .notification-toolbar {
+  align-items: center;
+}
+
+.notification-inbox-body .ant-tag {
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 900px), (pointer: coarse) {
+  .notification-inbox-body a,
+  .alerts-page a {
+    display: inline-flex;
+    align-items: center;
+    min-height: 44px;
+    min-width: 44px;
+  }
+}

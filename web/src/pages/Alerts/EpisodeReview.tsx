@@ -11,10 +11,10 @@ import {
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import type { AlertEpisode, UnreadAlertPage } from "../../api/alertEvents";
 import { ApiError, apiError, type SessionView } from "../../api/client";
-import { errorMessage } from "../../api/messages";
 import { useManagement } from "../../auth/context";
 import type { SessionController } from "../../auth/session";
 import { useMessages } from "../../hooks/useMessages";
+import { AlertDestination, AlertStatus, sourceItems } from "./AlertDetails";
 
 export function recordedTime(
   value: string | null,
@@ -133,7 +133,7 @@ export default function EpisodeReview({
   current: () => boolean;
   onRead: (id: string) => void;
   onValue: (value: AlertEpisode) => void;
-  onInvalid: () => void;
+  onInvalid: (error: ApiError | null) => void;
   onBusy: (value: boolean) => void;
 }) {
   const { controller, state } = useManagement(),
@@ -141,23 +141,22 @@ export default function EpisodeReview({
   const reviews = controller.alertAcknowledgements;
   useSyncExternalStore(reviews.subscribe, reviews.snapshot);
   const actor = state.session?.administrator.id;
-  const review = actor
-    ? reviews.find({
-        administratorId: actor,
-        nodeId: value.node_id,
-        episodeId: value.id,
-      })
+  const identity = actor
+    ? { administratorId: actor, nodeId: value.node_id, episodeId: value.id }
     : null;
+  const review = identity && reviews.find(identity);
   const latest = useRef({ value, fresh, current });
   latest.current = { value, fresh, current };
+  const card = useRef<HTMLDivElement>(null);
   const mounted = useRef(false),
     pending = useRef<AbortController | null>(null);
-  const [confirm, setConfirm] = useState<AlertEpisode | null>(null),
-    [finish, setFinish] = useState(false);
-  const [working, setWorking] = useState(false),
-    [failure, setFailure] = useState<ApiError | null>(null);
+  const [confirm, setConfirm] = useState<AlertEpisode | "finish" | null>(null);
+  const finishing = confirm === "finish";
+  const [working, setWorking] = useState(false);
   useEffect(() => {
     mounted.current = true;
+    // The result precedes the event table, often above the selected row.
+    card.current?.focus();
     return () => {
       mounted.current = false;
       pending.current?.abort();
@@ -194,7 +193,6 @@ export default function EpisodeReview({
     pending.current = request;
     setWorking(true);
     onBusy(true);
-    setFailure(null);
     const belongs = () => !request.signal.aborted && currentEpisode();
     try {
       const result = await acknowledgeEpisodes(
@@ -207,8 +205,8 @@ export default function EpisodeReview({
       if (result && belongs()) onValue(result[0]);
     } catch (error) {
       if (belongs()) {
-        setFailure(apiError(error));
-        onInvalid();
+        // A lost reply already has a review. Never suggest retrying that write.
+        onInvalid(identity && reviews.find(identity) ? null : apiError(error));
       }
     } finally {
       if (pending.current === request) pending.current = null;
@@ -229,20 +227,25 @@ export default function EpisodeReview({
       if (mounted.current) {
         setWorking(false);
         onBusy(false);
-        setFinish(false);
+        setConfirm(null);
       }
     }
   };
   const reason = t(`alerts.code.${value.code}`);
   const issue = reviews.issue();
   return (
-    <Card size="small" title={`${t("alertEvents.episodeTitle")} ${value.id}`}>
+    <Card
+      ref={card}
+      tabIndex={-1}
+      size="small"
+      title={`${t("alertEvents.episodeTitle")} ${value.id}`}
+    >
       <Space orientation="vertical" size={12} className="full-width">
         <Typography.Text type="secondary">
           {t("alertEvents.episodeHint")}
         </Typography.Text>
         <Space wrap>
-          <Tag>{t(`alerts.status.${value.status}`)}</Tag>
+          <AlertStatus row={value} />
           <Tag>
             {t(
               value.is_acknowledged
@@ -253,74 +256,55 @@ export default function EpisodeReview({
             )}
           </Tag>
         </Space>
-        <Typography.Text>{reason}</Typography.Text>
+        <Space wrap>
+          <Typography.Text strong>{reason}</Typography.Text>
+          <AlertDestination row={value} />
+        </Space>
         <Descriptions
           size="small"
           column={{ xs: 1, sm: 2 }}
           items={[
-            {
-              key: "origin",
-              label: t("alerts.subject"),
-              children: (
-                <Typography.Text code>{value.origin_node_id}</Typography.Text>
-              ),
-            },
-            {
-              key: "observer",
-              label: t("alertEvents.observer"),
-              children: <Typography.Text code>{value.node_id}</Typography.Text>,
-            },
+            ...sourceItems(value, t),
             {
               key: "latest",
               label: t("alertEvents.latest"),
               children: value.latest_transition_sequence,
             },
             {
-              key: "boot",
-              label: t("alertEvents.boot"),
-              children: <Typography.Text code>{value.boot_id}</Typography.Text>,
-            },
-            {
-              key: "incident",
-              label: t("alertEvents.incident"),
-              children: value.incident_id,
-            },
-            {
               key: "observed",
               label: t("alerts.observed"),
               children: date(value.last_observed_at_unix_ms),
             },
-            {
-              key: "ack",
-              label: t("alertEvents.ackSequence"),
-              children:
-                value.acknowledged_transition_sequence ??
-                t("alertEvents.unknownTime"),
-            },
-            {
-              key: "by",
-              label: t("alertEvents.ackBy"),
-              children: value.acknowledged_by ?? t("alertEvents.unknownTime"),
-            },
-            {
-              key: "at",
-              label: t("alertEvents.ackAt"),
-              children: date(value.acknowledged_at_unix_ms),
-            },
-            ...(value.end_reason
+            ...(value.status !== "active"
               ? [
                   {
                     key: "end",
-                    label: t("alertEvents.endReason"),
-                    children: t(`alertEvents.end.${value.end_reason}`),
+                    label: t("alerts.ended"),
+                    children: date(value.ended_at_unix_ms),
+                  },
+                ]
+              : []),
+            ...(value.acknowledged_transition_sequence
+              ? [
+                  {
+                    key: "ack",
+                    label: t("alertEvents.ackSequence"),
+                    children: value.acknowledged_transition_sequence,
+                  },
+                  {
+                    key: "by",
+                    label: t("alertEvents.ackBy"),
+                    children: value.acknowledged_by,
+                  },
+                  {
+                    key: "at",
+                    label: t("alertEvents.ackAt"),
+                    children: date(value.acknowledged_at_unix_ms),
                   },
                 ]
               : []),
           ]}
         />
-        {failure && (
-          <Alert showIcon type="error" title={t(errorMessage(failure))} />
-        )}
         {issue && (
           <Alert showIcon type="warning" title={t("alertEvents.storage")} />
         )}
@@ -337,16 +321,23 @@ export default function EpisodeReview({
                 : "alertEvents.unknown",
             )}
             description={
-              review.phase === "unknown" &&
-              value.acknowledged_transition_sequence !== null &&
-              BigInt(value.acknowledged_transition_sequence) >=
-                BigInt(review.intent.transitionSequence)
-                ? t("alertEvents.covered")
-                : review.phase === "unknown" &&
-                    BigInt(value.latest_transition_sequence) >
-                      BigInt(review.intent.transitionSequence)
-                  ? t("alertEvents.advanced")
-                  : undefined
+              <Space orientation="vertical" size={4}>
+                <Typography.Text>
+                  {t("alertEvents.reviewSequence", {
+                    id: review.intent.transitionSequence,
+                  })}
+                </Typography.Text>
+                {review.phase === "unknown" &&
+                value.acknowledged_transition_sequence !== null &&
+                BigInt(value.acknowledged_transition_sequence) >=
+                  BigInt(review.intent.transitionSequence)
+                  ? t("alertEvents.covered")
+                  : review.phase === "unknown" &&
+                      BigInt(value.latest_transition_sequence) >
+                        BigInt(review.intent.transitionSequence)
+                    ? t("alertEvents.advanced")
+                    : undefined}
+              </Space>
             }
           />
         )}
@@ -366,48 +357,37 @@ export default function EpisodeReview({
             </Button>
           )}
           {review?.phase === "unknown" && (
-            <Button disabled={disabled} onClick={() => setFinish(true)}>
+            <Button disabled={disabled} onClick={() => setConfirm("finish")}>
               {t("alertEvents.finish")}
             </Button>
           )}
         </Space>
         <Modal
           open={confirm !== null}
-          title={t("alertEvents.confirm")}
-          okText={t("alertEvents.ack")}
+          title={t(finishing ? "alertEvents.finish" : "alertEvents.confirm")}
+          okText={t(finishing ? "alertEvents.finish" : "alertEvents.ack")}
           cancelText={t("users.cancel")}
           confirmLoading={working}
           okButtonProps={{
-            disabled: disabled || confirm !== value || !!review,
+            disabled:
+              disabled || (!finishing && (confirm !== value || !!review)),
           }}
           cancelButtonProps={{ disabled: working }}
-          onOk={() => void acknowledge()}
+          onOk={() => void (finishing ? finishReview() : acknowledge())}
           onCancel={() => {
             if (!working) setConfirm(null);
           }}
         >
           <Typography.Paragraph>
-            {t("alertEvents.confirmHint")}
+            {t(
+              finishing ? "alertEvents.finishHint" : "alertEvents.confirmHint",
+            )}
           </Typography.Paragraph>
-          <Typography.Text>
-            {t("alertEvents.latest")}: {confirm?.latest_transition_sequence}
-          </Typography.Text>
-        </Modal>
-        <Modal
-          open={finish}
-          title={t("alertEvents.finish")}
-          okText={t("alertEvents.finish")}
-          cancelText={t("users.cancel")}
-          confirmLoading={working}
-          okButtonProps={{ disabled }}
-          onOk={() => void finishReview()}
-          onCancel={() => {
-            if (!working) setFinish(false);
-          }}
-        >
-          <Typography.Paragraph>
-            {t("alertEvents.finishHint")}
-          </Typography.Paragraph>
+          {confirm && !finishing && (
+            <Typography.Text>
+              {t("alertEvents.latest")}: {confirm.latest_transition_sequence}
+            </Typography.Text>
+          )}
         </Modal>
       </Space>
     </Card>

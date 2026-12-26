@@ -237,7 +237,7 @@ function mount(initialSecret?: string, initialPeer: string | null = null) {
   };
 }
 describe("saved password connection workspace", () => {
-  it("reads the selected node once and withdraws its password if ownership changes", async () => {
+  it("rechecks a switched endpoint without re-reading the password and reloads it only on the authorized node", async () => {
     passwordRead.mockImplementation(savedPassword);
     mount(undefined, outside);
     await ready();
@@ -256,14 +256,31 @@ describe("saved password connection workspace", () => {
     expect(reads.filter((path) => path.endsWith("/proxy/policy"))).toHaveLength(
       1,
     );
+    await select("connections.selectEndpoint", "socks5://proxy.example:8080");
+    await screen.findByText("socks5://proxy.example:8080", {
+      selector: "code",
+    });
+    expect(settingsReads()).toBe(2);
+    expect(passwordReads()).toHaveLength(1);
+
+    fireEvent.click(namedButton("users.readPassword"));
+    await ready();
+    fireEvent.click(namedButton("connections.copyAuthenticatedUrl"));
+    await screen.findByText("connections.copied");
+    expect(clipboard).toHaveBeenCalledWith(
+      `socks5://${credential.login}:${secret}@proxy.example:8080`,
+    );
     remoteOwner = null;
     fireEvent.click(namedButton("users.readPassword"));
     await screen.findByText("control.denied");
-    expect(passwordReads()).toEqual([
-      `/targets/${outside}/proxy/credentials/${POOL}/secret`,
-    ]);
+    const remoteSecret = `/targets/${outside}/proxy/credentials/${POOL}/secret`;
+    expect(passwordReads()).toEqual([remoteSecret, remoteSecret]);
     expect(passwordField().value).toBe("");
-    expect(clipboard).not.toHaveBeenCalled();
+    expect(namedButton("connections.copyAuthenticatedUrl")).toHaveProperty(
+      "disabled",
+      true,
+    );
+    expect(clipboard).toHaveBeenCalledTimes(1);
   });
 
   it.each([
@@ -283,7 +300,7 @@ describe("saved password connection workspace", () => {
       mounted.update({ ...change, readBlocked: true });
       expect(passwordRead.mock.calls[0][1].aborted).toBe(true);
       await act(async () => reply.resolve(savedPassword()));
-      await ready();
+      await screen.findByText("connections.notTested");
       expect(passwordField().value).toBe("");
       expect(passwordReads()).toHaveLength(1);
       expect(clipboard).not.toHaveBeenCalled();
@@ -311,9 +328,7 @@ function namedButton(name: string | RegExp) {
 async function ready() {
   await screen.findByText("connections.notTested");
   await waitFor(() =>
-    expect(namedButton(/presets\.generate$/).hasAttribute("disabled")).toBe(
-      false,
-    ),
+    expect(namedButton("users.refresh")).toHaveProperty("disabled", false),
   );
 }
 afterEach(() => {
@@ -414,10 +429,18 @@ describe(
       expect(startDownload).not.toHaveBeenCalled();
     });
 
-    it("downloads only public diagnostics and withdraws the preview on credential change", async () => {
+    it("keeps the issued password focused as settings arrive, exports only public diagnostics and withdraws the preview on credential change", async () => {
+      const settings = Promise.withResolvers<Response>();
+      endpointRead.mockReturnValueOnce(settings.promise);
       const mounted = mount(secret);
+      await waitFor(() => expect(endpointRead).toHaveBeenCalledOnce());
+      const issued = passwordField();
+      expect(issued.value).toBe(secret);
+      issued.focus();
+      await act(async () => settings.resolve(jsonResponse(endpointSettings())));
       await ready();
-      expect(passwordField().value).toBe(secret);
+      expect(passwordField()).toBe(issued);
+      expect(document.activeElement).toBe(issued);
       const download = await openDiagnostic();
       expect(screen.getByText("connections.diagnosticMetadata")).toBeTruthy();
       const command = screen.getByLabelText(
@@ -466,7 +489,7 @@ describe(
       let monotonic = 1000;
       vi.spyOn(performance, "now").mockImplementation(() => monotonic);
       await act(async () => {
-        fireEvent.click(namedButton(/presets\.generate$/));
+        fireEvent.click(namedButton("users.refresh"));
         await vi.advanceTimersByTimeAsync(0);
       });
       await act(async () => {
@@ -600,7 +623,7 @@ describe(
       await screen.findByText(`${credential.login}-session-my_session`);
       await select("presets.route", "presets.route.default");
       expect(screen.queryByLabelText("connections.derivedValue")).toBeNull();
-      expect(screen.queryByText("presets.endpoint")).toBeNull();
+      expect(screen.queryByLabelText("presets.endpoint")).toBeNull();
       await select("presets.route", "connections.advancedRouting");
       await select("connections.derivedRoute", "presets.route.session");
       expect(
@@ -631,14 +654,14 @@ describe(
       ).toBeTruthy();
       fireEvent.click(namedButton(/presets\.generate$/));
       await screen.findByText("presets.unknownPolicy");
-      expect(screen.queryByText("presets.endpoint")).toBeNull();
+      expect(screen.queryByLabelText("presets.endpoint")).toBeNull();
       fireEvent.click(namedButton("connections.reviewDevice"));
       await select("presets.device", "presets.automatic");
       expect(
         screen.queryByText("connections.deviceOperationConflict"),
       ).toBeNull();
       fireEvent.click(namedButton(/presets\.generate$/));
-      await screen.findByText("presets.endpoint");
+      await screen.findByLabelText("presets.endpoint");
       expect(
         screen.queryByText(`${credential.login}-device-windows`),
       ).toBeNull();
@@ -713,7 +736,7 @@ describe(
           "8080",
         );
         await expectBlocked(field);
-        expect(screen.queryByText("presets.endpoint")).toBeNull();
+        expect(screen.queryByLabelText("presets.endpoint")).toBeNull();
       },
     );
 
@@ -727,7 +750,6 @@ describe(
       expect(passwordField().value).toBe("");
       await select("connections.selectEndpoint", "https://proxy.example:8080");
       await screen.findByText("connections.rememberFailed");
-      fireEvent.click(namedButton(/presets\.generate$/));
       await screen.findByText("https://proxy.example:8080", {
         selector: "code",
       });
@@ -768,7 +790,7 @@ describe(
       revision = "8";
       fireEvent.click(namedButton(/presets\.generate$/));
       await screen.findByText("presets.unknownPolicy");
-      expect(screen.queryByText("presets.endpoint")).toBeNull();
+      expect(screen.queryByLabelText("presets.endpoint")).toBeNull();
       fireEvent.click(namedButton("users.refresh"));
       await screen.findByText("presets.noRoutes");
       expect(screen.queryByLabelText("connections.exitValue")).toBeNull();

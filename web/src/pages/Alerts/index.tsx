@@ -1,12 +1,10 @@
 import {
   alertHistoryHref,
   alertLocation,
-  resourcesHref,
   scopeHref,
-  trafficHref,
 } from "../../routing/scope";
 import { PageContainer, ProCard } from "@ant-design/pro-components";
-import { Link, useLocation } from "@umijs/max";
+import { useLocation } from "@umijs/max";
 import {
   Alert,
   Button,
@@ -32,6 +30,7 @@ import { useMessages } from "../../hooks/useMessages";
 import { useScopeNavigation } from "../../routing/ScopeNavigation";
 import ScopePicker from "../../components/ScopePicker";
 import { useAlerts } from "./useAlerts";
+import { AlertDestination, AlertStatus } from "./AlertDetails";
 import EventHistory from "./EventHistory";
 import FleetAlerts from "./FleetAlerts";
 import ObservationCoverage from "./ObservationCoverage";
@@ -41,65 +40,6 @@ import {
   observationDeadline,
   useObservationExpiry,
 } from "./useObservationExpiry";
-
-function Destination({
-  row,
-  peer,
-}: {
-  row: OperationAlert;
-  peer: string | null;
-}) {
-  const { t } = useMessages();
-  if (
-    [
-      "management_https",
-      "node_tls",
-      "proxy_tls",
-      "remote_observation",
-    ].includes(row.kind) ||
-    (row.kind === "policy" &&
-      [
-        "proxy_not_running",
-        "proxy_drain_failed",
-        "proxy_drain_interrupted",
-      ].includes(row.code))
-  )
-    return (
-      <Space orientation="vertical" size={4}>
-        <Link to="/nodes">{t("alerts.openNode")}</Link>
-        {peer && <Typography.Text code>{peer}</Typography.Text>}
-        {peer && (
-          <Typography.Text type="secondary">
-            {t("fleet.nodeLocationHint")}
-          </Typography.Text>
-        )}
-      </Space>
-    );
-  if (row.kind === "egress_check" && row.resource_id)
-    return (
-      <Link to={resourcesHref(peer, row.resource_id)}>
-        {t("resources.lookupOpen")}
-      </Link>
-    );
-  if (row.kind === "health_catalog")
-    return (
-      <Link to={resourcesHref(peer)}>
-        {t(peer === null ? "alerts.openResources" : "alerts.openNodeResources")}
-      </Link>
-    );
-  if (row.kind === "policy")
-    return <Link to={scopeHref("/users", peer)}>{t("alerts.openPolicy")}</Link>;
-  return (
-    <Link
-      to={trafficHref(
-        { kind: "node" },
-        row.kind === "remote_traffic" ? row.origin_node_id : peer,
-      )}
-    >
-      {t("alerts.openTraffic")}
-    </Link>
-  );
-}
 
 function AlertList({
   listState,
@@ -167,12 +107,25 @@ function AlertList({
     pages.reset();
     view.reload();
   };
+  const reason = (row: OperationAlert) => {
+    const text = t(`alerts.code.${row.code}`);
+    const previousCertificate =
+      ["management_https", "node_tls", "proxy_tls"].includes(row.kind) &&
+      (row.status !== "active" || !row.evidence_fresh);
+    return previousCertificate ||
+      (remote && (previousRecord(row) || row.status !== "active"))
+      ? t("alerts.previousObservation", { reason: text })
+      : text;
+  };
   const columns: ColumnsType<OperationAlert> = [
     {
       title: t("alerts.kind"),
       render: (_, row) => (
         <Space orientation="vertical" size={4}>
-          <Typography.Text>{t(`alerts.kind.${row.kind}`)}</Typography.Text>
+          <Typography.Text strong>{reason(row)}</Typography.Text>
+          <Typography.Text type="secondary">
+            {t(`alerts.kind.${row.kind}`)}
+          </Typography.Text>
           {row.check && (
             <Tag>{t(row.check === "bind" ? "alerts.bind" : "alerts.tcp")}</Tag>
           )}
@@ -202,42 +155,17 @@ function AlertList({
       title: t("alerts.status"),
       render: (_, row) => (
         <Space orientation="vertical" size={4}>
-          <Tag
-            color={
-              previousRecord(row)
-                ? "default"
-                : row.status === "active"
-                  ? "orange"
-                  : row.status === "recovered"
-                    ? "blue"
-                    : "default"
-            }
-          >
-            {t(
-              previousRecord(row)
-                ? "alerts.previousRecord"
-                : remote && row.status === "recovered"
-                  ? "alerts.remoteRecovered"
-                  : `alerts.status.${row.status}`,
-            )}
-          </Tag>
+          {previousRecord(row) ? (
+            <Tag>{t("alerts.previousRecord")}</Tag>
+          ) : remote && row.status === "recovered" ? (
+            <Tag color="blue">{t("alerts.remoteRecovered")}</Tag>
+          ) : (
+            <AlertStatus row={row} />
+          )}
           {((row.status === "active" && !row.evidence_fresh) ||
             previousRecord(row)) && <Tag>{t("alerts.stale")}</Tag>}
         </Space>
       ),
-    },
-    {
-      title: t("alerts.reason"),
-      render: (_, row) => {
-        const reason = t(`alerts.code.${row.code}`);
-        return (["management_https", "node_tls", "proxy_tls"].includes(
-          row.kind,
-        ) &&
-          (row.status !== "active" || !row.evidence_fresh)) ||
-          (remote && (previousRecord(row) || row.status !== "active"))
-          ? t("alerts.previousObservation", { reason })
-          : reason;
-      },
     },
     {
       title: t("alerts.observed"),
@@ -255,7 +183,7 @@ function AlertList({
       : []),
     {
       title: t("alerts.action"),
-      render: (_, row) => <Destination row={row} peer={sourcePeer(row)} />,
+      render: (_, row) => <AlertDestination row={row} peer={sourcePeer(row)} />,
     },
   ];
   return (
@@ -316,6 +244,15 @@ function AlertList({
               )
             : t("alerts.received", { time: time(view.received) })}
         </Typography.Text>
+        {page && "remote_observation" in page.coverage && (
+          <Typography.Text type="secondary">
+            {t(
+              page.coverage.remote_observation
+                ? "alerts.backgroundEnabled"
+                : "alerts.backgroundDisabled",
+            )}
+          </Typography.Text>
+        )}
       </Space>
       {remote && (
         <Alert
@@ -323,17 +260,6 @@ function AlertList({
           showIcon
           title={t(page ? "alerts.remoteSnapshot" : "alerts.remoteUnread")}
           description={t("alerts.remoteLifecycle")}
-        />
-      )}
-      {page && "remote_observation" in page.coverage && (
-        <Alert
-          type="info"
-          showIcon
-          title={t(
-            page.coverage.remote_observation
-              ? "alerts.backgroundEnabled"
-              : "alerts.backgroundDisabled",
-          )}
         />
       )}
       {view.error && (
@@ -372,7 +298,7 @@ function AlertList({
         dataSource={page?.items ?? []}
         loading={view.loading}
         pagination={false}
-        scroll={{ x: 1150 }}
+        scroll={{ x: listState === "recent" ? 1000 : 850 }}
         locale={{
           emptyText: (
             <Empty
@@ -387,6 +313,11 @@ function AlertList({
           ),
         }}
       />
+      {!remote && (
+        <Typography.Text type="secondary">
+          {t("alerts.lifecycleHint")}
+        </Typography.Text>
+      )}
       <CursorPager
         pages={pages}
         next={view.error ? null : page?.next_cursor}
@@ -429,6 +360,9 @@ function AlertList({
                     ]}
                   />
                   <ObservationCoverage value={page.coverage} />
+                  <Typography.Text type="secondary">
+                    {t("alerts.observationHint")}
+                  </Typography.Text>
                   {"remote_observation" in page.coverage && (
                     <Typography.Text type="secondary">
                       {t(
@@ -469,12 +403,14 @@ function Workspace({
 }) {
   const { t } = useMessages();
   const { state } = useManagement();
+  const location = useLocation();
   const [listState, setListState] = useState<AlertState>("active");
   const [panel, setPanel] = useState<"notifications" | "fleet" | null>(null);
-  useEffect(() => setPanel(null), [peer, history, eventId]);
+  // The bell can reopen the same history URL from a secondary panel.
+  useEffect(() => setPanel(null), [location.key]);
   return (
     <PageContainer
-      className="management-page"
+      className="management-page alerts-page"
       title={t(`${panel ?? "alerts"}.title`)}
       extra={
         panel
@@ -509,16 +445,9 @@ function Workspace({
             selected={null}
           />
         )}
-        {!history && !panel && (
-          <Alert
-            type="info"
-            showIcon
-            title={t("alerts.observationHint")}
-            description={t("alerts.lifecycleHint")}
-          />
-        )}
         {!panel && (
           <Tabs
+            tabBarGutter={20}
             activeKey={history ? "history" : listState}
             onChange={(value) => {
               if (value === "history") selectHistory(true);
@@ -539,7 +468,11 @@ function Workspace({
         ) : panel === "fleet" ? (
           <FleetAlerts key={`${peer ?? "local"}:${history}:${eventId ?? ""}`} />
         ) : history ? (
-          <EventHistory origin={peer} initialEvent={eventId} />
+          <EventHistory
+            key={location.key}
+            origin={peer}
+            initialEvent={eventId}
+          />
         ) : (
           <AlertList
             key={`${peer ?? "local"}:${listState}`}

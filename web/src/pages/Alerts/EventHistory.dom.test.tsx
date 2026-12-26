@@ -10,7 +10,7 @@ import {
 } from "@testing-library/react";
 import { ConfigProvider } from "antd";
 import { useState } from "react";
-import { MemoryRouter } from "react-router-dom";
+import { MemoryRouter, useLocation } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
   eventFixture,
@@ -29,6 +29,7 @@ import { ManagementProvider, useManagement } from "../../auth/context";
 import ManagementGate from "../../components/ManagementGate";
 import AlertInbox, { ALERT_SUMMARY_POLL_MS } from "../../components/AlertInbox";
 import messages from "../../locales/en-US";
+import { alertLocation } from "../../routing/scope";
 import EventHistory from "./EventHistory";
 
 vi.mock("@umijs/max", () => import("../../test/umi"));
@@ -71,12 +72,15 @@ beforeEach(() => {
 function Host({ badge = false }: { badge?: boolean | "with-history" }) {
   const { controller } = useManagement(),
     [origin, setOrigin] = useState<string | null>(null);
+  const { eventId } = alertLocation(useLocation().search);
   check = () => controller.check();
   return (
     <ManagementGate>
       <button onClick={() => setOrigin(EVENT_OTHER)}>test.origin</button>
       {badge && <AlertInbox />}
-      {badge !== true && <EventHistory origin={origin} initialEvent={null} />}
+      {badge !== true && (
+        <EventHistory key={eventId} origin={origin} initialEvent={eventId} />
+      )}
     </ManagementGate>
   );
 }
@@ -193,14 +197,28 @@ describe("durable event history and original acknowledgement outcomes", () => {
     click("alertEvents.lookup");
     await screen.findByText(messages["alertEvents.missing"]);
     expect(screen.queryByText(messages["alertEvents.empty"])).toBeNull();
-    reply = async () => jsonResponse({ ...eventPageFixture(), items: [] });
     await act(async () => check());
+    await screen.findByText(messages["alertEvents.missing"]);
+    reply = async () => jsonResponse({ ...eventPageFixture(), items: [] });
+    click("alertEvents.back");
     await screen.findByText(messages["alertEvents.empty"]);
+    expect(
+      screen.getByLabelText(messages["alertEvents.eventId"]),
+    ).toHaveProperty("value", "");
     expect(screen.queryByText(messages["alertEvents.missing"])).toBeNull();
     expect(posts()).toHaveLength(0);
     expect(requests.some(({ path }) => path.startsWith("/targets/"))).toBe(
       false,
     );
+  });
+  it("clears the lost reply warning after reviewing the original episode in place", async () => {
+    const { episode } = await loseAcknowledgement();
+    episode.mockResolvedValueOnce(jsonResponse(episodeFixture(true)));
+    click("alertEvents.readOriginal");
+    await screen.findByText(messages["alertEvents.covered"]);
+    await finishReview("alertEvents.finishHint");
+    expect(screen.getByText(messages["alertEvents.acknowledged"])).toBeTruthy();
+    expect(screen.queryByText(messages["api.network"])).toBeNull();
   });
   it("restores an unknown POST after remount, reads only the original episode and ends review explicitly without replay", async () => {
     const { first, episode } = await loseAcknowledgement();
@@ -348,12 +366,20 @@ describe("durable event history and original acknowledgement outcomes", () => {
   it("opens unread records directly and marks the original multi-page set once without consuming new notifications", async () => {
     // Episode 1 changed at sequence 34 before the inbox opened.
     const first = Array.from({ length: 32 }, (_, index) => String(33 - index));
-    const last = { ...episodeFixture(), latest_transition_sequence: "34" };
-    const arrived = {
+    const risk = {
       ...episodeFixture(),
-      id: "35",
-      latest_transition_sequence: "35",
+      kind: "traffic_continuity",
+      code: "traffic_history_gap",
+      origin_node_id: EVENT_OTHER,
     };
+    const last = {
+      ...risk,
+      latest_transition_sequence: "34",
+      status: "unmonitored",
+      end_reason: "monitor_restarted",
+      ended_at_unix_ms: "1780000600000",
+    };
+    const arrived = { ...risk, id: "35", latest_transition_sequence: "35" };
     const page = {
       node_id: EVENT_NODE,
       items: first.map((id) => ({
@@ -375,12 +401,13 @@ describe("durable event history and original acknowledgement outcomes", () => {
         const batch = posts().length === 1 ? page.items : [last];
         return jsonResponse({
           node_id: EVENT_NODE,
-          items: batch.map(({ id, latest_transition_sequence }) => ({
-            ...episodeFixture(true),
-            id,
-            latest_transition_sequence,
-            acknowledged_transition_sequence: latest_transition_sequence,
-            acknowledgement_event_sequence: String(Number(id) + 100),
+          items: batch.map((row) => ({
+            ...row,
+            is_acknowledged: true,
+            acknowledged_by: sessionFixture().administrator.id,
+            acknowledged_at_unix_ms: "1780000601000",
+            acknowledged_transition_sequence: row.latest_transition_sequence,
+            acknowledgement_event_sequence: String(Number(row.id) + 100),
           })),
         });
       }
@@ -402,15 +429,29 @@ describe("durable event history and original acknowledgement outcomes", () => {
     };
     mount(true);
     const inbox = await openInbox("33");
-    await inbox.findAllByRole("button", { name: messages["alertEvents.ack"] });
+    fireEvent.click(
+      await inbox.findByRole("button", { name: messages["inbox.older"] }),
+    );
+    await inbox.findByText(messages["alertEvents.end.monitor_restarted"]);
+    expect(
+      inbox.getByText(
+        new Date(Number(last.ended_at_unix_ms)).toLocaleString("en-US"),
+      ),
+    ).toBeTruthy();
+    expect(inbox.queryByText(messages["alerts.status.recovered"])).toBeNull();
     expect(posts()).toHaveLength(0);
     click("inbox.markAll");
     await inbox.findByText(messages["inbox.progress"].replace("{count}", "33"));
     const details = await inbox.findByRole("link", {
-      name: messages["inbox.details"],
+      name: messages["inbox.details"].replace("{id}", "35"),
     });
     expect(details.getAttribute("href")).toBe("/alerts?view=history&event=35");
-    expect(inbox.getByText(messages["alerts.status.active"])).toBeTruthy();
+    expect(inbox.getByText(messages["alerts.historyRisk"])).toBeTruthy();
+    expect(
+      inbox
+        .getByRole("link", { name: messages["alerts.openTraffic"] })
+        .getAttribute("href"),
+    ).toBe(`/traffic?scope=node&target=${EVENT_OTHER}`);
     expect(posts().map(({ body }) => body)).toEqual([
       {
         expected_node_id: EVENT_NODE,

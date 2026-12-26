@@ -109,10 +109,14 @@ export default function Credentials({
   focusRegion: RefObject<HTMLElement | null>;
 }) {
   const { t } = useMessages();
-  const [generator, setGenerator] = useState<ProxyCredential | null>(null);
+  const [credentialId, setCredentialId] = useState<string | null>(null);
+  const generator = view.value?.items.find((row) => row.id === credentialId);
   const generatorTrigger = useRef<HTMLElement | null>(null);
   useEffect(() => {
-    if (!generator) generatorTrigger.current?.focus();
+    if (!generator) {
+      setCredentialId(null);
+      generatorTrigger.current?.focus();
+    }
   }, [generator]);
   const disabled = busy || view.loading || !view.value || user.deleted;
   const actions = (
@@ -194,7 +198,7 @@ export default function Credentials({
                 type="primary"
                 onClick={(event) => {
                   generatorTrigger.current = event.currentTarget;
-                  setGenerator(row);
+                  setCredentialId(row.id);
                 }}
               >
                 {t("users.openConnection")}
@@ -255,7 +259,7 @@ export default function Credentials({
           generator ? undefined : t("users.credentialsFor", { name: user.name })
         }
       >
-        <div hidden={generator !== null}>
+        <div hidden={!!generator}>
           <Space orientation="vertical" size={16} className="full-width">
             {notice}
             {actions}
@@ -285,12 +289,9 @@ export default function Credentials({
           inline
           key={generator.id}
           user={user}
-          credential={
-            view.value?.items.find((row) => row.id === generator.id) ??
-            generator
-          }
+          credential={generator}
           peer={peer}
-          close={() => setGenerator(null)}
+          close={() => setCredentialId(null)}
           onBusy={onReadBusy}
           readBlocked={view.loading}
         />

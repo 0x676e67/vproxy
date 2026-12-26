@@ -1,4 +1,5 @@
 import type { RunTimeLayoutConfig, RuntimeAntdConfig } from "@umijs/max";
+import { ConfigProvider } from "antd";
 import type { ReactNode } from "react";
 import { ManagementProvider } from "./auth/context";
 import AccountActions from "./components/AccountActions";
@@ -140,6 +141,11 @@ export const layout: RunTimeLayoutConfig = () => {
     ),
     rightContentRender: false,
     menu: { locale: true, collapsedWidth: 64 },
+    menuContentRender: (_, menu) => (
+      <ConfigProvider tooltip={{ trigger: ["hover", "focus"] }}>
+        {menu}
+      </ConfigProvider>
+    ),
     menuItemRender: (item, dom) => (
       <ScopeMenuLink
         path={item.path}

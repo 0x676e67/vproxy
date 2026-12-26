@@ -74,6 +74,14 @@ export default function AlertInbox() {
         <Badge
           count={summary ? summary.unacknowledged_count : "?"}
           overflowCount={99}
+          title={label}
+          styles={{
+            indicator: {
+              backgroundColor: "var(--console-accent)",
+              color: "var(--console-onAccent)",
+              fontVariantNumeric: "tabular-nums",
+            },
+          }}
         >
           <span className="management-header-icon">
             <BellOutlined aria-hidden />

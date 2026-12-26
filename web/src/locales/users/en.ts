@@ -194,7 +194,7 @@ export default {
   "users.secretTitle": "Proxy connection credential",
   "users.secret": "Proxy password",
   "users.secretWarning":
-    "The password and password-bearing links grant proxy access. View them only on a trusted device and do not share them with unauthorized people.",
+    "Keep the password and password-bearing links private.",
   "users.secretClose": "Close",
   "users.conflict": "The policy revision changed. Read the latest status.",
   "users.denied": "Policy access was denied. Read the latest status.",

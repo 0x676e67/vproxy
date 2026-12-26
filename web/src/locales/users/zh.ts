@@ -183,8 +183,7 @@ export default {
     "此凭证将不能再次启用或轮换。历史会保留，不会强制断开已有操作。",
   "users.secretTitle": "代理连接凭证",
   "users.secret": "代理密码",
-  "users.secretWarning":
-    "密码及含密码链接可以访问代理。请仅在可信设备查看，不要分享给未授权的人。",
+  "users.secretWarning": "密码和含密码的链接仅限授权使用。",
   "users.secretClose": "关 闭",
   "users.conflict": "策略版本已变化，请读取最新状态。",
   "users.denied": "策略访问被拒绝，请核对最新状态。",

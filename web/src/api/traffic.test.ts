@@ -6,7 +6,7 @@ import {
   sessionFixture,
 } from "./client.fixtures";
 import { SessionController } from "../auth/session";
-import { formatBytes, readTrafficView } from "./traffic";
+import { formatBytes, readTrafficView, trafficSummary } from "./traffic";
 import {
   NODE,
   SUBJECT,
@@ -41,6 +41,7 @@ describe("accepted-payload traffic contract", () => {
       "/api/v1/proxy/traffic/buckets?scope=node&protocol=https&resolution=minute",
     ]);
     expect(selected.totals.data?.items[0].durable_upload_bytes).toBe("23");
+    expect(trafficSummary(selected.totals.data!.items).total).toBe("23");
     expect(selected.history?.data?.items[0].items[0].protocol).toBe("https");
     const httpOnly = responseClient({ ...wire, items: [http] });
     for (const protocol of ["https", undefined] as const)
@@ -50,8 +51,11 @@ describe("accepted-payload traffic contract", () => {
   });
 
   it("keeps exact live and durable counters and binds diagnostics to a failed checkpoint", async () => {
+    const counters = totals(true);
+    counters.items[1].live_download_bytes = "17";
+    counters.items[1].live_saturated = true;
     const active = responseClient({
-      ...totals(true),
+      ...counters,
       checkpoint_error: true,
       checkpoint_failure_stage: "store",
     });
@@ -63,6 +67,12 @@ describe("accepted-payload traffic contract", () => {
     });
     expect(data?.loss_possible).toBe(true);
     expect(data?.checkpoint_failure_stage).toBe("store");
+    expect(trafficSummary(data!.items)).toMatchObject({
+      upload: "36028797018963976",
+      download: "17",
+      total: "36028797018963993",
+      saturated: true,
+    });
 
     const snapshot = totals();
     const [first, ...rest] = snapshot.items;
@@ -164,6 +174,10 @@ describe("accepted-payload traffic contract", () => {
     );
     expect(formatBytes("16384", "en-US").compact).toBe("16.00 KiB");
     expect(formatBytes("16385", "en-US").compact).toBe("≈ 16.00 KiB");
+    expect(formatBytes("16383", "en-US", true)).toEqual({
+      exact: "≥ 16,383 B",
+      compact: "≥ 15.99 KiB",
+    });
     expect(formatBytes("0", "en-US").compact).toBe("0 B");
     expect(formatBytes(null, "en-US").compact).toBe("—");
   });

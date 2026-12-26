@@ -1,5 +1,5 @@
 export default {
-  "menu.service": "Proxy service",
+  "menu.service": "Local proxy service",
   "service.title": "Proxy service",
   "service.refresh": "Refresh status",
   "service.changed":

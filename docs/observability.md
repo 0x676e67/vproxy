@@ -62,19 +62,28 @@ return saved counters.
 
 ## Alerts and history
 
-The header bell opens the unread list on this management node. Each entry shows
-its source, resource and latest change, with a link to the matching history event.
-Use **Mark all as read** to acknowledge the changes in the displayed inbox, or
-mark an individual entry. Changes arriving afterward remain unread. These review
-acknowledgements are shared on this node, rather than private per-browser flags.
+The bell counts unread changes on this management node, one per alert episode.
+Follow the resource link to investigate, or select the event number to see the
+original change. **Latest state** shows the latest stored state of that episode
+without running a new health check. Opening a link leaves the change unread.
 
-If a request loses its response, review its result in event history before trying
-again. The interface does not silently repeat an uncertain acknowledgement.
+Under **Alerts**, **Current** lists active alerts and **Ended** shows recent
+recoveries and stops in monitoring. Both lists reset when management restarts.
+**Events** retains changes and read receipts across restarts, up to the history
+limit. A stop in monitoring says nothing about recovery.
 
-Open an alert to inspect its origin, resource, timestamps and evidence. Current
-alerts describe current observations; persistent history retains earlier episodes
-and acknowledgements across normal restarts. An acknowledgement records review;
-it does not fix the resource or restart a service.
+For example, a gap in traffic history and possible missing traffic counts can
+persist across a restart. The restart ends monitoring for the two old episodes.
+The next observation can open two new episodes for the same risks. This gives
+four events and two current risks. The events alone do not establish new data
+loss. Open **Traffic** to check the affected node's counters and history.
+
+**Mark as read** records review for all administrators on this node. It leaves
+the alert state unchanged. **Mark all as read** includes older pages up to the
+event sequence captured when you opened or refreshed the inbox. Later changes
+remain unread. If the response is lost, open **Review results** and read the
+original episode. Finishing the review clears only the browser reminder. It
+does not resend the request or mark a later change as read.
 
 Remote collection can fail independently of the remote service. An unreachable
 target has unknown health. With node mTLS configured, add `--observe-target-alerts`

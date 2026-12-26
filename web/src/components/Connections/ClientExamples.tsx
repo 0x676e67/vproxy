@@ -64,11 +64,6 @@ export default function ClientExamples({
                     ? "connections.examplesPasswordHint"
                     : "connections.examplesHint",
                 )}
-                description={
-                  !value.httpsProxy && !value.containsPassword
-                    ? t("connections.unencryptedProxy")
-                    : undefined
-                }
               />
               {value.httpsProxy && (
                 <Typography.Paragraph>
@@ -78,6 +73,7 @@ export default function ClientExamples({
               <Tabs
                 className="full-width"
                 destroyOnHidden
+                onChange={() => setStatus(null)}
                 items={[
                   {
                     key: "curl",
