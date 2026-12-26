@@ -163,7 +163,7 @@ function AccessLog({
           },
           {
             title: t("logs.result"),
-            render: (_, { outcome, status, target_port }) => (
+            render: (_, { outcome, status, target_port, tls_failure }) => (
               <div>
                 <Tag
                   color={
@@ -177,6 +177,7 @@ function AccessLog({
                   {status !== null && `${status} · `}
                   {t(`logs.result.${outcome}`)}
                 </Tag>
+                {tls_failure && <div>{t(`logs.tls.${tls_failure}`)}</div>}
                 {target_port !== null && (
                   <div>
                     {t("logs.targetPort", { port: String(target_port) })}

@@ -44,7 +44,7 @@ use self::{
 };
 use super::{Acceptor, Connector, Context, Handle, Server, drain_connections, drain_permits};
 use crate::server::{
-    activity::{Attempt, Outcome},
+    activity::{Attempt, Outcome, TlsFailure},
     auth::{Authenticated, Service},
 };
 
@@ -257,6 +257,62 @@ where
     }
 }
 
+// Classify only errors observed while accepting TLS. Generic handshake alerts
+// do not identify a certificate or protocol problem.
+// https://www.rfc-editor.org/rfc/rfc8446.html#section-6.2
+fn tls_failure(error: &io::Error) -> Option<TlsFailure> {
+    use io::ErrorKind;
+    use rustls::{AlertDescription as Alert, Error as TlsError};
+
+    match error.kind() {
+        ErrorKind::TimedOut => return Some(TlsFailure::Timeout),
+        ErrorKind::UnexpectedEof
+        | ErrorKind::ConnectionReset
+        | ErrorKind::ConnectionAborted
+        | ErrorKind::BrokenPipe => return Some(TlsFailure::EarlyClose),
+        _ => {}
+    }
+    match error.get_ref()?.downcast_ref::<TlsError>()? {
+        TlsError::AlertReceived(Alert::CloseNotify) => Some(TlsFailure::EarlyClose),
+        TlsError::InvalidCertificate(_)
+        | TlsError::NoCertificatesPresented
+        | TlsError::InvalidCertRevocationList(_)
+        | TlsError::AlertReceived(
+            Alert::NoCertificate
+            | Alert::BadCertificate
+            | Alert::UnsupportedCertificate
+            | Alert::CertificateRevoked
+            | Alert::CertificateExpired
+            | Alert::CertificateUnknown
+            | Alert::UnknownCA
+            | Alert::CertificateUnobtainable
+            | Alert::BadCertificateStatusResponse
+            | Alert::BadCertificateHashValue
+            | Alert::CertificateRequired,
+        ) => Some(TlsFailure::Certificate),
+        TlsError::InvalidMessage(_)
+        | TlsError::InappropriateMessage { .. }
+        | TlsError::InappropriateHandshakeMessage { .. }
+        | TlsError::PeerIncompatible(_)
+        | TlsError::PeerMisbehaved(_)
+        | TlsError::PeerSentOversizedRecord
+        | TlsError::NoApplicationProtocol
+        | TlsError::AlertReceived(
+            Alert::UnexpectedMessage
+            | Alert::RecordOverflow
+            | Alert::IllegalParameter
+            | Alert::DecodeError
+            | Alert::ProtocolVersion
+            | Alert::InsufficientSecurity
+            | Alert::InappropriateFallback
+            | Alert::MissingExtension
+            | Alert::UnsupportedExtension
+            | Alert::NoApplicationProtocol,
+        ) => Some(TlsFailure::Protocol),
+        _ => None,
+    }
+}
+
 impl<A> Acceptor for HttpAcceptor<A>
 where
     A: Accept<TcpStream> + Clone + Send + Sync + 'static,
@@ -275,7 +331,9 @@ where
             stream = acceptor.accept(stream) => match stream {
                 Ok(stream) => stream,
                 Err(error) => {
-                    attempt().record(Outcome::TlsFailed, None);
+                    let mut decision = attempt();
+                    decision.tls_failure = tls_failure(&error);
+                    decision.record(Outcome::TlsFailed, None);
                     tracing::debug!(kind = ?error.kind(), "[HTTP] failed to accept connection");
                     return;
                 }
@@ -993,6 +1051,45 @@ mod security_tests {
     }
 
     #[tokio::test]
+    async fn tls_handshake_distinguishes_alerts_from_transport_failures() {
+        use rustls::AlertDescription;
+
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let config = RustlsConfig::from_pem(
+            cert.cert.pem().into_bytes(),
+            cert.signing_key.serialize_pem().into_bytes(),
+        )
+        .unwrap();
+        let acceptor = RustlsAcceptor::new(config.clone(), Duration::from_secs(1));
+        // A fatal TLS alert record, before any application data.
+        // https://www.rfc-editor.org/rfc/rfc8446.html#section-6
+        let alert = |code: AlertDescription| [21, 3, 3, 0, 2, 2, u8::from(code)];
+        for (input, expected) in [
+            (
+                b"GET / HTTP/1.1\r\n\r\n".as_slice(),
+                Some(TlsFailure::Protocol),
+            ),
+            (
+                &alert(AlertDescription::UnknownCA),
+                Some(TlsFailure::Certificate),
+            ),
+            (&alert(AlertDescription::HandshakeFailure), None),
+            (b"", Some(TlsFailure::EarlyClose)),
+        ] {
+            let (mut peer, stream) = tokio::io::duplex(128);
+            peer.write_all(input).await.unwrap();
+            peer.shutdown().await.unwrap();
+            let error = acceptor.accept(stream).await.err().unwrap();
+            assert_eq!(tls_failure(&error), expected);
+        }
+        let (_idle, stream) = tokio::io::duplex(128);
+        let immediate = RustlsAcceptor::new(config, Duration::ZERO);
+        let error = immediate.accept(stream).await.err().unwrap();
+        assert_eq!(tls_failure(&error), Some(TlsFailure::Timeout));
+        assert_eq!(tls_failure(&io::ErrorKind::InvalidData.into()), None);
+    }
+
+    #[tokio::test]
     async fn consumes_proxy_credentials_without_logging_or_forwarding_them() {
         tokio::time::timeout(Duration::from_secs(10), async {
             // tracing-core 0.1.36's single-dispatch callsite optimization consults
@@ -1098,6 +1195,7 @@ mod security_tests {
                 let output = log.text();
                 assert_eq!(output.matches("proxy access").count(), 1);
                 assert!(output.contains("outcome=\"established\""));
+                assert!(!output.contains("tls_failure="));
                 assert!(!output.contains(&origin_address.to_string()));
                 for secret in [
                     token.as_str(),

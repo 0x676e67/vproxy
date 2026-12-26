@@ -86,6 +86,7 @@ it("traces only the verified row, returns to the filtered snapshot and keeps rea
         target_port: 443,
         status: 502,
         outcome: "upstream_failed",
+        tls_failure: null,
         user_id: user.id,
         credential_id: credential.id,
       },
@@ -98,7 +99,13 @@ it("traces only the verified row, returns to the filtered snapshot and keeps rea
     status: 407,
     outcome: "invalid_credentials" as const,
   };
-  access.items.push(rejected);
+  const tls = {
+    ...rejected,
+    outcome: "tls_failed" as const,
+    status: null,
+    target_port: null,
+  };
+  access.items.push(rejected, { ...tls, tls_failure: "early_close" });
   let reads = 0;
   vi.stubGlobal("fetch", async (url: string) => {
     if (url === "/api/v1/auth/session") return jsonResponse(sessionFixture());
@@ -106,7 +113,7 @@ it("traces only the verified row, returns to the filtered snapshot and keeps rea
       return jsonResponse(audit);
     if (url === "/api/v1/logs/access")
       return jsonResponse({
-        items: [{ ...rejected, source_ip: "192.0.2.2" }],
+        items: [{ ...tls, source_ip: "192.0.2.2" }],
         truncated: false,
       });
     if (url !== "/api/v1/logs/access?source_ip=2001%3Adb8%3A%3A1")
@@ -117,6 +124,7 @@ it("traces only the verified row, returns to the filtered snapshot and keeps rea
   });
   renderLogs();
   await screen.findByText("192.0.2.2");
+  expect(screen.getByText(messages["logs.result.tls_failed"])).toBeTruthy();
   const source = screen.getByLabelText(messages["logs.source"]);
   fireEvent.change(source, { target: { value: "2001:db8::1" } });
   expect(screen.getByText(messages["logs.pending"])).toBeTruthy();
@@ -129,7 +137,8 @@ it("traces only the verified row, returns to the filtered snapshot and keeps rea
   );
   await screen.findByText(messages["logs.accessGap"]);
   expect(screen.queryByText("192.0.2.2")).toBeNull();
-  const [, failed, rejection] = screen.getAllByRole("row");
+  const [, failed, rejection, closed] = screen.getAllByRole("row");
+  expect(closed.textContent).toContain(messages["logs.tls.early_close"]);
   expect(failed.textContent).toContain("502");
   expect(rejection.textContent).toContain("407");
   expect(rejection.textContent).not.toContain(user.id);

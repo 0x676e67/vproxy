@@ -32,6 +32,14 @@ The activity list includes the listener port, protocol, outcome and, when
 available, HTTP status and target port. It omits full destinations, URLs,
 request headers and content. Proxy decisions do not enter management SQLite.
 
+Filter by `outcome=tls_failed` to investigate HTTPS proxy handshakes. The
+`tls_failure` field identifies a TLS protocol or negotiation error (`protocol`),
+a certificate error or alert (`certificate`), a connection that closed during
+the handshake (`early_close`) or a timeout reported by the underlying I/O
+(`timeout`). Logging adds no handshake deadline. Older records, unclassified
+failures and other outcomes return `null`. These categories do not establish
+the peer's intent.
+
 ## Check runtime events and storage
 
 In **Runtime logs**, select a **Level** and a UTC time range, then choose

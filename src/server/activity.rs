@@ -39,6 +39,19 @@ pub(crate) enum Outcome {
     HandshakeFailed,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg_attr(
+    feature = "management",
+    derive(serde::Serialize, serde::Deserialize, utoipa::ToSchema),
+    serde(rename_all = "snake_case")
+)]
+pub(crate) enum TlsFailure {
+    Protocol,
+    Certificate,
+    EarlyClose,
+    Timeout,
+}
+
 /// One proxy decision. Establishment does not imply successful payload delivery.
 #[cfg(feature = "management")]
 #[derive(serde::Serialize, utoipa::ToSchema)]
@@ -59,6 +72,9 @@ pub(crate) struct AccessLogEntry {
     /// HTTP response status, absent for SOCKS5 and failures before a response.
     #[schema(required)]
     pub(crate) status: Option<u16>,
+    /// Observed HTTPS handshake failure category, absent for older or unclassified events.
+    #[schema(required)]
+    pub(crate) tls_failure: Option<TlsFailure>,
 }
 
 /// Decode the non-ANSI tracing MESSAGE of a journal entry already scoped to
@@ -126,6 +142,17 @@ impl AccessLogEntry {
             .map(str::parse::<http::StatusCode>)
             .transpose()
             .ok()?;
+        let tls_failure = if let Some(value) = take("tls_failure=") {
+            // Tracing emits a quoted string. Serde also accepts externally tagged objects.
+            if !matches!((protocol, outcome), (Service::Https, Outcome::TlsFailed))
+                || !value.starts_with('"')
+            {
+                return None;
+            }
+            Some(serde_json::from_str(value).ok()?)
+        } else {
+            None
+        };
         if fields.next().is_some() {
             return None;
         }
@@ -139,6 +166,7 @@ impl AccessLogEntry {
             credential_id,
             target_port,
             status: status.map(|value| value.as_u16()),
+            tls_failure,
         })
     }
 }
@@ -149,6 +177,7 @@ pub(super) struct Attempt {
     listener_port: u16,
     protocol: Service,
     pub(super) target_port: Option<u16>,
+    pub(super) tls_failure: Option<TlsFailure>,
     #[cfg(feature = "management")]
     user_id: Option<UserId>,
     #[cfg(feature = "management")]
@@ -162,6 +191,7 @@ impl Attempt {
             listener_port,
             protocol,
             target_port: None,
+            tls_failure: None,
             #[cfg(feature = "management")]
             user_id: None,
             #[cfg(feature = "management")]
@@ -230,6 +260,12 @@ impl Attempt {
             credential_id,
             target_port = self.target_port,
             status,
+            tls_failure = self.tls_failure.map(|reason| match reason {
+                TlsFailure::Protocol => "protocol",
+                TlsFailure::Certificate => "certificate",
+                TlsFailure::EarlyClose => "early_close",
+                TlsFailure::Timeout => "timeout",
+            }),
             "proxy access"
         );
     }
@@ -246,6 +282,13 @@ fn journal_decoder_isolates_nodes_and_rejects_untrusted_fields() {
     assert!(matches!(entry.protocol, Service::Socks5));
     assert_eq!(entry.target_port, Some(443));
     assert!(entry.status.is_none());
+    let (peer, _) = message.split_once(" protocol=").unwrap();
+    let legacy = format!(r#"{peer} protocol="https" outcome="tls_failed""#);
+    let entry = decode(&legacy, 123, node).unwrap().unwrap();
+    assert!(entry.tls_failure.is_none());
+    let classified = format!(r#"{legacy} tls_failure="early_close""#);
+    let entry = decode(&classified, 123, node).unwrap().unwrap();
+    assert_eq!(entry.tls_failure, Some(TlsFailure::EarlyClose));
     for unrelated in [
         format!("INFO vproxy::manage: {message}"),
         message.replace("vproxy::server::activity", "vproxy::manage"),
@@ -255,6 +298,10 @@ fn journal_decoder_isolates_nodes_and_rejects_untrusted_fields() {
         assert!(decode(&unrelated, 123, node).unwrap().is_none());
     }
     for malformed in [
+        classified.replace("https", "http"),
+        classified.replace("tls_failed", "established"),
+        classified.replace("early_close", "private-value"),
+        format!(r#"{legacy} tls_failure={{"protocol":null}}"#),
         message.replace("established", "unknown"),
         message.replace("2001:db8::1", "invalid-host"),
         message.replace("target_port=443", r#"user_id="AQEBAQEBAQEBAQEBAQEBAQ""#),

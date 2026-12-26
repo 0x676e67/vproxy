@@ -12,6 +12,7 @@ export interface components {
             source_ip: string;
             status: number | null;
             target_port: number | null;
+            tls_failure: components["schemas"]["TlsFailure"] | null;
             user_id: components["schemas"]["Id"] | null;
         };
         AccessLogPage: {
@@ -889,6 +890,7 @@ export interface components {
             expected_revision: components["schemas"]["Revision"];
             state: components["schemas"]["TargetState"];
         };
+        TlsFailure: "protocol" | "certificate" | "early_close" | "timeout";
         TlsIdentityEntry: {
             certificate: components["schemas"]["TlsLeafMetadata"] | null;
             id: components["schemas"]["Id"] | null;
@@ -1153,7 +1155,7 @@ export interface components {
 export const limits = {"default-json-body-bytes":4096,"json-body-timeout-seconds":5,"max-registered-targets":128,"password-change-json-body-bytes":16384,"request-timeout-seconds":10} as const;
 
 export const schemas = {
-  AccessLogEntry: {"properties":{"credential_id":{"oneOf":[{"$ref":"#/$defs/Id"},{"type":"null"}]},"listener_port":{"format":"int32","minimum":0,"type":"integer"},"observed_at_unix_ms":{"$ref":"#/$defs/Counter"},"outcome":{"$ref":"#/$defs/AccessOutcome"},"protocol":{"$ref":"#/$defs/AccessProtocol"},"source_ip":{"type":"string"},"status":{"format":"int32","minimum":0,"type":["integer","null"]},"target_port":{"format":"int32","minimum":0,"type":["integer","null"]},"user_id":{"oneOf":[{"$ref":"#/$defs/Id"},{"type":"null"}]}},"required":["observed_at_unix_ms","source_ip","listener_port","protocol","outcome","user_id","credential_id","target_port","status"],"type":"object"},
+  AccessLogEntry: {"properties":{"credential_id":{"oneOf":[{"$ref":"#/$defs/Id"},{"type":"null"}]},"listener_port":{"format":"int32","minimum":0,"type":"integer"},"observed_at_unix_ms":{"$ref":"#/$defs/Counter"},"outcome":{"$ref":"#/$defs/AccessOutcome"},"protocol":{"$ref":"#/$defs/AccessProtocol"},"source_ip":{"type":"string"},"status":{"format":"int32","minimum":0,"type":["integer","null"]},"target_port":{"format":"int32","minimum":0,"type":["integer","null"]},"tls_failure":{"oneOf":[{"$ref":"#/$defs/TlsFailure"},{"type":"null"}]},"user_id":{"oneOf":[{"$ref":"#/$defs/Id"},{"type":"null"}]}},"required":["observed_at_unix_ms","source_ip","listener_port","protocol","outcome","user_id","credential_id","target_port","status","tls_failure"],"type":"object"},
   AccessLogPage: {"properties":{"items":{"items":{"$ref":"#/$defs/AccessLogEntry"},"type":"array"},"truncated":{"type":"boolean"}},"required":["items","truncated"],"type":"object"},
   AccessOutcome: {"enum":["authentication_required","invalid_credentials","denied","unavailable","invalid_request","upstream_failed","established","tls_failed","handshake_failed"],"type":"string"},
   AccessProtocol: {"enum":["http","https","socks5","masque"],"type":"string"},
@@ -1301,6 +1303,7 @@ export const schemas = {
   TargetServerIp: {"anyOf":[{"format":"ipv4","type":"string"},{"format":"ipv6","type":"string"},{"type":"null"}]},
   TargetState: {"enum":["active","paused","retired"],"type":"string"},
   TargetStateInput: {"additionalProperties":false,"properties":{"expected_revision":{"$ref":"#/$defs/Revision"},"state":{"$ref":"#/$defs/TargetState"}},"required":["expected_revision","state"],"type":"object"},
+  TlsFailure: {"enum":["protocol","certificate","early_close","timeout"],"type":"string"},
   TlsIdentityEntry: {"additionalProperties":false,"properties":{"certificate":{"oneOf":[{"$ref":"#/$defs/TlsLeafMetadata"},{"type":"null"}]},"id":{"oneOf":[{"$ref":"#/$defs/Id"},{"type":"null"}]},"protocol":{"oneOf":[{"enum":["http","https","socks5","masque","auto"],"type":"string"},{"type":"null"}]},"role":{"enum":["management","node","proxy"],"type":"string"},"source":{"enum":["manual","acme"],"type":"string"},"state":{"enum":["disabled","pending","unavailable","loaded"],"type":"string"},"valid_now":{"type":["boolean","null"]}},"required":["role","source","id","protocol","state","certificate","valid_now"],"type":"object"},
   TlsIdentityStatus: {"additionalProperties":false,"properties":{"entries":{"items":{"$ref":"#/$defs/TlsIdentityEntry"},"maxItems":18,"minItems":2,"type":"array"},"node_id":{"$ref":"#/$defs/Id"},"observed_at_unix_s":{"oneOf":[{"$ref":"#/$defs/TlsUnixSeconds"},{"type":"null"}]}},"required":["node_id","observed_at_unix_s","entries"],"type":"object"},
   TlsLeafMetadata: {"additionalProperties":false,"properties":{"not_after_unix_s":{"$ref":"#/$defs/TlsUnixSeconds"},"not_before_unix_s":{"$ref":"#/$defs/TlsUnixSeconds"},"sha256":{"pattern":"^[0-9a-f]{64}$","type":"string"}},"required":["sha256","not_before_unix_s","not_after_unix_s"],"type":"object"},
@@ -1377,6 +1380,7 @@ export const enums = {
   ResourceState: schemas.ResourceState.enum,
   RuntimeLogLevel: schemas.RuntimeLogLevel.enum,
   TargetState: schemas.TargetState.enum,
+  TlsFailure: schemas.TlsFailure.enum,
   TrafficProtocol: schemas.TrafficProtocol.enum,
   TrafficResolution: schemas.TrafficResolution.enum,
   WebhookOutcome: schemas.WebhookOutcome.enum,
