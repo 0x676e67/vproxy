@@ -14,8 +14,29 @@ import type { ReadResult } from "../../api/contract";
 import { ManagementProvider } from "../../auth/context";
 import messages from "../../locales/en-US";
 import LogsPage from "./index";
+import * as LogTools from "./LogTools";
 
 vi.mock("@umijs/max", () => import("../../test/umi"));
+
+const exportButton = () =>
+  screen.getByRole("button", { name: messages["logs.export"] });
+
+async function exportedJson() {
+  const download = vi
+    .spyOn(LogTools, "downloadLog")
+    .mockImplementation(() => {});
+  fireEvent.click(exportButton());
+  const dialog = within(await screen.findByRole("dialog"));
+  expect(dialog.getByText(messages["logs.privacy"])).toBeTruthy();
+  fireEvent.click(
+    dialog.getByRole("button", { name: messages["logs.export"] }),
+  );
+  expect(download).toHaveBeenCalledOnce();
+  const [log, contents] = download.mock.calls[0];
+  const data = JSON.parse(contents);
+  expect(log).toBe(data.log);
+  return data;
+}
 
 function renderLogs() {
   render(
@@ -31,6 +52,26 @@ function renderLogs() {
     </MemoryRouter>,
   );
 }
+
+const audit: ReadResult<"/logs/audit"> = {
+  truncated: false,
+  items: [
+    {
+      action: "create_credential",
+      source: "administrator",
+      actor_id: sessionFixture().administrator.id,
+      actor_revision: null,
+      resource_id: credential.id,
+      target_node_id: null,
+      source_ip: null,
+      source_administrator_id: null,
+      revision: "7",
+      sequence: "7",
+      observed_at_unix_ms: null,
+      service_outcome: null,
+    },
+  ],
+};
 
 it("traces only the verified row, returns to the filtered snapshot and keeps read failures distinct from empty logs", async () => {
   vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
@@ -58,34 +99,10 @@ it("traces only the verified row, returns to the filtered snapshot and keeps rea
     outcome: "invalid_credentials" as const,
   };
   access.items.push(rejected);
-  const audit: ReadResult<"/logs/audit"> = {
-    truncated: false,
-    items: [
-      {
-        action: "create_credential",
-        source: "administrator",
-        actor_id: sessionFixture().administrator.id,
-        actor_revision: null,
-        resource_id: credential.id,
-        target_node_id: null,
-        source_ip: null,
-        source_administrator_id: null,
-        revision: "7",
-        sequence: "7",
-        observed_at_unix_ms: null,
-        service_outcome: null,
-      },
-    ],
-  };
   let reads = 0;
   vi.stubGlobal("fetch", async (url: string) => {
     if (url === "/api/v1/auth/session") return jsonResponse(sessionFixture());
-    if (url === "/api/v1/logs/audit")
-      return jsonResponse({ items: [], truncated: false });
-    if (
-      url === `/api/v1/logs/audit?resource_id=${credential.id}` ||
-      url === "/api/v1/logs/audit?policy_revision=7"
-    )
+    if (url === `/api/v1/logs/audit?resource_id=${credential.id}`)
       return jsonResponse(audit);
     if (url === "/api/v1/logs/access")
       return jsonResponse({
@@ -103,7 +120,10 @@ it("traces only the verified row, returns to the filtered snapshot and keeps rea
   const source = screen.getByLabelText(messages["logs.source"]);
   fireEvent.change(source, { target: { value: "2001:db8::1" } });
   expect(screen.getByText(messages["logs.pending"])).toBeTruthy();
-  expect(screen.getByRole("checkbox").hasAttribute("disabled")).toBe(true);
+  const exportJson = exportButton();
+  const automatic = screen.getByRole("checkbox");
+  expect(exportJson.hasAttribute("disabled")).toBe(true);
+  expect(automatic.hasAttribute("disabled")).toBe(true);
   fireEvent.click(
     screen.getByRole("button", { name: messages["logs.search"] }),
   );
@@ -114,6 +134,11 @@ it("traces only the verified row, returns to the filtered snapshot and keeps rea
   expect(rejection.textContent).toContain("407");
   expect(rejection.textContent).not.toContain(user.id);
   expect(within(rejection).queryByRole("button")).toBeNull();
+  expect(await exportedJson()).toMatchObject({
+    log: "access",
+    query: { source_ip: "2001:db8::1" },
+    ...access,
+  });
   const trace = within(failed).getByRole("button");
   fireEvent.click(trace);
   await screen.findByText(messages["logs.action.create_credential"]);
@@ -122,18 +147,35 @@ it("traces only the verified row, returns to the filtered snapshot and keeps rea
   expect(document.activeElement).toBe(trace);
   expect(screen.getByDisplayValue("2001:db8::1")).toBe(source);
   expect(screen.queryByText("192.0.2.2")).toBeNull();
-  fireEvent.click(screen.getByRole("checkbox"));
+  fireEvent.click(automatic);
   await act(() => vi.advanceTimersByTimeAsync(30_000));
   expect(reads).toBe(1);
-  fireEvent.click(
-    screen.getByRole("button", { name: messages["logs.refresh"] }),
-  );
+  const refresh = screen.getByRole("button", {
+    name: messages["logs.refresh"],
+  });
+  fireEvent.click(refresh);
   await screen.findByText(messages["api.network"]);
   expect(screen.getByText(messages["logs.previous"])).toBeTruthy();
+  expect(exportJson.hasAttribute("disabled")).toBe(true);
   expect(screen.queryByText(messages["logs.noAccess"])).toBeNull();
-  fireEvent.click(
-    screen.getByRole("button", { name: messages["logs.refresh"] }),
-  );
+  fireEvent.click(refresh);
+  await screen.findByText(messages["logs.noAccess"]);
+});
+
+it("exports just the selected audit source and invalidates the download while editing", async () => {
+  vi.stubGlobal("fetch", async (url: string) => {
+    if (url === "/api/v1/auth/session") return jsonResponse(sessionFixture());
+    if (url === "/api/v1/logs/audit?policy_revision=7")
+      return jsonResponse({
+        ...audit,
+        items: [
+          ...audit.items,
+          { ...audit.items[0], actor_id: null, source: "local_operator" },
+        ],
+      });
+    return jsonResponse({ items: [], truncated: false });
+  });
+  renderLogs();
   await screen.findByText(messages["logs.noAccess"]);
   const [activityTab, auditTab] = screen.getAllByRole("tab");
   fireEvent.focus(activityTab);
@@ -145,10 +187,24 @@ it("traces only the verified row, returns to the filtered snapshot and keeps rea
   fireEvent.click(
     screen.getByRole("button", { name: messages["logs.search"] }),
   );
-  await screen.findByText(messages["logs.action.create_credential"]);
+  await screen.findByText(messages["logs.source.local_operator"]);
+  fireEvent.mouseDown(screen.getByLabelText(messages["logs.origin"]));
+  fireEvent.click(
+    await screen.findByText(messages["logs.source.administrator"], {
+      selector: ".ant-select-item-option-content",
+    }),
+  );
+  expect(await exportedJson()).toMatchObject({
+    log: "audit",
+    query: { policy_revision: "7" },
+    source_filter: "administrator",
+    items: [audit.items[0]],
+  });
+  fireEvent.change(revision, { target: { value: "8" } });
+  expect(exportButton().hasAttribute("disabled")).toBe(true);
   fireEvent.click(screen.getByRole("button", { name: messages["logs.reset"] }));
   await screen.findByText(messages["logs.noAudit"]);
-  expect(screen.queryByDisplayValue("7")).toBeNull();
+  expect(screen.queryByDisplayValue("8")).toBeNull();
 });
 
 it("queries journal time and outcome, polling a rolling window only while it is usable", async () => {
@@ -218,4 +274,63 @@ it("queries journal time and outcome, polling a rolling window only while it is 
   await screen.findByText(messages["logs.unavailable"]);
   fireEvent.click(screen.getByRole("tab", { name: messages["logs.audit"] }));
   await screen.findByText(messages["logs.noAudit"]);
+});
+
+it("exports the loaded runtime window without rereading it and checks storage only on demand", async () => {
+  vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"] });
+  const runtime: ReadResult<"/logs/runtime"> = {
+    items: [
+      {
+        observed_at_unix_ms: String(Date.now()),
+        component: "traffic",
+        level: "warn",
+        message: "traffic clock unavailable or discontinuous",
+      },
+    ],
+    truncated: true,
+  };
+  const urls: string[] = [];
+  vi.stubGlobal("fetch", async (url: string) => {
+    if (url === "/api/v1/auth/session") return jsonResponse(sessionFixture());
+    urls.push(url);
+    if (url === "/api/v1/logs/storage")
+      return jsonResponse({
+        used_bytes: null,
+        oldest_at_unix_ms: "1767225600123",
+        newest_at_unix_ms: null,
+      });
+    if (url.includes("level=warn")) return jsonResponse(runtime);
+    return jsonResponse({ items: [], truncated: false });
+  });
+  renderLogs();
+  await screen.findByText(messages["logs.noAccess"]);
+  fireEvent.click(screen.getByRole("tab", { name: messages["logs.runtime"] }));
+  await screen.findByText(messages["logs.noRuntime"]);
+  const panel = within(screen.getByRole("tabpanel"));
+  fireEvent.mouseDown(
+    panel.getByLabelText(messages["logs.level"], { selector: "input" }),
+  );
+  fireEvent.click(await screen.findByText(messages["logs.level.warn"]));
+  fireEvent.mouseDown(panel.getByLabelText(messages["logs.period"]));
+  fireEvent.click(
+    await screen.findByText(messages["logs.minutes"].replace("{minutes}", "5")),
+  );
+  const since = String(Date.now() - 300_000);
+  fireEvent.click(panel.getByRole("button", { name: messages["logs.search"] }));
+  await screen.findByText(runtime.items[0].message);
+  await act(() => vi.advanceTimersByTimeAsync(2_000));
+  expect(await exportedJson()).toMatchObject({
+    log: "runtime",
+    scope: "loaded_results",
+    query: { level: "warn", since_unix_ms: since },
+    ...runtime,
+  });
+  expect(urls).toHaveLength(3);
+  fireEvent.click(
+    screen.getByRole("button", { name: messages["logs.storage"] }),
+  );
+  await screen.findByText(messages["logs.sharedStorage"]);
+  expect(screen.getByText("2026-01-01 00:00:00.123")).toBeTruthy();
+  await act(() => vi.advanceTimersByTimeAsync(30_000));
+  expect(urls.slice(3)).toEqual(["/api/v1/logs/storage"]);
 });

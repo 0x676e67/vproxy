@@ -551,6 +551,14 @@ export class ManagementClient {
     return this.get("/logs/audit", signal, { query });
   }
 
+  runtimeLog(query: Query<"/logs/runtime">, signal: AbortSignal) {
+    return this.get("/logs/runtime", signal, { query });
+  }
+
+  logStorage(signal: AbortSignal) {
+    return this.get("/logs/storage", signal);
+  }
+
   async alerts(options: AlertOptions, signal: AbortSignal) {
     return alertPage(
       await this.get("/alerts", signal, { query: options }),

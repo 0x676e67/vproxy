@@ -408,6 +408,11 @@ export interface components {
         };
         ListenerBind: string;
         ListenerProtocol: "http" | "https" | "socks5" | "masque" | "auto";
+        LogStorage: {
+            newest_at_unix_ms: components["schemas"]["Counter"] | null;
+            oldest_at_unix_ms: components["schemas"]["Counter"] | null;
+            used_bytes: components["schemas"]["Counter"] | null;
+        };
         LoginInput: {
             password: string;
             username: string;
@@ -829,6 +834,17 @@ export interface components {
             action: "set_route_permission";
             permission: components["schemas"]["RoutePermission"];
         };
+        RuntimeLogEntry: {
+            component: string;
+            level: components["schemas"]["RuntimeLogLevel"];
+            message: string;
+            observed_at_unix_ms: components["schemas"]["Counter"];
+        };
+        RuntimeLogLevel: "info" | "warn" | "error";
+        RuntimeLogPage: {
+            items: components["schemas"]["RuntimeLogEntry"][];
+            truncated: boolean;
+        };
         Sequence: string;
         SessionView: {
             administrator: components["schemas"]["AdministratorView"];
@@ -1070,6 +1086,11 @@ export interface components {
             resource_id?: components["schemas"]["Id"];
             policy_revision?: components["schemas"]["Revision"];
         };
+        runtime_log_query: {
+            level?: components["schemas"]["RuntimeLogLevel"];
+            since_unix_ms?: components["schemas"]["Counter"];
+            until_unix_ms?: components["schemas"]["Counter"];
+        };
         list_addresses_query: {
             after?: components["schemas"]["Id"];
             limit?: number;
@@ -1199,6 +1220,7 @@ export const schemas = {
   Input_ProxyEdit: {"additionalProperties":false,"properties":{"change":{"$ref":"#/$defs/ProxyEdit"},"expected_epoch":{"$ref":"#/$defs/Revision"},"expected_node_id":{"$ref":"#/$defs/Id"},"expected_revision":{"$ref":"#/$defs/Revision"}},"required":["expected_node_id","expected_epoch","expected_revision","change"],"type":"object"},
   ListenerBind: {"type":"string"},
   ListenerProtocol: {"enum":["http","https","socks5","masque","auto"],"type":"string"},
+  LogStorage: {"properties":{"newest_at_unix_ms":{"oneOf":[{"$ref":"#/$defs/Counter"},{"type":"null"}]},"oldest_at_unix_ms":{"oneOf":[{"$ref":"#/$defs/Counter"},{"type":"null"}]},"used_bytes":{"oneOf":[{"$ref":"#/$defs/Counter"},{"type":"null"}]}},"required":["used_bytes","oldest_at_unix_ms","newest_at_unix_ms"],"type":"object"},
   LoginInput: {"additionalProperties":false,"properties":{"password":{"maxLength":1024,"pattern":"^[^\\u0000-\\u001f\\u007f-\\u009f]*$","type":"string","writeOnly":true,"x-vproxy-sensitive":true,"x-vproxy-utf8-max-bytes":1024},"username":{"maxLength":64,"minLength":1,"pattern":"^[A-Za-z0-9._-]+$","type":"string"}},"required":["username","password"],"type":"object"},
   Name: {"maxLength":128,"minLength":1,"not":{"pattern":"^[^\\S\\uFEFF]|[^\\S\\uFEFF]$"},"pattern":"^[^\\u0000-\\u001f\\u007f-\\u009f]+$","type":"string","x-vproxy-utf8-max-bytes":128},
   NodeAlertCoverage: {"additionalProperties":false,"properties":{"local_egress":{"type":"boolean"},"local_management_https":{"type":"boolean"},"local_node_tls":{"type":"boolean"},"local_proxy_expected":{"type":"boolean"},"local_proxy_tls":{"type":"boolean"},"local_traffic":{"type":"boolean"}},"required":["local_egress","local_traffic","local_proxy_expected","local_management_https","local_node_tls","local_proxy_tls"],"type":"object"},
@@ -1265,6 +1287,9 @@ export const schemas = {
   RoutingEntity: {"oneOf":[{"additionalProperties":false,"properties":{"data":{"$ref":"#/$defs/Prefix"},"kind":{"enum":["prefix"],"type":"string"}},"required":["data","kind"],"type":"object"},{"additionalProperties":false,"properties":{"data":{"$ref":"#/$defs/Address"},"kind":{"enum":["address"],"type":"string"}},"required":["data","kind"],"type":"object"},{"additionalProperties":false,"properties":{"data":{"$ref":"#/$defs/Pool"},"kind":{"enum":["pool"],"type":"string"}},"required":["data","kind"],"type":"object"},{"additionalProperties":false,"properties":{"data":{"$ref":"#/$defs/RoutePermission"},"kind":{"enum":["permission"],"type":"string"}},"required":["data","kind"],"type":"object"}]},
   RoutingIpAddress: {"anyOf":[{"format":"ipv4","type":"string"},{"format":"ipv6","type":"string"}]},
   RoutingMutation: {"oneOf":[{"additionalProperties":false,"properties":{"action":{"enum":["create_prefix"],"type":"string"},"cidr":{"$ref":"#/$defs/RoutingCidr"},"name":{"$ref":"#/$defs/Name"}},"required":["name","cidr","action"],"type":"object"},{"additionalProperties":false,"properties":{"action":{"enum":["retire_prefix"],"type":"string"},"id":{"$ref":"#/$defs/Id"}},"required":["id","action"],"type":"object"},{"additionalProperties":false,"properties":{"action":{"enum":["create_address"],"type":"string"},"ip":{"$ref":"#/$defs/RoutingIpAddress"},"name":{"$ref":"#/$defs/Name"},"prefix_id":{"oneOf":[{"$ref":"#/$defs/Id"},{"type":"null"}]}},"required":["name","ip","action"],"type":"object"},{"additionalProperties":false,"properties":{"action":{"enum":["set_address_state"],"type":"string"},"id":{"$ref":"#/$defs/Id"},"state":{"$ref":"#/$defs/ResourceState"}},"required":["id","state","action"],"type":"object"},{"additionalProperties":false,"properties":{"action":{"enum":["create_pool"],"type":"string"},"family":{"$ref":"#/$defs/AddressFamily"},"name":{"$ref":"#/$defs/Name"}},"required":["name","family","action"],"type":"object"},{"additionalProperties":false,"properties":{"action":{"enum":["set_pool_state"],"type":"string"},"id":{"$ref":"#/$defs/Id"},"state":{"$ref":"#/$defs/ResourceState"}},"required":["id","state","action"],"type":"object"},{"additionalProperties":false,"properties":{"action":{"enum":["add_pool_member"],"type":"string"},"address_id":{"$ref":"#/$defs/Id"},"pool_id":{"$ref":"#/$defs/Id"}},"required":["pool_id","address_id","action"],"type":"object"},{"additionalProperties":false,"properties":{"action":{"enum":["remove_pool_member"],"type":"string"},"address_id":{"$ref":"#/$defs/Id"},"pool_id":{"$ref":"#/$defs/Id"}},"required":["pool_id","address_id","action"],"type":"object"},{"additionalProperties":false,"properties":{"action":{"enum":["set_route_permission"],"type":"string"},"permission":{"$ref":"#/$defs/RoutePermission"}},"required":["permission","action"],"type":"object"}]},
+  RuntimeLogEntry: {"properties":{"component":{"type":"string"},"level":{"$ref":"#/$defs/RuntimeLogLevel"},"message":{"type":"string"},"observed_at_unix_ms":{"$ref":"#/$defs/Counter"}},"required":["observed_at_unix_ms","level","component","message"],"type":"object"},
+  RuntimeLogLevel: {"enum":["info","warn","error"],"type":"string"},
+  RuntimeLogPage: {"properties":{"items":{"items":{"$ref":"#/$defs/RuntimeLogEntry"},"type":"array"},"truncated":{"type":"boolean"}},"required":["items","truncated"],"type":"object"},
   Sequence: {"maxLength":19,"pattern":"^(0|[1-9][0-9]{0,18})$","type":"string","x-vproxy-maximum-decimal":"9223372036854775807"},
   SessionView: {"additionalProperties":false,"properties":{"administrator":{"$ref":"#/$defs/AdministratorView"},"csrf_token":{"maxLength":43,"minLength":43,"pattern":"^[A-Za-z0-9_-]{43}$","readOnly":true,"type":"string","x-vproxy-sensitive":true},"expires_at":{"format":"int64","maximum":9007199254740991,"minimum":0,"type":"integer"}},"required":["administrator","csrf_token","expires_at"],"type":"object"},
   Target: {"additionalProperties":false,"properties":{"name":{"$ref":"#/$defs/Name"},"node_id":{"$ref":"#/$defs/Id"},"observed":{"oneOf":[{"$ref":"#/$defs/TargetPosition"},{"type":"null"}]},"origin":{"$ref":"#/$defs/TargetOrigin"},"revision":{"$ref":"#/$defs/Revision"},"rollback_detected":{"type":"boolean"},"server_ip":{"$ref":"#/$defs/TargetServerIp"},"state":{"$ref":"#/$defs/TargetState"}},"required":["node_id","name","origin","server_ip","state","revision","observed","rollback_detected"],"type":"object"},
@@ -1310,6 +1335,7 @@ export const schemas = {
   list_alerts_query: {"type":"object","additionalProperties":false,"properties":{"state":{"default":"active","enum":["active","recent"],"type":"string"},"after":{"$ref":"#/$defs/AlertCursor"},"limit":{"default":10,"maximum":16,"minimum":1,"type":"integer"}},"required":[]},
   access_log_query: {"type":"object","additionalProperties":false,"properties":{"source_ip":{"type":"string"},"outcome":{"$ref":"#/$defs/AccessOutcome"},"since_unix_ms":{"$ref":"#/$defs/Counter"},"until_unix_ms":{"$ref":"#/$defs/Counter"}},"required":[]},
   audit_log_query: {"type":"object","additionalProperties":false,"properties":{"resource_id":{"$ref":"#/$defs/Id"},"policy_revision":{"$ref":"#/$defs/Revision"}},"required":[]},
+  runtime_log_query: {"type":"object","additionalProperties":false,"properties":{"level":{"$ref":"#/$defs/RuntimeLogLevel"},"since_unix_ms":{"$ref":"#/$defs/Counter"},"until_unix_ms":{"$ref":"#/$defs/Counter"}},"required":[]},
   list_addresses_query: {"type":"object","additionalProperties":false,"properties":{"after":{"$ref":"#/$defs/Id"},"limit":{"default":25,"maximum":50,"minimum":1,"type":"integer"}},"required":[]},
   list_credentials_query: {"type":"object","additionalProperties":false,"properties":{"after":{"$ref":"#/$defs/Id"},"limit":{"default":25,"maximum":50,"minimum":1,"type":"integer"},"user_id":{"$ref":"#/$defs/Id"}},"required":[]},
   get_health_query: {"type":"object","additionalProperties":false,"properties":{"after":{"$ref":"#/$defs/Id"},"limit":{"default":10,"maximum":16,"minimum":1,"type":"integer"}},"required":[]},
@@ -1349,6 +1375,7 @@ export const enums = {
   ProxyServiceOutcome: schemas.ProxyServiceOutcome.enum,
   RemoteTrafficState: schemas.RemoteTrafficState.enum,
   ResourceState: schemas.ResourceState.enum,
+  RuntimeLogLevel: schemas.RuntimeLogLevel.enum,
   TargetState: schemas.TargetState.enum,
   TrafficProtocol: schemas.TrafficProtocol.enum,
   TrafficResolution: schemas.TrafficResolution.enum,
@@ -1361,6 +1388,7 @@ export const queries = {
   "/alerts": schemas.list_alerts_query.properties,
   "/logs/access": schemas.access_log_query.properties,
   "/logs/audit": schemas.audit_log_query.properties,
+  "/logs/runtime": schemas.runtime_log_query.properties,
   "/operations-alerts": schemas.list_alerts_query.properties,
   "/proxy/addresses": schemas.list_addresses_query.properties,
   "/proxy/credentials": schemas.list_credentials_query.properties,
@@ -1399,6 +1427,8 @@ export const reads = {
   "/auth/session": {"method":"GET","status":200,"params":{},"response":"SessionView","query":null},
   "/logs/access": {"method":"GET","status":200,"params":{},"response":"AccessLogPage","maxBytes":65536,"query":"access_log_query"},
   "/logs/audit": {"method":"GET","status":200,"params":{},"response":"AuditLogPage","maxBytes":65536,"query":"audit_log_query"},
+  "/logs/runtime": {"method":"GET","status":200,"params":{},"response":"RuntimeLogPage","maxBytes":65536,"query":"runtime_log_query"},
+  "/logs/storage": {"method":"GET","status":200,"params":{},"response":"LogStorage","query":null},
   "/node": {"method":"GET","status":200,"params":{},"response":"NodeView","query":null},
   "/notifications/webhook": {"method":"GET","status":200,"params":{},"response":"WebhookStatus","maxBytes":32768,"query":null},
   "/operations-alerts": {"method":"GET","status":200,"params":{},"response":"NodeAlertPage","maxBytes":32768,"query":"list_alerts_query"},

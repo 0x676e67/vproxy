@@ -46,6 +46,8 @@ fn definition() -> OpenApiRouter<Arc<AppState>> {
         .merge(alerts::definition())
         .merge(notifications::definition())
         .routes(routes!(logs::access_log))
+        .routes(routes!(logs::runtime::runtime_log))
+        .routes(routes!(logs::storage::log_storage))
         .routes(routes!(logs::audit_log))
         .routes(routes!(traffic::traffic_totals))
         .routes(routes!(traffic::traffic_buckets))
@@ -198,6 +200,18 @@ pub(super) fn run(args: Args) -> io::Result<()> {
             .finish(),
     )
     .map_err(|_| io::Error::other("cannot initialize management logging"))?;
+    tracing::info!("management service starting");
+    let result = run_service(args);
+    match &result {
+        Ok(()) => tracing::info!("management service stopped"),
+        Err(error) => {
+            tracing::error!(kind = ?error.kind(), "management service exited with an error")
+        }
+    }
+    result
+}
+
+fn run_service(args: Args) -> io::Result<()> {
     let origin = PublicOrigin::parse(&args.public_origin)?;
     let directory = super::directory(args.data_dir)?;
     // Recovery state is an offline startup gate, not a post-initialization
@@ -1885,6 +1899,8 @@ mod tests {
         for path in [
             "/api/v1/node",
             "/api/v1/logs/access",
+            "/api/v1/logs/runtime",
+            "/api/v1/logs/storage",
             "/api/v1/logs/audit",
             "/api/v1/proxy/addresses",
             "/api/v1/targets/AAAAAAAAAAAAAAAAAAAAAA/proxy/runtime",

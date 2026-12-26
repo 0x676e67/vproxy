@@ -4,6 +4,32 @@ export default {
   "menu.logs": "Logs & audit",
   "logs.access": "Proxy activity",
   "logs.audit": "Audit log",
+  "logs.runtime": "Runtime logs",
+  "logs.level": "Level",
+  "logs.allLevels": "All levels",
+  "logs.level.info": "Info",
+  "logs.level.warn": "Warning",
+  "logs.level.error": "Error",
+  "logs.component": "Component",
+  "logs.message": "Message",
+  "logs.storage": "Log storage",
+  "logs.used": "Dedicated journal disk usage",
+  "logs.sharedStorage": "Shared journal or unknown usage",
+  "logs.oldest": "Oldest visible service record (UTC)",
+  "logs.newest": "Newest visible service record (UTC)",
+  "logs.retention":
+    "The system manages retention and space limits through journald. Audit records are stored separately.",
+  "logs.close": "Close",
+  "logs.export": "Export JSON",
+  "logs.exportTitle":
+    "Export {count, plural, one {# loaded record} other {# loaded records}}?",
+  "logs.privacy":
+    "Only the current filtered results will be exported. Keep the file private. It may contain IP addresses, identifiers or runtime details.",
+  "logs.exportGap":
+    "Results are incomplete. The file will only include loaded records.",
+  "logs.exportFailed":
+    "Could not start the download. Check your browser’s download settings.",
+  "logs.cancel": "Cancel",
   "logs.refresh": "Refresh",
   "logs.auto": "Refresh every {seconds} s",
   "logs.loading": "Loading local records…",
@@ -14,11 +40,16 @@ export default {
     "Local journald · {count, plural, one {# record} other {# records}} returned, most recently received first.",
   "logs.sharedIp": "Multiple people can share a source IP.",
   "logs.accessGap":
-    "Results are incomplete. Narrow the search or move the end time back to see older activity.",
+    "Results are incomplete. Narrow the search or move the end time back to see older records.",
   "logs.noAccess": "No matching proxy activity in the retained local journal",
+  "logs.noRuntime": "No matching runtime logs in the retained local journal",
+  "logs.runtimeScope":
+    "Local journald · {count, plural, one {# recognized service event} other {# recognized service events}}, newest first.",
   "logs.unavailable":
-    "Local proxy activity is unavailable. This view requires Linux with journald and permission for the service to read it.",
+    "Cannot read the local journal. Check that journald is available on Linux and the service can read it.",
   "logs.invalidQuery": "Check the source IP and time range, then search again.",
+  "logs.invalidRuntimeQuery":
+    "Check the log level and time range, then search again.",
   "logs.invalidRange": "The end time must be later than the start time.",
   "logs.pending": "Select Search to apply the new filters.",
   "logs.noMatch": "No matches in the returned records",

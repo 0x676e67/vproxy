@@ -1,4 +1,4 @@
-# Proxy activity and audit logs
+# Proxy activity, runtime logs and audit logs
 
 Open **Logs & audit** on the node you want to inspect. In **Proxy activity**,
 choose **View credential history** on a row with a verified credential ID.
@@ -32,6 +32,22 @@ The activity list includes the listener port, protocol, outcome and, when
 available, HTTP status and target port. It omits full destinations, URLs,
 request headers and content. Proxy decisions do not enter management SQLite.
 
+## Check runtime events and storage
+
+In **Runtime logs**, select a **Level** and a UTC time range, then choose
+**Search**. A warning search finds warnings only. Check **Error** separately.
+The list shows recognized service events such as a listener starting, a
+delayed traffic checkpoint or a notification failure. Each row gives the
+time, level, component and a fixed summary. The page omits raw messages,
+dynamic fields, proxy decisions and unrecognized diagnostics.
+
+Choose **Log storage** to check the oldest and newest journal records visible
+for this service. These times cover the service across runs, regardless of
+the current filters. There can be gaps between them. Disk usage covers the
+active and archived files in a [dedicated journal](#give-a-system-service-a-dedicated-journal).
+Vproxy leaves usage unknown on a shared journal or when it cannot verify the
+directory. The host controls retention. The SQLite audit has separate limits.
+
 ## Interpret an audit entry
 
 The audit reads retained SQLite records on this node. Policy and endpoint
@@ -62,39 +78,54 @@ Older rows can expire independently. The audit omits passwords, submitted
 login names, tokens, cookies and configuration contents. Treat IPs, identifiers
 and backups as private operational data.
 
+## Export search results
+
+Apply the filters in the desired tab, choose **Export JSON** and check the
+record count before confirming. The browser saves the loaded results across
+all table pages, including any audit source filter. It does not fetch more
+history. The file includes the log type, export time, applied query, rows and
+`truncated` flag. If results are incomplete, narrow the search before
+exporting. Keep downloads private and review IP addresses, identifiers and
+operational details before sharing.
+
 ## Query from the management API
 
-Use a local administrator session on the management HTTPS listener. Both
-reads return `{items, truncated}` with `Cache-Control: no-store`. Missing or
-expired sessions and automation credentials receive HTTP 403. Neither route
-accepts a remote node selector. Export the types with `vproxy manage api-spec`.
+Use a local administrator session on the management HTTPS listener. All four
+reads use `Cache-Control: no-store`. Missing or expired sessions and automation
+credentials receive HTTP 403. No route accepts a remote node selector. The
+three searches return `{items, truncated}`. Export the types with
+`vproxy manage api-spec`.
 
 | Request | Result |
 | --- | --- |
 | `GET /api/v1/logs/access` | Search retained decisions for this service and node. |
 | `GET /api/v1/logs/access?source_ip=192.0.2.5&outcome=invalid_credentials&since_unix_ms=1767225600000&until_unix_ms=1767226500000` | Rejected credentials from this peer during the first 15 minutes of January 1, 2026 UTC. |
+| `GET /api/v1/logs/runtime?level=warn&since_unix_ms=1767225600000&until_unix_ms=1767226500000` | Service warnings in the same interval. Each row includes `observed_at_unix_ms`, `level`, `component` and `message`. |
+| `GET /api/v1/logs/storage` | No parameters. Returns `used_bytes`, `oldest_at_unix_ms` and `newest_at_unix_ms` as decimal strings or `null` when unknown. |
 | `GET /api/v1/logs/audit` | Up to 128 matching records. `truncated` means more matches remain in the retained tables. |
 | `GET /api/v1/logs/audit?resource_id=AAAAAAAAAAAAAAAAAAAAAA` | Replace the example with a complete resource ID, such as the activity row's `credential_id`. |
 | `GET /api/v1/logs/audit?policy_revision=42` | Look up one retained policy change by its original revision. |
 
-All access filters are optional and must match together. `source_ip` takes one
-IPv4 or IPv6 address and `outcome` takes one `AccessOutcome` value. The
-journal receipt time determines both ordering and `observed_at_unix_ms`,
+All journal filters are optional and must match together. For proxy activity,
+`source_ip` takes one IPv4 or IPv6 address and `outcome` takes one
+`AccessOutcome` value. For runtime events, `level` accepts `info`, `warn` or
+`error`. The journal receipt time determines both ordering and `observed_at_unix_ms`,
 which is always a decimal string. Use decimal Unix milliseconds, including
 `since_unix_ms` and excluding `until_unix_ms`. Omit either bound to leave
 that side open. Empty, inverted or out-of-range intervals return HTTP 400.
 
-The access query applies filters before the 128-row limit. `truncated` is
-true if another match exists, a tagged event could not be decoded or the
-reader reached its scan budget of 32,768 service entries or five seconds.
+Both journal searches apply filters before the 128-row limit, newest first.
+`truncated` is true if another match exists or the reader reached its scan
+budget of 32,768 service entries or five seconds. A damaged, node-tagged
+proxy event also marks the activity search as incomplete.
 For example, to look further back from a row at `1767225600123`, use
 `until_unix_ms=1767225600124` to include that millisecond. For more than
-128 matches in a single millisecond, filter by peer or outcome or inspect
-the journal directly. An empty result covers only readable, retained entries
-within the search.
+128 matches in a single millisecond, filter by peer, outcome or level, or
+inspect the journal directly. An empty result covers only readable, retained
+entries within the search.
 
 Both audit filters are exact. Combining them requires both to match. Invalid,
-duplicate or unknown parameters on either route return HTTP 400. Audit records
+duplicate or unknown parameters return HTTP 400. Audit records
 sort by decreasing time, then by table and descending table sequence. Undated
 records come last. Compare `sequence` only within its original table. Audit
 times are Unix milliseconds encoded as decimal strings or `null` when
@@ -103,16 +134,17 @@ unavailable. Revisions and sequences are decimal strings too.
 ## Check the system journal
 
 Run management as a system or user service with standard error sent to the
-default local journal. The service account must be able to read its own records.
+local journal. The service account must be able to read its own records.
 Vproxy uses the current process and invocation to verify access, then limits
 history to the same machine, UID, system unit and, for user services, user
 unit. It checks the [trusted journal fields](https://www.freedesktop.org/software/systemd/man/latest/systemd.journal-fields.html)
-and the node ID. Clients cannot supply units, file paths or expressions.
+and, for proxy decisions, the node ID. Clients cannot supply units, file paths
+or expressions.
 
-Without a readable journal record from the current service, the access API
-returns HTTP 503 `access_log_unavailable`. This also applies outside Linux
-and when running directly in a terminal. The SQLite audit log and normal
-process logging remain available. Vproxy never changes
+Without a readable journal record from the current service, the access,
+runtime and storage APIs return HTTP 503 `access_log_unavailable`. This also
+applies outside Linux and when running directly in a terminal. The SQLite
+audit log and normal process logging remain available. Vproxy never changes
 [journal permissions](https://www.freedesktop.org/software/systemd/man/latest/journalctl.html).
 Membership in `systemd-journal` can expose logs from other services.
 
@@ -124,7 +156,8 @@ journalctl --user -u vproxy-management-NODE_ID.service --since '15 minutes ago' 
   --no-pager --grep 'proxy access'
 ```
 
-For a system service, omit `--user` and use the installed unit name. Remove
+For a system service, omit `--user` and use the installed unit name. For a
+dedicated journal, also pass `--namespace=vproxy-management`. Remove
 `--grep 'proxy access'` to check for the management startup message.
 
 Proxy decisions use INFO-level tracing. Log filters, rate limits, rotation,
@@ -133,3 +166,97 @@ leaves retained entries in place. A host reboot clears volatile journals. Check
 [journald.conf](https://www.freedesktop.org/software/systemd/man/latest/journald.conf.html)
 for storage, retention and rate limits. Other process messages may contain
 additional diagnostics. Review and redact exports before sharing them.
+
+## Give a system service a dedicated journal
+
+These host administrator steps apply to an existing **system** service on
+Linux with [`LogNamespace=` support](https://www.freedesktop.org/software/systemd/man/latest/systemd.exec.html#LogNamespace=)
+(systemd 246 or later). Keep generated user services under the user manager.
+The example assumes a system unit named `vproxy-management.service` running
+as a dedicated unprivileged account named `vproxy`. Substitute your unit and
+account. Reserve the namespace `vproxy-management` for this service alone.
+Use a separate namespace for each instance.
+
+### Set a retention policy
+
+Create a drop-in for this namespace. The example requests 256 MiB of
+persistent journal space, 14 days of retention, daily rotation and compression.
+
+```sh
+sudo install -d /etc/systemd/journald@vproxy-management.conf.d
+sudoedit /etc/systemd/journald@vproxy-management.conf.d/70-retention.conf
+```
+
+Save the following settings in the file.
+
+```ini
+[Journal]
+Storage=persistent
+SystemMaxUse=256M
+MaxRetentionSec=14day
+MaxFileSec=1day
+Compress=yes
+```
+
+The [journal limits](https://www.freedesktop.org/software/systemd/man/latest/journald.conf.html#SystemMaxUse=)
+apply to the namespace. Space pressure can shorten retention. Journald rotates
+files as they age or fill and removes archived files. Active files can keep
+usage above the target. Check the merged configuration and start or restart
+only the dedicated journal.
+
+```sh
+sudo systemd-analyze cat-config systemd/journald@vproxy-management.conf
+sudo systemctl restart systemd-journald@vproxy-management.service
+```
+
+### Grant read access and route the service
+
+On a host with filesystem ACL support, let the service account list and
+traverse the dedicated journal directory and read existing and newly rotated
+files. Repeat this step if the directory is recreated.
+
+```sh
+sudo systemd-tmpfiles --create - <<'EOF'
+a+ /var/log/journal/%m.vproxy-management - - - - u:vproxy:r-x,d:u:vproxy:r-x
+a+ /var/log/journal/%m.vproxy-management/*.journal* - - - - u:vproxy:r--
+EOF
+```
+
+Run `sudo systemctl edit vproxy-management.service` and add this drop-in.
+The namespace routes writes. The read-only bind makes the same files visible
+at the local journal path inside the service. The host's default journal
+stays in place.
+
+```ini
+[Service]
+StandardError=journal
+LogNamespace=vproxy-management
+BindReadOnlyPaths=/var/log/journal/%m.vproxy-management:/var/log/journal/%m
+```
+
+Restart the management service during a maintenance window. Sign in again
+and check **Runtime logs** and **Log storage**. Earlier entries stay in their
+original journal.
+
+```sh
+sudo systemctl restart vproxy-management.service
+sudo journalctl --namespace=vproxy-management --disk-usage
+sudo journalctl --namespace=vproxy-management -u vproxy-management.service \
+  --since '15 minutes ago' --no-pager
+```
+
+### Reclaim space in the dedicated journal
+
+For routine cleanup, let journald apply the policy above. To enforce the age
+and size targets immediately, first confirm that only this service uses the
+namespace and preserve any records you need. The following commands rotate
+the dedicated journal and permanently delete eligible archived files in
+that directory. A unit or time filter on a log listing cannot restrict a
+[vacuum operation](https://www.freedesktop.org/software/systemd/man/latest/journalctl.html#--vacuum-size=).
+
+```sh
+sudo journalctl --namespace=vproxy-management --rotate
+sudo journalctl --directory="/var/log/journal/$(cat /etc/machine-id).vproxy-management" \
+  --vacuum-time=14d --vacuum-size=256M
+sudo journalctl --namespace=vproxy-management --disk-usage
+```

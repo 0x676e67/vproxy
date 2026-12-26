@@ -1,5 +1,8 @@
 //! Local administrator reads. These routes have no registered-target mount.
 
+pub(super) mod runtime;
+pub(super) mod storage;
+
 use super::*;
 use crate::access::revision::Counter;
 use crate::manage::store::audit::{self, AuditLogPage, ResourceId};
@@ -26,19 +29,22 @@ struct AccessQuery {
     until_unix_ms: Option<Counter>,
 }
 
-impl AccessQuery {
-    // sdjournal takes inclusive microsecond bounds.
-    fn bounds(&self) -> Option<(u64, u64)> {
-        let first = self
-            .since_unix_ms
-            .map_or(0, Counter::get)
-            .checked_mul(1000)?;
-        let last = match self.until_unix_ms {
-            Some(end) => end.get().checked_mul(1000)?.checked_sub(1)?,
-            None => u64::MAX,
-        };
-        (first <= last).then_some((first, last))
-    }
+fn invalid_query() -> ApiError {
+    ApiError::new(StatusCode::BAD_REQUEST, "invalid_query")
+}
+
+fn journal_unavailable(_: io::Error) -> ApiError {
+    ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "access_log_unavailable")
+}
+
+// sdjournal takes inclusive microsecond bounds.
+fn bounds(since: Option<Counter>, until: Option<Counter>) -> Option<(u64, u64)> {
+    let first = since.map_or(0, Counter::get).checked_mul(1000)?;
+    let last = match until {
+        Some(end) => end.get().checked_mul(1000)?.checked_sub(1)?,
+        None => u64::MAX,
+    };
+    (first <= last).then_some((first, last))
 }
 
 #[utoipa::path(
@@ -57,17 +63,16 @@ pub(super) async fn access_log(
     State(state): State<Arc<AppState>>,
     uri: Uri,
 ) -> Result<Json<AccessLogPage>, ApiError> {
-    let invalid = || ApiError::new(StatusCode::BAD_REQUEST, "invalid_query");
     let query: AccessQuery =
-        pagination::parameters(&uri, pagination::MAX_QUERY_BYTES).ok_or_else(invalid)?;
-    let bounds = query.bounds().ok_or_else(invalid)?;
+        pagination::parameters(&uri, pagination::MAX_QUERY_BYTES).ok_or_else(invalid_query)?;
+    let bounds = bounds(query.since_unix_ms, query.until_unix_ms).ok_or_else(invalid_query)?;
     let node = state.node.node_id.clone();
     state
         .policy
         .read(move |_| history(&node, query.source_ip, query.outcome, bounds))
         .await
         .map(Json)
-        .map_err(|_| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "access_log_unavailable"))
+        .map_err(journal_unavailable)
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -127,13 +132,12 @@ fn service_journal() -> io::Result<sdjournal::JournalQuery> {
     Ok(scope)
 }
 
+/// Decode and filter before counting rows. A malformed event leaves a gap.
 #[cfg(target_os = "linux")]
-fn history(
-    node: &NodeId,
-    source_ip: Option<IpAddr>,
-    outcome: Option<Outcome>,
+fn scan<T>(
     (first, last): (u64, u64),
-) -> io::Result<AccessLogPage> {
+    decode: impl Fn(&str, u64) -> io::Result<Option<T>>,
+) -> io::Result<(Vec<T>, bool)> {
     const PAGE_SIZE: usize = 128;
     const SCAN_LIMIT: usize = 32_768;
     let started = Instant::now();
@@ -147,8 +151,7 @@ fn history(
     for (index, entry) in entries.enumerate() {
         let entry = entry.map_err(io::Error::other)?;
         if index == SCAN_LIMIT || started.elapsed() >= REQUEST_TIMEOUT / 2 {
-            truncated = true;
-            break;
+            return Ok((items, true));
         }
         let Some(message) = entry
             .get("MESSAGE")
@@ -156,29 +159,30 @@ fn history(
         else {
             continue;
         };
-        let item = match crate::server::activity::decode(
-            message,
-            entry.realtime_usec() / 1000,
-            node.as_str(),
-        ) {
-            Ok(Some(item)) => item,
-            Ok(None) => continue,
-            Err(_) => {
-                truncated = true;
-                continue;
-            }
-        };
-        if source_ip.is_some_and(|ip| item.source_ip != ip)
-            || outcome.is_some_and(|expected| item.outcome != expected)
-        {
-            continue;
+        match decode(message, entry.realtime_usec() / 1000) {
+            Ok(Some(_)) if items.len() == PAGE_SIZE => return Ok((items, true)),
+            Ok(Some(item)) => items.push(item),
+            Ok(None) => {}
+            Err(_) => truncated = true,
         }
-        if items.len() == PAGE_SIZE {
-            truncated = true;
-            break;
-        }
-        items.push(item);
     }
+    Ok((items, truncated))
+}
+
+#[cfg(target_os = "linux")]
+fn history(
+    node: &NodeId,
+    source_ip: Option<IpAddr>,
+    outcome: Option<Outcome>,
+    bounds: (u64, u64),
+) -> io::Result<AccessLogPage> {
+    let (items, truncated) = scan(bounds, |message, time| {
+        let entry = crate::server::activity::decode(message, time, node.as_str())?;
+        Ok(entry.filter(|item| {
+            source_ip.is_none_or(|ip| item.source_ip == ip)
+                && outcome.is_none_or(|expected| item.outcome == expected)
+        }))
+    })?;
     Ok(AccessLogPage { items, truncated })
 }
 
@@ -205,8 +209,8 @@ pub(super) async fn audit_log(
     Extension(actor): Extension<AdminId>,
     uri: Uri,
 ) -> Result<Json<AuditLogPage>, ApiError> {
-    let query: Parameters = pagination::parameters(&uri, pagination::MAX_QUERY_BYTES)
-        .ok_or_else(|| ApiError::new(StatusCode::BAD_REQUEST, "invalid_query"))?;
+    let query: Parameters =
+        pagination::parameters(&uri, pagination::MAX_QUERY_BYTES).ok_or_else(invalid_query)?;
     state
         .policy
         .read(move |directory| {
@@ -235,7 +239,10 @@ mod tests {
             pagination::parameters::<AccessQuery>(&uri, pagination::MAX_QUERY_BYTES)
         };
         let query = parse("source_ip=2001%3Adb8%3A%3A1&outcome=invalid_credentials&since_unix_ms=8&until_unix_ms=9").unwrap();
-        assert_eq!(query.bounds(), Some((8000, 8999)));
+        assert_eq!(
+            bounds(query.since_unix_ms, query.until_unix_ms),
+            Some((8000, 8999))
+        );
         assert_eq!(query.source_ip.unwrap().to_string(), "2001:db8::1");
         assert_eq!(query.outcome, Some(Outcome::InvalidCredentials));
         for text in [
@@ -248,23 +255,41 @@ mod tests {
             "since_unix_ms=18446744073709552",
         ] {
             assert!(
-                parse(text).and_then(|query| query.bounds()).is_none(),
+                parse(text)
+                    .and_then(|query| bounds(query.since_unix_ms, query.until_unix_ms))
+                    .is_none(),
                 "{text}"
             );
         }
     }
 
-    #[cfg(not(target_os = "linux"))]
     #[tokio::test]
-    async fn unsupported_journals_do_not_report_an_empty_history() {
+    async fn journal_reads_are_local_and_reject_unsupported_queries() {
         let app = managed_app();
-        let mut req = request(Method::GET, "/api/v1/logs/access", "");
-        req.headers_mut()
-            .insert(header::COOKIE, app.cookie.parse().unwrap());
-        let response = app.call(req).await;
-        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-        let body = response.into_body().collect().await.unwrap().to_bytes();
-        assert_eq!(error_code(&body), Some("access_log_unavailable"));
+        let get = |path: &str| {
+            let mut req = request(Method::GET, path, "");
+            req.headers_mut()
+                .insert(header::COOKIE, app.cookie.parse().unwrap());
+            app.call(req)
+        };
+        for path in [
+            "/api/v1/logs/runtime?level=debug",
+            "/api/v1/logs/runtime?unit=other.service",
+            "/api/v1/logs/storage?node=other",
+        ] {
+            assert_eq!(get(path).await.status(), StatusCode::BAD_REQUEST);
+        }
+        for log in ["runtime", "storage"] {
+            let path = format!("/api/v1/targets/AAAAAAAAAAAAAAAAAAAAAA/logs/{log}");
+            assert_eq!(get(&path).await.status(), StatusCode::NOT_FOUND);
+        }
+        #[cfg(not(target_os = "linux"))]
+        for log in ["access", "runtime", "storage"] {
+            let response = get(&format!("/api/v1/logs/{log}")).await;
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            assert_eq!(error_code(&body), Some("access_log_unavailable"));
+        }
     }
 
     #[tokio::test]

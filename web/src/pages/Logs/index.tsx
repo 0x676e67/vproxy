@@ -1,5 +1,9 @@
 import { PageContainer, ProCard } from "@ant-design/pro-components";
-import { ArrowLeftOutlined, ReloadOutlined } from "@ant-design/icons";
+import {
+  ArrowLeftOutlined,
+  DownloadOutlined,
+  ReloadOutlined,
+} from "@ant-design/icons";
 import { useLocation } from "@umijs/max";
 import {
   Alert,
@@ -7,12 +11,19 @@ import {
   Checkbox,
   Flex,
   Input,
+  Modal,
   Select,
   Tabs,
   Tag,
   Typography,
 } from "antd";
-import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  type ReactNode,
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+} from "react";
 import {
   enums,
   type Query,
@@ -25,21 +36,17 @@ import DataTable from "../../components/DataTable";
 import ScopeError from "../../components/ScopeError";
 import { useMessages } from "../../hooks/useMessages";
 import { useSessionRead } from "../../hooks/useSessionRead";
+import JournalSearch, {
+  journalQuery,
+  type JournalFilter,
+} from "./JournalSearch";
+import { downloadLog, LogStorage, LogTime } from "./LogTools";
 import "./logs.css";
 
 type AccessPage = ReadResult<"/logs/access">;
-type AccessQuery = Query<"/logs/access">;
+type RuntimePage = ReadResult<"/logs/runtime">;
 type AuditPage = ReadResult<"/logs/audit">;
 type AuditQuery = Query<"/logs/audit">;
-
-function LogTime({ value }: { value: string | null }) {
-  const { t } = useMessages();
-  if (value === null) return t("logs.noTime");
-  const date = new Date(Number(value));
-  if (Number.isNaN(date.getTime())) return `${value} ms`;
-  const stamp = date.toISOString();
-  return <time dateTime={stamp}>{stamp.slice(0, -1).replace("T", " ")}</time>;
-}
 
 const pagination = {
   pageSize: 12,
@@ -48,147 +55,73 @@ const pagination = {
   hideOnSinglePage: true,
 };
 
-function AccessSearch({
-  edit,
-  search,
+function JournalResults({
+  page,
+  children,
+  proxy,
 }: {
-  edit: () => void;
-  search: (query: AccessQuery, minutes: number) => void;
+  page: AccessPage | RuntimePage;
+  children: ReactNode;
+  proxy?: boolean;
 }) {
   const { t } = useMessages();
-  const [source, setSource] = useState("");
-  const [period, setPeriod] = useState<number | "custom">(0);
-  const [outcome, setOutcome] = useState<Schema<"AccessOutcome"> | "">("");
-  const [since, setSince] = useState("");
-  const [until, setUntil] = useState("");
-  const custom = period === "custom";
-  // The inputs and table use the same UTC clock, independent of the browser zone.
-  const start = custom && since ? Date.parse(`${since}Z`) : undefined;
-  const end = custom && until ? Date.parse(`${until}Z`) : undefined;
-  const invalidRange = start !== undefined && end !== undefined && start >= end;
+  const gap = page.truncated && (
+    <Alert showIcon type="warning" title={t("logs.accessGap")} />
+  );
+  if (!page.items.length && gap) return gap;
   return (
-    <form
-      className="management-filter-bar"
-      onChange={edit}
-      onSubmit={(event) => {
-        event.preventDefault();
-        if (invalidRange) return;
-        search(
+    <>
+      <Typography.Text type="secondary">
+        {t(proxy ? "logs.accessScope" : "logs.runtimeScope", {
+          count: page.items.length,
+        })}{" "}
+        {proxy && page.items.length > 0 && t("logs.sharedIp")}
+      </Typography.Text>
+      {gap}
+      {children}
+    </>
+  );
+}
+
+function RuntimeLog({ page }: { page: RuntimePage }) {
+  const { t } = useMessages();
+  return (
+    <JournalResults page={page}>
+      <DataTable
+        className="log-runtime"
+        size="small"
+        tableLayout="fixed"
+        pagination={pagination}
+        locale={{ emptyText: t("logs.noRuntime") }}
+        dataSource={page.items.map((entry, key) => ({ ...entry, key }))}
+        columns={[
           {
-            source_ip: source.trim() || undefined,
-            outcome: outcome || undefined,
-            since_unix_ms: start?.toString(),
-            until_unix_ms: end?.toString(),
+            title: t("logs.time"),
+            width: "18%",
+            render: (_, entry) => <LogTime value={entry.observed_at_unix_ms} />,
           },
-          custom ? 0 : period,
-        );
-      }}
-      onReset={() => {
-        setSource("");
-        setPeriod(0);
-        setOutcome("");
-        setSince("");
-        setUntil("");
-        search({}, 0);
-      }}
-    >
-      <div className="management-filter-field management-filter-identifier">
-        <label htmlFor="log-source">{t("logs.source")}</label>
-        <Input
-          id="log-source"
-          placeholder={t("logs.allSources")}
-          autoComplete="off"
-          spellCheck={false}
-          value={source}
-          onChange={(event) => setSource(event.target.value)}
-        />
-      </div>
-      <div className="management-filter-field">
-        <label htmlFor="log-period">{t("logs.period")}</label>
-        <Select<number | "custom">
-          id="log-period"
-          value={period}
-          onChange={(period) => {
-            setPeriod(period);
-            edit();
-          }}
-          options={[
-            { value: 0, label: t("logs.allTime") },
-            ...[5, 15, 60].map((value) => ({
-              value,
-              label: t("logs.minutes", { minutes: value }),
-            })),
-            { value: "custom", label: t("logs.custom") },
-          ]}
-        />
-      </div>
-      <div className="management-filter-field">
-        <label htmlFor="log-outcome">{t("logs.result")}</label>
-        <Select
-          id="log-outcome"
-          value={outcome}
-          onChange={(outcome) => {
-            setOutcome(outcome);
-            edit();
-          }}
-          options={[
-            { value: "", label: t("logs.allResults") },
-            ...enums.AccessOutcome.map((value) => ({
-              value,
-              label: t(`logs.result.${value}`),
-            })),
-          ]}
-        />
-      </div>
-      <Flex
-        wrap
-        gap={16}
-        align="end"
-        className={custom ? "log-interval" : "log-search-actions"}
-      >
-        {custom && (
-          <>
-            <div className="management-filter-field log-date">
-              <label htmlFor="log-since">{t("logs.since")}</label>
-              <Input
-                type="datetime-local"
-                id="log-since"
-                min="1970-01-01T00:00"
-                step="0.001"
-                value={since}
-                onChange={(event) => setSince(event.target.value)}
-                required={!until}
-              />
-            </div>
-            <div className="management-filter-field log-date">
-              <label htmlFor="log-until">{t("logs.until")}</label>
-              <Input
-                type="datetime-local"
-                id="log-until"
-                min="1970-01-01T00:00"
-                step="0.001"
-                value={until}
-                onChange={(event) => setUntil(event.target.value)}
-                required={!since}
-                aria-invalid={invalidRange}
-                status={invalidRange ? "error" : undefined}
-              />
-            </div>
-          </>
-        )}
-        <Flex gap={8}>
-          <Button type="primary" htmlType="submit" disabled={invalidRange}>
-            {t("logs.search")}
-          </Button>
-          <Button htmlType="reset">{t("logs.reset")}</Button>
-        </Flex>
-      </Flex>
-      {invalidRange && (
-        <Typography.Text role="status" type="danger">
-          {t("logs.invalidRange")}
-        </Typography.Text>
-      )}
-    </form>
+          {
+            title: t("logs.level"),
+            width: 104,
+            render: (_, { level }) => (
+              <Tag
+                color={
+                  level === "error"
+                    ? "error"
+                    : level === "warn"
+                      ? "warning"
+                      : "default"
+                }
+              >
+                {t(`logs.level.${level}`)}
+              </Tag>
+            ),
+          },
+          { title: t("logs.component"), dataIndex: "component", width: "24%" },
+          { title: t("logs.message"), dataIndex: "message" },
+        ]}
+      />
+    </JournalResults>
   );
 }
 
@@ -200,17 +133,8 @@ function AccessLog({
   trace: (id: string, button: HTMLElement) => void;
 }) {
   const { t } = useMessages();
-  const gap = page.truncated && (
-    <Alert showIcon type="warning" title={t("logs.accessGap")} />
-  );
-  if (!page.items.length && gap) return gap;
   return (
-    <>
-      <Typography.Text type="secondary">
-        {t("logs.accessScope", { count: page.items.length })}{" "}
-        {page.items.length > 0 && t("logs.sharedIp")}
-      </Typography.Text>
-      {gap}
+    <JournalResults proxy page={page}>
       <DataTable
         size="small"
         tableLayout="fixed"
@@ -296,14 +220,20 @@ function AccessLog({
           },
         ]}
       />
-    </>
+    </JournalResults>
   );
 }
 
-function AuditLog({ page }: { page: AuditPage }) {
+function AuditLog({
+  page,
+  source,
+  setSource,
+}: {
+  page: AuditPage;
+  source: Schema<"AuditSource"> | "";
+  setSource: (source: Schema<"AuditSource"> | "") => void;
+}) {
   const { t } = useMessages();
-  const [source, setSource] = useState<Schema<"AuditSource"> | "">("");
-  const rows = page.items.filter((entry) => !source || entry.source === source);
   return (
     <>
       <Flex gap={12} wrap align="center">
@@ -335,9 +265,9 @@ function AuditLog({ page }: { page: AuditPage }) {
         tableLayout="fixed"
         pagination={pagination}
         locale={{
-          emptyText: t(page.items.length ? "logs.noMatch" : "logs.noAudit"),
+          emptyText: t(source ? "logs.noMatch" : "logs.noAudit"),
         }}
-        dataSource={rows.map((entry, key) => ({ ...entry, key }))}
+        dataSource={page.items.map((entry, key) => ({ ...entry, key }))}
         columns={[
           {
             title: t("logs.time"),
@@ -415,7 +345,13 @@ function AuditLog({ page }: { page: AuditPage }) {
   );
 }
 
-function AuditSearch({ search }: { search: (query: AuditQuery) => void }) {
+function AuditSearch({
+  edit,
+  search,
+}: {
+  edit: () => void;
+  search: (query: AuditQuery) => void;
+}) {
   const { t } = useMessages();
   const [resource, setResource] = useState("");
   const [revision, setRevision] = useState("");
@@ -427,6 +363,7 @@ function AuditSearch({ search }: { search: (query: AuditQuery) => void }) {
   return (
     <form
       className="management-filter-bar"
+      onChange={edit}
       onSubmit={(event) => {
         event.preventDefault();
         if (!invalidResource && !invalidRevision)
@@ -479,67 +416,126 @@ function AuditSearch({ search }: { search: (query: AuditQuery) => void }) {
 
 function Workspace() {
   const { t } = useMessages();
-  const [selection, setSelection] = useState<{
-    query: AuditQuery;
-    tracing?: boolean;
-  } | null>(null);
-  const query = selection?.query;
-  const [automatic, setAutomatic] = useState(true);
-  const [editing, setEditing] = useState(false);
-  const origin = useRef<HTMLElement | null>(null);
-  const [filter, setFilter] = useState<{ query: AccessQuery; minutes: number }>(
-    { query: {}, minutes: 0 },
+  const [selection, setSelection] = useState<
+    | { tab: "access" | "runtime" }
+    | {
+        tab: "audit";
+        query: AuditQuery;
+        tracing?: boolean;
+        editing?: boolean;
+        source?: Schema<"AuditSource"> | "";
+      }
+  >({ tab: "access" });
+  const { tab } = selection;
+  const [dialog, setDialog] = useState<"storage" | "export" | "failed" | null>(
+    null,
   );
+  const [automatic, setAutomatic] = useState(true);
+  const origin = useRef<HTMLElement | null>(null);
+  const [accessFilter, setAccessFilter] = useState<JournalFilter>({
+    query: {},
+    minutes: 0,
+  });
+  const [runtimeFilter, setRuntimeFilter] = useState<JournalFilter>({
+    query: {},
+    minutes: 0,
+  });
+  const auditQuery = selection.tab === "audit" ? selection.query : undefined;
+  const source = selection.tab === "audit" ? selection.source : undefined;
   const access = useSessionRead(
     useCallback(
-      (client, signal) => {
-        const { query: criteria, minutes } = filter;
-        // Recompute a rolling window only when requesting a new snapshot.
-        return client.accessLog(
-          minutes
-            ? {
-                ...criteria,
-                since_unix_ms: String(Date.now() - minutes * 60_000),
-              }
-            : criteria,
-          signal,
-        );
+      async (client, signal) => {
+        const query = journalQuery(accessFilter.query, accessFilter.minutes);
+        return { ...(await client.accessLog(query, signal)), query };
       },
-      [filter],
+      [accessFilter.query, accessFilter.minutes],
     ),
     { retain: "failure" },
   );
+  const runtime = useSessionRead(
+    useCallback(
+      async (client, signal) => {
+        const query = journalQuery(runtimeFilter.query, runtimeFilter.minutes);
+        return { ...(await client.runtimeLog(query, signal)), query };
+      },
+      [runtimeFilter.query, runtimeFilter.minutes],
+    ),
+    { enabled: tab === "runtime", retain: "loading" },
+  );
   const audit = useSessionRead(
     useCallback(
-      (client, signal) => client.auditLog(query ?? {}, signal),
-      [query],
+      (client, signal) => client.auditLog(auditQuery ?? {}, signal),
+      [auditQuery],
     ),
-    { enabled: !!query, retain: "failure" },
+    { enabled: !!auditQuery, retain: "failure" },
   );
-  const { refresh, blocked, loading, error } = query ? audit : access;
-  const seconds = query ? 30 : 5;
-  const draft = !query && editing;
-  const pollable = !error && !draft && (!!query || !filter.query.until_unix_ms);
+
+  const { refresh, blocked, loading, error } = { access, runtime, audit }[tab];
+  const seconds = tab === "audit" ? 30 : 5;
+  const filter = tab === "runtime" ? runtimeFilter : accessFilter;
+  const draft = selection.tab === "audit" ? selection.editing : filter.editing;
+  const pollable =
+    !error && !draft && (tab === "audit" || !filter.query.until_unix_ms);
   useEffect(() => {
-    if (!automatic || !pollable || blocked || loading) return;
+    if (!automatic || !pollable || blocked || loading || dialog) return;
     const timer = setInterval(() => {
       if (document.visibilityState === "visible") void refresh();
     }, seconds * 1000);
     return () => clearInterval(timer);
-  }, [automatic, pollable, blocked, loading, refresh, seconds]);
+  }, [automatic, pollable, blocked, loading, refresh, seconds, dialog]);
+
   const accessPage =
     access.error &&
     (access.error.kind !== "network" || !access.value?.items.length)
       ? null
       : access.value;
-  const page = query ? audit.value : accessPage;
+  const auditPage = audit.value && {
+    ...audit.value,
+    query: auditQuery,
+    items: source
+      ? audit.value.items.filter((entry) => entry.source === source)
+      : audit.value.items,
+  };
+  const page = { access: accessPage, runtime: runtime.value, audit: auditPage }[
+    tab
+  ];
+  const exportable =
+    !blocked && !draft && !loading && !error && !!page?.items.length;
+  const close = () => setDialog(null);
+  function save() {
+    if (!exportable) return;
+    try {
+      downloadLog(
+        tab,
+        JSON.stringify(
+          {
+            log: tab,
+            scope: "loaded_results",
+            exported_at_unix_ms: String(Date.now()),
+            query: page.query,
+            source_filter: source || undefined,
+            truncated: page.truncated,
+            items: page.items,
+          },
+          null,
+          2,
+        ),
+      );
+      close();
+    } catch {
+      setDialog("failed");
+    }
+  }
+
   let notice;
   if (draft) {
     notice = <span role="status">{t("logs.pending")}</span>;
   } else if (error) {
     const message =
-      !query && error.code === "invalid_query"
-        ? "logs.invalidQuery"
+      tab !== "audit" && error.code === "invalid_query"
+        ? tab === "access"
+          ? "logs.invalidQuery"
+          : "logs.invalidRuntimeQuery"
         : errorMessage(error);
     notice = (
       <Alert
@@ -552,6 +548,7 @@ function Workspace() {
   } else if (loading && !page) {
     notice = <span role="status">{t("logs.loading")}</span>;
   }
+
   return (
     <PageContainer className="management-page logs-page" title={t("menu.logs")}>
       <ProCard variant="outlined">
@@ -571,45 +568,60 @@ function Workspace() {
           >
             {t("logs.refresh")}
           </Button>
+          <Flex gap={8} wrap>
+            <Button onClick={() => setDialog("storage")}>
+              {t("logs.storage")}
+            </Button>
+            <Button
+              icon={<DownloadOutlined aria-hidden />}
+              disabled={!exportable}
+              onClick={() => setDialog("export")}
+            >
+              {t("logs.export")}
+            </Button>
+          </Flex>
         </div>
         <Tabs
-          tabBarGutter={20}
+          tabBarGutter={14}
           animated={{
             tabPane: false,
             tabPaneMotion: {
               // The active pane can still be display:none until Tabs reveals it.
               onVisibleChanged(visible) {
-                if (visible && !query && origin.current) {
+                if (visible && tab === "access" && origin.current) {
                   origin.current.focus();
                   origin.current = null;
                 }
               },
             },
           }}
-          activeKey={query ? "audit" : "access"}
-          onChange={(key) =>
-            setSelection(key === "access" ? null : { query: {} })
-          }
+          activeKey={tab}
+          onChange={(key) => {
+            if (key !== "access") origin.current = null;
+            setSelection(
+              key === "audit"
+                ? { tab: "audit", query: {} }
+                : { tab: key === "runtime" ? "runtime" : "access" },
+            );
+          }}
           items={[
             {
               key: "access",
               label: t("logs.access"),
               children: (
                 <Flex vertical gap={16}>
-                  <AccessSearch
-                    edit={() => setEditing(true)}
-                    search={(query, minutes) => {
-                      setEditing(false);
-                      setFilter({ query, minutes });
-                    }}
+                  <JournalSearch
+                    filter={accessFilter}
+                    update={setAccessFilter}
                   />
-                  {!query && notice}
+                  {tab === "access" && notice}
                   {accessPage && (
                     <AccessLog
                       page={accessPage}
                       trace={(id, button) => {
                         origin.current = button;
                         setSelection({
+                          tab: "audit",
                           query: { resource_id: id },
                           tracing: true,
                         });
@@ -622,40 +634,86 @@ function Workspace() {
             {
               key: "audit",
               label: t("logs.audit"),
-              children: query && (
+              children: selection.tab === "audit" && (
                 <Flex vertical gap={16}>
                   {selection.tracing ? (
                     <Flex align="center" gap={12} wrap>
                       <Button
                         autoFocus
                         icon={<ArrowLeftOutlined aria-hidden />}
-                        onClick={() => setSelection(null)}
+                        onClick={() => setSelection({ tab: "access" })}
                       >
                         {t("logs.back")}
                       </Button>
                       <strong>
-                        {t("logs.credential")} {query.resource_id}
+                        {t("logs.credential")} {selection.query.resource_id}
                       </strong>
                       <Button
                         onClick={() => {
                           origin.current = null;
-                          setSelection({ query: {} });
+                          setSelection({ tab: "audit", query: {} });
                         }}
                       >
                         {t("logs.showAll")}
                       </Button>
                     </Flex>
                   ) : (
-                    <AuditSearch search={(query) => setSelection({ query })} />
+                    <AuditSearch
+                      edit={() => setSelection({ ...selection, editing: true })}
+                      search={(query) => setSelection({ tab: "audit", query })}
+                    />
                   )}
                   {notice}
-                  {audit.value && <AuditLog page={audit.value} />}
+                  {auditPage && (
+                    <AuditLog
+                      page={auditPage}
+                      source={source ?? ""}
+                      setSource={(source) =>
+                        setSelection({ ...selection, source })
+                      }
+                    />
+                  )}
+                </Flex>
+              ),
+            },
+            {
+              key: "runtime",
+              label: t("logs.runtime"),
+              children: (
+                <Flex vertical gap={16}>
+                  <JournalSearch
+                    runtime
+                    filter={runtimeFilter}
+                    update={setRuntimeFilter}
+                  />
+                  {tab === "runtime" && notice}
+                  {runtime.value && <RuntimeLog page={runtime.value} />}
                 </Flex>
               ),
             },
           ]}
         />
       </ProCard>
+      <LogStorage open={dialog === "storage"} close={close} />
+      <Modal
+        open={dialog === "export" || dialog === "failed"}
+        title={t("logs.exportTitle", { count: page?.items.length ?? 0 })}
+        okText={t("logs.export")}
+        cancelText={t("logs.cancel")}
+        okButtonProps={{ disabled: !exportable }}
+        onOk={save}
+        onCancel={close}
+      >
+        <Flex vertical gap={12}>
+          <span>{t("logs.privacy")}</span>
+          {page?.truncated && (
+            <Alert showIcon type="warning" title={t("logs.exportGap")} />
+          )}
+          {dialog === "failed" && (
+            <Alert showIcon type="error" title={t("logs.exportFailed")} />
+          )}
+        </Flex>
+      </Modal>
     </PageContainer>
   );
 }
