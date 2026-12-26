@@ -1,12 +1,48 @@
-import { Alert, Button, Flex, Typography } from "antd";
+import { Alert, Button, Flex, Radio, Typography } from "antd";
 import { useEffect, useRef } from "react";
-import type { Query, ReadResult } from "../../api/contract";
+import type { Query, ReadResult, Schema } from "../../api/contract";
 import DataTable from "../../components/DataTable";
 import { useMessages } from "../../hooks/useMessages";
 import { LogTime } from "./LogTools";
+import SourceNetwork from "./SourceNetwork";
+
+const quickFilters = [
+  "all",
+  "tls_failed_gte_2",
+  "invalid_credentials_gte_2",
+  "verified_count_0",
+  "tls_failed_and_authentication_required",
+] as const;
+
+export type QuickFilter = (typeof quickFilters)[number];
+
+export function filterSources(
+  items: Schema<"AccessSummary">[],
+  filter: QuickFilter,
+) {
+  if (filter === "all") return items;
+  return items.filter(({ outcomes, verified_count }) => {
+    const has = (result: Schema<"AccessOutcome">, minimum = 1) =>
+      outcomes.some(
+        ({ outcome, count }) => outcome === result && Number(count) >= minimum,
+      );
+    switch (filter) {
+      case "tls_failed_gte_2":
+        return has("tls_failed", 2);
+      case "invalid_credentials_gte_2":
+        return has("invalid_credentials", 2);
+      case "verified_count_0":
+        return verified_count === "0";
+      case "tls_failed_and_authentication_required":
+        return has("tls_failed") && has("authentication_required");
+    }
+  });
+}
 
 export default function AccessSummary({
   page,
+  filter,
+  setFilter,
   hidden,
   disabled,
   inspect,
@@ -14,6 +50,8 @@ export default function AccessSummary({
   page: ReadResult<"/logs/access/summary"> & {
     query: Query<"/logs/access/summary">;
   };
+  filter: QuickFilter;
+  setFilter: (filter: QuickFilter) => void;
   hidden: boolean;
   disabled: boolean;
   inspect: (ip: string) => void;
@@ -31,13 +69,25 @@ export default function AccessSummary({
   const gap = page.truncated && (
     <Alert showIcon type="warning" title={t("logs.summaryGap")} />
   );
-  if (!page.items.length && gap) return gap;
+  if (!page.items.length && gap && filter === "all") return gap;
 
   return (
     <div hidden={hidden}>
       <Flex vertical gap={12}>
+        {(page.items.length > 0 || filter !== "all") && (
+          <Radio.Group
+            aria-label={t("logs.quickFilters")}
+            disabled={disabled}
+            value={filter}
+            onChange={(event) => setFilter(event.target.value)}
+            options={quickFilters.map((value) => ({
+              value,
+              label: t(`logs.quick.${value}`),
+            }))}
+          />
+        )}
         {page.items.length > 0 && (
-          <Typography.Text type="secondary">
+          <Typography.Text type="secondary" role="status">
             {t("logs.summaryScope", { count: page.items.length })}{" "}
             {has_outcome &&
               t("logs.summaryResult", {
@@ -48,6 +98,7 @@ export default function AccessSummary({
         )}
         {gap}
         <DataTable
+          key={filter}
           className="log-summary"
           size="small"
           tableLayout="fixed"
@@ -60,7 +111,9 @@ export default function AccessSummary({
             simple: true,
             hideOnSinglePage: true,
           }}
-          locale={{ emptyText: t("logs.noSources") }}
+          locale={{
+            emptyText: t(filter === "all" ? "logs.noSources" : "logs.noMatch"),
+          }}
           columns={[
             {
               title: t("logs.source"),
@@ -78,6 +131,7 @@ export default function AccessSummary({
                     {item.source_ip}
                   </Button>
                   <div>{t("logs.decisions", { count: item.count })}</div>
+                  <SourceNetwork ip={item.source_ip} disabled={disabled} />
                 </div>
               ),
             },

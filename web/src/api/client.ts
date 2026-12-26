@@ -551,6 +551,10 @@ export class ManagementClient {
     return this.get("/logs/access/summary", signal, { query });
   }
 
+  sourceNetwork(source_ip: string, csrf: string, signal: AbortSignal) {
+    return this.write("/logs/access/network", signal, { source_ip }, csrf);
+  }
+
   auditLog(query: Query<"/logs/audit">, signal: AbortSignal) {
     return this.get("/logs/audit", signal, { query });
   }

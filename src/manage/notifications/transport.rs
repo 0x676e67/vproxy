@@ -67,7 +67,7 @@ fn valid_bearer(value: &str) -> bool {
 /// Conservative destination policy based on the IANA special-purpose address
 /// registries. Exceptions within special blocks are deliberately not admitted.
 /// IPv6 is native global unicast only: no mapped/translated, ULA or tunnel forms.
-fn public(ip: IpAddr) -> bool {
+pub(in crate::manage) fn public(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(ip) => {
             let [a, b, c, _] = ip.octets();
@@ -89,7 +89,8 @@ fn public(ip: IpAddr) -> bool {
     }
 }
 
-fn builder(roots: RootCertStore) -> Option<reqwest::ClientBuilder> {
+pub(in crate::manage) fn https_builder() -> Option<reqwest::ClientBuilder> {
+    let roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     // Explicit provider: reqwest deliberately has no process-global provider
     // feature, and tests/embedded callers need the same AWS-LC boundary as main.
     let mut tls = ClientConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
@@ -125,10 +126,7 @@ async fn client(destination: &Destination) -> Result<Client, Outcome> {
     let port = url
         .port_or_known_default()
         .ok_or(Outcome::DestinationBlocked)?;
-    let mut builder = builder(RootCertStore::from_iter(
-        webpki_roots::TLS_SERVER_ROOTS.iter().cloned(),
-    ))
-    .ok_or(Outcome::Unknown)?;
+    let mut builder = https_builder().ok_or(Outcome::Unknown)?;
     if let Some(Host::Domain(name)) = url.host() {
         // Resolver availability is not a policy rejection. The conservative
         // Unknown batch state can use the opted-in deduplicated retry budget.

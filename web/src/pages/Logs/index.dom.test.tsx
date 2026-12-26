@@ -285,7 +285,7 @@ it("queries journal time and outcome, polling a rolling window only while it is 
   await screen.findByText(messages["logs.noAudit"]);
 });
 
-it("exports all outcomes for matching IPs and opens details in the same frozen window", async () => {
+it("filters loaded IPs, exports their full counts and opens details in the same frozen window", async () => {
   vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"] });
   const ip = "2001:db8::1";
   const last = String(Date.now() - 1000);
@@ -300,8 +300,23 @@ it("exports all outcomes for matching IPs and opens details in the same frozen w
         verified_count: "1",
         last_verified_at_unix_ms: last,
         outcomes: [
-          { outcome: "denied", count: "136" },
+          { outcome: "denied", count: "132" },
+          { outcome: "tls_failed", count: "2" },
+          { outcome: "authentication_required", count: "2" },
           { outcome: "upstream_failed", count: "1" },
+        ],
+        tls_failures: [{ tls_failure: "protocol", count: "2" }],
+      },
+      {
+        source_ip: "192.0.2.1",
+        count: "2",
+        first_at_unix_ms: last,
+        last_at_unix_ms: last,
+        verified_count: "0",
+        last_verified_at_unix_ms: null,
+        outcomes: [
+          { outcome: "denied", count: "1" },
+          { outcome: "invalid_credentials", count: "1" },
         ],
         tls_failures: [],
       },
@@ -333,15 +348,28 @@ it("exports all outcomes for matching IPs and opens details in the same frozen w
   fireEvent.click(
     screen.getByRole("button", { name: messages["logs.summarize"] }),
   );
-  const origin = await screen.findByRole("button", { name: ip });
+  fireEvent.click(
+    await screen.findByLabelText(
+      messages["logs.quick.invalid_credentials_gte_2"],
+    ),
+  );
+  expect(screen.getByText(messages["logs.noMatch"])).toBeTruthy();
+  expect(exportButton().hasAttribute("disabled")).toBe(true);
+  const mixed = screen.getByLabelText(
+    messages["logs.quick.tls_failed_and_authentication_required"],
+  );
+  fireEvent.click(mixed);
+  const origin = screen.getByRole("button", { name: ip });
   const query = { ...bounds, has_outcome: "denied" };
   expect(Object.fromEntries(urls[1].searchParams)).toEqual(query);
   expect(screen.getByText(messages["logs.summaryGap"])).toBeTruthy();
   await act(() => vi.advanceTimersByTimeAsync(30_000));
   expect(await exportedJson()).toMatchObject({
     log: "access_summary",
+    quick_filter: "tls_failed_and_authentication_required",
     query,
-    ...summary,
+    truncated: true,
+    items: [summary.items[0]],
   });
   fireEvent.click(origin);
   await screen.findByText(messages["logs.noAccess"]);
@@ -354,6 +382,7 @@ it("exports all outcomes for matching IPs and opens details in the same frozen w
     screen.getByRole("button", { name: messages["logs.backToSummary"] }),
   );
   expect(document.activeElement).toBe(origin);
+  expect(mixed.matches(":checked")).toBe(true);
   expect(urls).toHaveLength(3);
 });
 

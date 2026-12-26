@@ -2,6 +2,7 @@ import { Button, Flex, Input, Select, Typography } from "antd";
 import { useState } from "react";
 import { enums, type Query, type Schema } from "../../api/contract";
 import { useMessages } from "../../hooks/useMessages";
+import type { QuickFilter } from "./AccessSummary";
 
 export type JournalFilter = {
   query:
@@ -10,7 +11,7 @@ export type JournalFilter = {
     | Query<"/logs/runtime">;
   minutes: number;
   editing?: boolean;
-  summary?: boolean;
+  summary?: QuickFilter;
   detail?: Query<"/logs/access">;
 };
 
@@ -93,7 +94,7 @@ export default function JournalSearch({
             : summary
               ? { ...times, source_ip, has_outcome: outcome || undefined }
               : { ...times, source_ip, outcome: outcome || undefined },
-          summary,
+          summary: summary ? "all" : undefined,
           minutes: custom ? 0 : period,
         });
       }}

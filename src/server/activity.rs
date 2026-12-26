@@ -50,6 +50,10 @@ pub(crate) enum TlsFailure {
     Certificate,
     EarlyClose,
     Timeout,
+    PeerHandshakeFailure,
+    PeerAlert,
+    TlsError,
+    IoError,
 }
 
 /// One proxy decision. Establishment does not imply successful payload delivery.
@@ -72,7 +76,7 @@ pub(crate) struct AccessLogEntry {
     /// HTTP response status, absent for SOCKS5 and failures before a response.
     #[schema(required)]
     pub(crate) status: Option<u16>,
-    /// Observed HTTPS handshake failure category, absent for older or unclassified events.
+    /// HTTPS handshake failure category, absent for other outcomes and older events without a reason.
     #[schema(required)]
     pub(crate) tls_failure: Option<TlsFailure>,
 }
@@ -265,6 +269,10 @@ impl Attempt {
                 TlsFailure::Certificate => "certificate",
                 TlsFailure::EarlyClose => "early_close",
                 TlsFailure::Timeout => "timeout",
+                TlsFailure::PeerHandshakeFailure => "peer_handshake_failure",
+                TlsFailure::PeerAlert => "peer_alert",
+                TlsFailure::TlsError => "tls_error",
+                TlsFailure::IoError => "io_error",
             }),
             "proxy access"
         );
@@ -286,9 +294,9 @@ fn journal_decoder_isolates_nodes_and_rejects_untrusted_fields() {
     let legacy = format!(r#"{peer} protocol="https" outcome="tls_failed""#);
     let entry = decode(&legacy, 123, node).unwrap().unwrap();
     assert!(entry.tls_failure.is_none());
-    let classified = format!(r#"{legacy} tls_failure="early_close""#);
+    let classified = format!(r#"{legacy} tls_failure="peer_handshake_failure""#);
     let entry = decode(&classified, 123, node).unwrap().unwrap();
-    assert_eq!(entry.tls_failure, Some(TlsFailure::EarlyClose));
+    assert_eq!(entry.tls_failure, Some(TlsFailure::PeerHandshakeFailure));
     for unrelated in [
         format!("INFO vproxy::manage: {message}"),
         message.replace("vproxy::server::activity", "vproxy::manage"),
@@ -300,7 +308,7 @@ fn journal_decoder_isolates_nodes_and_rejects_untrusted_fields() {
     for malformed in [
         classified.replace("https", "http"),
         classified.replace("tls_failed", "established"),
-        classified.replace("early_close", "private-value"),
+        classified.replace("peer_handshake_failure", "private-value"),
         format!(r#"{legacy} tls_failure={{"protocol":null}}"#),
         message.replace("established", "unknown"),
         message.replace("2001:db8::1", "invalid-host"),

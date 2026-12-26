@@ -5,14 +5,34 @@ export default {
   "logs.access": "Proxy activity",
   "logs.summarize": "Summarize by IP",
   "logs.backToSummary": "Back to IP summary",
+  "logs.quickFilters": "Quick filters for sources",
+  "logs.quick.all": "All",
+  "logs.quick.tls_failed_gte_2": "TLS failures ≥ 2",
+  "logs.quick.invalid_credentials_gte_2": "Invalid credentials ≥ 2",
+  "logs.quick.verified_count_0": "No verification recorded",
+  "logs.quick.tls_failed_and_authentication_required":
+    "TLS failure + auth challenge",
   "logs.summaryScope":
     "{count, plural, one {# source} other {# sources}}. Select an IP for details.",
   "logs.summaryResult":
     "Each IP had at least one “{result}” result. Counts include all results in the time range.",
   "logs.summaryGap":
-    "Some journal entries could not be read. Sources, counts and time ranges may be incomplete. Narrow the search.",
+    "Some journal entries could not be read. Filters and counts cover only the entries read. Narrow the search.",
   "logs.noSources": "No matching sources in the retained local journal",
   "logs.decisions": "{count, plural, one {# decision} other {# decisions}}",
+  "logs.network": "Network info",
+  "logs.networkConsent":
+    "The server will send this IP to RIPEstat (stat.ripe.net) to look up its current routing prefix and origin ASNs. Only public IPs are sent.",
+  "logs.networkSend": "Query RIPEstat",
+  "logs.networkPrefix": "Announced prefix",
+  "logs.networkOrigins": "Origin ASNs and registered holders",
+  "logs.networkUnknown": "Holder unavailable",
+  "logs.networkNotice":
+    "RIPEstat reports current routing data. An ASN holder does not identify the visitor or their intent.",
+  "logs.networkEmpty": "RIPEstat reports no announcement for this IP.",
+  "logs.networkLocal":
+    "This address is local or reserved. No IP was sent to RIPEstat.",
+  "logs.networkFailed": "Network information is unavailable. Try again later.",
   "logs.breakdown": "Results",
   "logs.tlsUnknown": "Unknown reason",
   "logs.first": "First seen",
@@ -95,6 +115,10 @@ export default {
   "logs.tls.certificate": "Certificate error",
   "logs.tls.early_close": "Connection closed early",
   "logs.tls.timeout": "Handshake timed out",
+  "logs.tls.peer_handshake_failure": "Handshake failure alert from peer",
+  "logs.tls.peer_alert": "Other TLS alert from peer",
+  "logs.tls.tls_error": "Other TLS error",
+  "logs.tls.io_error": "Other I/O error",
   "logs.result.handshake_failed": "Handshake failed",
   "logs.targetPort": "Target port {port}",
   "logs.verified": "Verified identity",

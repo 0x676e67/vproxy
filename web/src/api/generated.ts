@@ -433,6 +433,13 @@ export interface components {
             username: string;
         };
         Name: string;
+        NetworkLookup: {
+            source_ip: string;
+        };
+        NetworkOrigin: {
+            asn: number;
+            holder: string | null;
+        };
         NodeAlertCoverage: {
             local_egress: boolean;
             local_management_https: boolean;
@@ -870,6 +877,10 @@ export interface components {
             readonly csrf_token: string;
             expires_at: number;
         };
+        SourceNetwork: {
+            asns: components["schemas"]["NetworkOrigin"][];
+            prefix: string | null;
+        };
         Target: {
             name: components["schemas"]["Name"];
             node_id: components["schemas"]["Id"];
@@ -908,7 +919,7 @@ export interface components {
             expected_revision: components["schemas"]["Revision"];
             state: components["schemas"]["TargetState"];
         };
-        TlsFailure: "protocol" | "certificate" | "early_close" | "timeout";
+        TlsFailure: "protocol" | "certificate" | "early_close" | "timeout" | "peer_handshake_failure" | "peer_alert" | "tls_error" | "io_error";
         TlsFailureCount: {
             count: components["schemas"]["Counter"];
             tls_failure: components["schemas"]["TlsFailure"] | null;
@@ -1255,6 +1266,8 @@ export const schemas = {
   LogStorage: {"properties":{"newest_at_unix_ms":{"oneOf":[{"$ref":"#/$defs/Counter"},{"type":"null"}]},"oldest_at_unix_ms":{"oneOf":[{"$ref":"#/$defs/Counter"},{"type":"null"}]},"used_bytes":{"oneOf":[{"$ref":"#/$defs/Counter"},{"type":"null"}]}},"required":["used_bytes","oldest_at_unix_ms","newest_at_unix_ms"],"type":"object"},
   LoginInput: {"additionalProperties":false,"properties":{"password":{"maxLength":1024,"pattern":"^[^\\u0000-\\u001f\\u007f-\\u009f]*$","type":"string","writeOnly":true,"x-vproxy-sensitive":true,"x-vproxy-utf8-max-bytes":1024},"username":{"maxLength":64,"minLength":1,"pattern":"^[A-Za-z0-9._-]+$","type":"string"}},"required":["username","password"],"type":"object"},
   Name: {"maxLength":128,"minLength":1,"not":{"pattern":"^[^\\S\\uFEFF]|[^\\S\\uFEFF]$"},"pattern":"^[^\\u0000-\\u001f\\u007f-\\u009f]+$","type":"string","x-vproxy-utf8-max-bytes":128},
+  NetworkLookup: {"additionalProperties":false,"properties":{"source_ip":{"type":"string"}},"required":["source_ip"],"type":"object"},
+  NetworkOrigin: {"properties":{"asn":{"format":"int32","minimum":0,"type":"integer"},"holder":{"type":["string","null"]}},"required":["asn","holder"],"type":"object"},
   NodeAlertCoverage: {"additionalProperties":false,"properties":{"local_egress":{"type":"boolean"},"local_management_https":{"type":"boolean"},"local_node_tls":{"type":"boolean"},"local_proxy_expected":{"type":"boolean"},"local_proxy_tls":{"type":"boolean"},"local_traffic":{"type":"boolean"}},"required":["local_egress","local_traffic","local_proxy_expected","local_management_https","local_node_tls","local_proxy_tls"],"type":"object"},
   NodeAlertIncident: {"allOf":[{"$ref":"#/$defs/AlertIncident"},{"if":{"properties":{"status":{"const":"recovered"}}},"then":{"properties":{"evidence_fresh":{"const":true}}}},{"if":{"properties":{"status":{"const":"unmonitored"}}},"then":{"properties":{"evidence_fresh":{"const":false}}}}],"properties":{"kind":{"enum":["egress_check","health_catalog","management_https","node_tls","proxy_tls","policy","traffic_checkpoint","traffic_continuity"],"type":"string"}}},
   NodeAlertPage: {"additionalProperties":false,"properties":{"active_count":{"maximum":6144,"minimum":0,"type":"integer"},"age_millis":{"oneOf":[{"$ref":"#/$defs/Counter"},{"type":"null"}]},"boot_id":{"$ref":"#/$defs/Id"},"collection_error":{"type":"boolean"},"coverage":{"$ref":"#/$defs/NodeAlertCoverage"},"dropped":{"$ref":"#/$defs/Counter"},"items":{"items":{"$ref":"#/$defs/NodeAlertIncident"},"maxItems":16,"type":"array"},"next_cursor":{"anyOf":[{"$ref":"#/$defs/AlertCursor"},{"type":"null"}]},"node_id":{"$ref":"#/$defs/Id"},"observed_at_unix_ms":{"oneOf":[{"$ref":"#/$defs/Counter"},{"type":"null"}]},"recent_count":{"maximum":256,"minimum":0,"type":"integer"},"revision":{"$ref":"#/$defs/PositiveCounter"}},"required":["node_id","boot_id","revision","observed_at_unix_ms","age_millis","collection_error","coverage","active_count","recent_count","dropped","items","next_cursor"],"type":"object"},
@@ -1325,6 +1338,7 @@ export const schemas = {
   RuntimeLogPage: {"properties":{"items":{"items":{"$ref":"#/$defs/RuntimeLogEntry"},"type":"array"},"truncated":{"type":"boolean"}},"required":["items","truncated"],"type":"object"},
   Sequence: {"maxLength":19,"pattern":"^(0|[1-9][0-9]{0,18})$","type":"string","x-vproxy-maximum-decimal":"9223372036854775807"},
   SessionView: {"additionalProperties":false,"properties":{"administrator":{"$ref":"#/$defs/AdministratorView"},"csrf_token":{"maxLength":43,"minLength":43,"pattern":"^[A-Za-z0-9_-]{43}$","readOnly":true,"type":"string","x-vproxy-sensitive":true},"expires_at":{"format":"int64","maximum":9007199254740991,"minimum":0,"type":"integer"}},"required":["administrator","csrf_token","expires_at"],"type":"object"},
+  SourceNetwork: {"properties":{"asns":{"items":{"$ref":"#/$defs/NetworkOrigin"},"type":"array"},"prefix":{"type":["string","null"]}},"required":["prefix","asns"],"type":"object"},
   Target: {"additionalProperties":false,"properties":{"name":{"$ref":"#/$defs/Name"},"node_id":{"$ref":"#/$defs/Id"},"observed":{"oneOf":[{"$ref":"#/$defs/TargetPosition"},{"type":"null"}]},"origin":{"$ref":"#/$defs/TargetOrigin"},"revision":{"$ref":"#/$defs/Revision"},"rollback_detected":{"type":"boolean"},"server_ip":{"$ref":"#/$defs/TargetServerIp"},"state":{"$ref":"#/$defs/TargetState"}},"required":["node_id","name","origin","server_ip","state","revision","observed","rollback_detected"],"type":"object"},
   TargetConfigureInput: {"additionalProperties":false,"properties":{"active":{"type":"boolean"},"expected_revision":{"$ref":"#/$defs/Revision"},"origin":{"$ref":"#/$defs/TargetOrigin"},"server_ip":{"$ref":"#/$defs/TargetServerIp"}},"required":["expected_revision","origin","active"],"type":"object"},
   TargetOrigin: {"format":"uri","maxLength":300,"minLength":1,"type":"string"},
@@ -1334,7 +1348,7 @@ export const schemas = {
   TargetServerIp: {"anyOf":[{"format":"ipv4","type":"string"},{"format":"ipv6","type":"string"},{"type":"null"}]},
   TargetState: {"enum":["active","paused","retired"],"type":"string"},
   TargetStateInput: {"additionalProperties":false,"properties":{"expected_revision":{"$ref":"#/$defs/Revision"},"state":{"$ref":"#/$defs/TargetState"}},"required":["expected_revision","state"],"type":"object"},
-  TlsFailure: {"enum":["protocol","certificate","early_close","timeout"],"type":"string"},
+  TlsFailure: {"enum":["protocol","certificate","early_close","timeout","peer_handshake_failure","peer_alert","tls_error","io_error"],"type":"string"},
   TlsFailureCount: {"properties":{"count":{"$ref":"#/$defs/Counter"},"tls_failure":{"oneOf":[{"$ref":"#/$defs/TlsFailure"},{"type":"null"}]}},"required":["tls_failure","count"],"type":"object"},
   TlsIdentityEntry: {"additionalProperties":false,"properties":{"certificate":{"oneOf":[{"$ref":"#/$defs/TlsLeafMetadata"},{"type":"null"}]},"id":{"oneOf":[{"$ref":"#/$defs/Id"},{"type":"null"}]},"protocol":{"oneOf":[{"enum":["http","https","socks5","masque","auto"],"type":"string"},{"type":"null"}]},"role":{"enum":["management","node","proxy"],"type":"string"},"source":{"enum":["manual","acme"],"type":"string"},"state":{"enum":["disabled","pending","unavailable","loaded"],"type":"string"},"valid_now":{"type":["boolean","null"]}},"required":["role","source","id","protocol","state","certificate","valid_now"],"type":"object"},
   TlsIdentityStatus: {"additionalProperties":false,"properties":{"entries":{"items":{"$ref":"#/$defs/TlsIdentityEntry"},"maxItems":18,"minItems":2,"type":"array"},"node_id":{"$ref":"#/$defs/Id"},"observed_at_unix_s":{"oneOf":[{"$ref":"#/$defs/TlsUnixSeconds"},{"type":"null"}]}},"required":["node_id","observed_at_unix_s","entries"],"type":"object"},
@@ -1528,6 +1542,7 @@ export const writes = {
   "/auth/login": {"method":"POST","status":200,"params":{},"response":"SessionView","input":"LoginInput"},
   "/auth/logout": {"method":"POST","status":204,"params":{},"response":null,"input":"Empty"},
   "/auth/password": {"method":"POST","status":204,"params":{},"response":null,"input":"PasswordInput"},
+  "/logs/access/network": {"method":"POST","status":200,"params":{},"response":"SourceNetwork","input":"NetworkLookup"},
   "/notifications/webhook": {"method":"POST","status":200,"params":{},"response":"WebhookStatus","input":"WebhookChange"},
   "/notifications/webhook/retry": {"method":"POST","status":200,"params":{},"response":"WebhookStatus","input":"WebhookRetry"},
   "/proxy/changes": {"method":"POST","status":200,"params":{},"response":"ProxyChangeResult","input":"Input_ProxyEdit"},

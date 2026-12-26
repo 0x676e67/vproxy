@@ -5,7 +5,7 @@ use crate::server::activity::TlsFailure;
 
 // At most 32,768 sources, outcome groups and TLS groups each. With five-digit
 // counts and up to 20 timestamp digits, compact JSON needs at most
-// 30 + 32,768 * (262 + 54 + 46) bytes, including separators.
+// 30 + 32,768 * (262 + 54 + 57) bytes, including separators.
 const MAX_RESPONSE_BYTES: usize = 12 * 1024 * 1024;
 
 #[derive(Serialize, utoipa::ToSchema)]

@@ -1,5 +1,6 @@
 //! Local administrator reads. These routes have no registered-target mount.
 
+pub(super) mod network;
 pub(super) mod runtime;
 pub(super) mod storage;
 pub(super) mod summary;

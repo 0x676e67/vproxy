@@ -257,23 +257,29 @@ where
     }
 }
 
-// Classify only errors observed while accepting TLS. Generic handshake alerts
-// do not identify a certificate or protocol problem.
+// A peer's handshake_failure alert does not identify a certificate or
+// protocol problem. Preserve the error source without logging its contents.
 // https://www.rfc-editor.org/rfc/rfc8446.html#section-6.2
-fn tls_failure(error: &io::Error) -> Option<TlsFailure> {
+fn tls_failure(error: &io::Error) -> TlsFailure {
     use io::ErrorKind;
     use rustls::{AlertDescription as Alert, Error as TlsError};
 
     match error.kind() {
-        ErrorKind::TimedOut => return Some(TlsFailure::Timeout),
+        ErrorKind::TimedOut => return TlsFailure::Timeout,
         ErrorKind::UnexpectedEof
         | ErrorKind::ConnectionReset
         | ErrorKind::ConnectionAborted
-        | ErrorKind::BrokenPipe => return Some(TlsFailure::EarlyClose),
+        | ErrorKind::BrokenPipe => return TlsFailure::EarlyClose,
         _ => {}
     }
-    match error.get_ref()?.downcast_ref::<TlsError>()? {
-        TlsError::AlertReceived(Alert::CloseNotify) => Some(TlsFailure::EarlyClose),
+    let Some(error) = error
+        .get_ref()
+        .and_then(|cause| cause.downcast_ref::<TlsError>())
+    else {
+        return TlsFailure::IoError;
+    };
+    match error {
+        TlsError::AlertReceived(Alert::CloseNotify) => TlsFailure::EarlyClose,
         TlsError::InvalidCertificate(_)
         | TlsError::NoCertificatesPresented
         | TlsError::InvalidCertRevocationList(_)
@@ -289,7 +295,7 @@ fn tls_failure(error: &io::Error) -> Option<TlsFailure> {
             | Alert::BadCertificateStatusResponse
             | Alert::BadCertificateHashValue
             | Alert::CertificateRequired,
-        ) => Some(TlsFailure::Certificate),
+        ) => TlsFailure::Certificate,
         TlsError::InvalidMessage(_)
         | TlsError::InappropriateMessage { .. }
         | TlsError::InappropriateHandshakeMessage { .. }
@@ -308,8 +314,10 @@ fn tls_failure(error: &io::Error) -> Option<TlsFailure> {
             | Alert::MissingExtension
             | Alert::UnsupportedExtension
             | Alert::NoApplicationProtocol,
-        ) => Some(TlsFailure::Protocol),
-        _ => None,
+        ) => TlsFailure::Protocol,
+        TlsError::AlertReceived(Alert::HandshakeFailure) => TlsFailure::PeerHandshakeFailure,
+        TlsError::AlertReceived(_) => TlsFailure::PeerAlert,
+        _ => TlsFailure::TlsError,
     }
 }
 
@@ -332,7 +340,7 @@ where
                 Ok(stream) => stream,
                 Err(error) => {
                     let mut decision = attempt();
-                    decision.tls_failure = tls_failure(&error);
+                    decision.tls_failure = Some(tls_failure(&error));
                     decision.record(Outcome::TlsFailed, None);
                     tracing::debug!(kind = ?error.kind(), "[HTTP] failed to accept connection");
                     return;
@@ -1065,16 +1073,17 @@ mod security_tests {
         // https://www.rfc-editor.org/rfc/rfc8446.html#section-6
         let alert = |code: AlertDescription| [21, 3, 3, 0, 2, 2, u8::from(code)];
         for (input, expected) in [
+            (b"GET / HTTP/1.1\r\n\r\n".as_slice(), TlsFailure::Protocol),
+            (&alert(AlertDescription::UnknownCA), TlsFailure::Certificate),
             (
-                b"GET / HTTP/1.1\r\n\r\n".as_slice(),
-                Some(TlsFailure::Protocol),
+                &alert(AlertDescription::HandshakeFailure),
+                TlsFailure::PeerHandshakeFailure,
             ),
             (
-                &alert(AlertDescription::UnknownCA),
-                Some(TlsFailure::Certificate),
+                &alert(AlertDescription::InternalError),
+                TlsFailure::PeerAlert,
             ),
-            (&alert(AlertDescription::HandshakeFailure), None),
-            (b"", Some(TlsFailure::EarlyClose)),
+            (b"", TlsFailure::EarlyClose),
         ] {
             let (mut peer, stream) = tokio::io::duplex(128);
             peer.write_all(input).await.unwrap();
@@ -1085,8 +1094,13 @@ mod security_tests {
         let (_idle, stream) = tokio::io::duplex(128);
         let immediate = RustlsAcceptor::new(config, Duration::ZERO);
         let error = immediate.accept(stream).await.err().unwrap();
-        assert_eq!(tls_failure(&error), Some(TlsFailure::Timeout));
-        assert_eq!(tls_failure(&io::ErrorKind::InvalidData.into()), None);
+        assert_eq!(tls_failure(&error), TlsFailure::Timeout);
+        let error = io::Error::new(io::ErrorKind::InvalidData, rustls::Error::DecryptError);
+        assert_eq!(tls_failure(&error), TlsFailure::TlsError);
+        assert_eq!(
+            tls_failure(&io::ErrorKind::InvalidData.into()),
+            TlsFailure::IoError
+        );
     }
 
     #[tokio::test]

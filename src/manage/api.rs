@@ -47,6 +47,7 @@ fn definition() -> OpenApiRouter<Arc<AppState>> {
         .merge(notifications::definition())
         .routes(routes!(logs::access_log))
         .routes(routes!(logs::summary::access_summary))
+        .routes(routes!(logs::network::source_network))
         .routes(routes!(logs::runtime::runtime_log))
         .routes(routes!(logs::storage::log_storage))
         .routes(routes!(logs::audit_log))
@@ -1914,6 +1915,7 @@ mod tests {
             );
         }
         for path in [
+            "/api/v1/logs/access/network",
             "/api/v1/proxy/user-operations",
             "/api/v1/targets/AAAAAAAAAAAAAAAAAAAAAA/proxy/changes",
         ] {
@@ -1953,6 +1955,24 @@ mod tests {
                 .insert("x-csrf-token", "c".repeat(43).parse().unwrap());
             req
         };
+        for ip in [
+            "127.0.0.1",
+            "10.0.0.1",
+            "::ffff:10.0.0.1",
+            "fe80::1",
+            "fd00::1",
+        ] {
+            let req = authorized(
+                "/api/v1/logs/access/network",
+                &format!(r#"{{"source_ip":"{ip}"}}"#),
+            );
+            assert_error(
+                app.call(req).await,
+                StatusCode::BAD_REQUEST,
+                "non_public_source",
+            )
+            .await;
+        }
         let node = &app.state.node.node_id;
         let endpoint = |data: serde_json::Value| {
             serde_json::json!({

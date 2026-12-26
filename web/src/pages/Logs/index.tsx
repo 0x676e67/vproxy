@@ -41,7 +41,7 @@ import JournalSearch, {
   type JournalFilter,
 } from "./JournalSearch";
 import { downloadLog, LogStorage, LogTime } from "./LogTools";
-import AccessSummary from "./AccessSummary";
+import AccessSummary, { filterSources } from "./AccessSummary";
 import "./logs.css";
 
 type AccessPage = ReadResult<"/logs/access">;
@@ -523,7 +523,11 @@ function Workspace() {
       ? audit.value.items.filter((entry) => entry.source === source)
       : audit.value.items,
   };
-  const summaryPage = summary.value;
+  const quickFilter = accessFilter.summary ?? "all";
+  const summaryPage = summary.value && {
+    ...summary.value,
+    items: filterSources(summary.value.items, quickFilter),
+  };
   const page = {
     access: accessPage,
     access_summary: summaryPage,
@@ -545,6 +549,7 @@ function Workspace() {
             exported_at_unix_ms: String(Date.now()),
             query: page.query,
             source_filter: source || undefined,
+            quick_filter: log === "access_summary" ? quickFilter : undefined,
             truncated: page.truncated,
             items: page.items,
           },
@@ -666,6 +671,10 @@ function Workspace() {
                   {summaryPage && (
                     <AccessSummary
                       page={summaryPage}
+                      filter={quickFilter}
+                      setFilter={(summary) =>
+                        setAccessFilter({ ...accessFilter, summary })
+                      }
                       hidden={!!detail}
                       disabled={!ready}
                       inspect={(source_ip) => {

@@ -32,13 +32,24 @@ The activity list includes the listener port, protocol, outcome and, when
 available, HTTP status and target port. It omits full destinations, URLs,
 request headers and content. Proxy decisions do not enter management SQLite.
 
-Filter by `outcome=tls_failed` to investigate HTTPS proxy handshakes. The
-`tls_failure` field identifies a TLS protocol or negotiation error (`protocol`),
-a certificate error or alert (`certificate`), a connection that closed during
-the handshake (`early_close`) or a timeout reported by the underlying I/O
-(`timeout`). Logging adds no handshake deadline. Older records, unclassified
-failures and other outcomes return `null`. These categories do not establish
-the peer's intent.
+Filter by `outcome=tls_failed` to investigate HTTPS proxy handshakes.
+The `tls_failure` field records the most specific category available.
+
+| Category | Evidence at the proxy |
+| --- | --- |
+| `protocol` | A TLS message or negotiation error, such as an incompatible version. |
+| `certificate` | A certificate error or certificate-related alert from the peer. |
+| `early_close` | The connection closed or reset during the handshake. |
+| `timeout` | The handshake or underlying I/O timed out. Logging adds no deadline. |
+| `peer_handshake_failure` | The peer sent a generic [handshake failure alert](https://www.rfc-editor.org/rfc/rfc8446.html#section-6.2). The alert does not specify why. |
+| `peer_alert` | The peer sent another TLS alert outside the categories above. |
+| `tls_error` | The TLS library reported another error. |
+| `io_error` | The proxy received another I/O error without a typed TLS cause. |
+
+Other outcomes and older records without a category return `null`. Access
+records omit raw errors, server names, certificates and handshake data.
+A sequence of requests from one IP cannot recover a missing cause or
+establish intent.
 
 ## Summarize proxy activity by source
 
@@ -48,6 +59,18 @@ listed IP had at least one rejection. Its totals still include all other
 decisions in that interval. Select an IP to inspect up to 128 decisions
 with the same time range and no outcome filter. Choose **Back to IP summary**
 to compare another source.
+
+Quick filters narrow the loaded IPs without another journal query. Choose
+**TLS failures ≥ 2** or **Invalid credentials ≥ 2** to find repeated failures.
+An authentication challenge without credentials does not count as a rejection.
+**TLS failure + auth challenge** requires both outcomes from the same IP in
+the interval. **No verification recorded** means the scan found zero verified
+decisions for that IP. An incomplete scan can miss verified activity.
+
+Choose **All** to clear the quick filter and keep the original search.
+Each selected IP keeps all its counts. The JSON export includes matching
+IPs across all pages and records the selection in `quick_filter` separately
+from the journal `query`.
 
 The summary lists every matching IP in the scan, sorted by descending
 `count`, then IP address. Counts and journal receipt times in Unix
@@ -63,6 +86,33 @@ milliseconds are decimal strings in the API and JSON export.
 - `outcomes` lists nonzero counts. `tls_failures` breaks down the
   `tls_failed` count by reason, with `null` for unknown reasons. These
   failures already count toward the total.
+
+### Look up one source network
+
+In the IP summary, choose **Network info**. Check the address and recipient
+before selecting **Query RIPEstat**. The management server sends that one
+public IP over HTTPS to [RIPEstat](https://stat.ripe.net/docs/data-api/api-endpoints/prefix-overview.html).
+Opening logs or details, filtering, refreshing and exporting never trigger a
+lookup. Vproxy keeps lookup results out of logs, storage and JSON exports.
+
+The result shows the latest visible routing prefix, all reported origin ASNs
+and their holders where known. Routing can change after an event. The
+holder's name alone cannot tell you who sent a request or why. For a possible
+network measurement, you can also compare the IP with
+[Censys's published ranges](https://docs.censys.com/docs/opt-out-of-data-collection).
+
+The local administrator API uses `POST /api/v1/logs/access/network` with
+the session cookie, matching `Origin`, `X-CSRF-Token` and a JSON body such as
+`{"source_ip":"193.0.6.139"}`. Send no query parameters.
+
+- HTTP 200 returns `prefix` and an `asns` array. Each item contains an
+  integer `asn` and a nullable `holder`. No visible announcement gives
+  `{"prefix":null,"asns":[]}`.
+- HTTP 400 `non_public_source` blocks local and special-purpose addresses
+  before contacting RIPEstat.
+- HTTP 503 `source_network_unavailable` means the lookup failed. Each request
+  allows five seconds and a 16 KiB provider response. You can still inspect
+  and export logs.
 
 ## Check runtime events and storage
 
