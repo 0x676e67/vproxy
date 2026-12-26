@@ -41,6 +41,7 @@ import JournalSearch, {
   type JournalFilter,
 } from "./JournalSearch";
 import { downloadLog, LogStorage, LogTime } from "./LogTools";
+import AccessSummary from "./AccessSummary";
 import "./logs.css";
 
 type AccessPage = ReadResult<"/logs/access">;
@@ -443,15 +444,33 @@ function Workspace() {
   });
   const auditQuery = selection.tab === "audit" ? selection.query : undefined;
   const source = selection.tab === "audit" ? selection.source : undefined;
-  const access = useSessionRead(
+  const { detail } = accessFilter;
+  const showingSummary = accessFilter.summary && !detail;
+  const log = tab === "access" && showingSummary ? "access_summary" : tab;
+  const summary = useSessionRead(
     useCallback(
       async (client, signal) => {
-        const query = journalQuery(accessFilter.query, accessFilter.minutes);
-        return { ...(await client.accessLog(query, signal)), query };
+        const query = journalQuery(
+          accessFilter.query,
+          accessFilter.minutes,
+          true,
+        );
+        return { ...(await client.accessSummary(query, signal)), query };
       },
       [accessFilter.query, accessFilter.minutes],
     ),
-    { retain: "failure" },
+    { enabled: !!accessFilter.summary, retain: "loading" },
+  );
+  const access = useSessionRead(
+    useCallback(
+      async (client, signal) => {
+        const query =
+          detail ?? journalQuery(accessFilter.query, accessFilter.minutes);
+        return { ...(await client.accessLog(query, signal)), query };
+      },
+      [accessFilter.query, accessFilter.minutes, detail],
+    ),
+    { enabled: !showingSummary, retain: "failure" },
   );
   const runtime = useSessionRead(
     useCallback(
@@ -471,12 +490,19 @@ function Workspace() {
     { enabled: !!auditQuery, retain: "failure" },
   );
 
-  const { refresh, blocked, loading, error } = { access, runtime, audit }[tab];
+  const { refresh, blocked, loading, error } = {
+    access,
+    access_summary: summary,
+    runtime,
+    audit,
+  }[log];
   const seconds = tab === "audit" ? 30 : 5;
   const filter = tab === "runtime" ? runtimeFilter : accessFilter;
   const draft = selection.tab === "audit" ? selection.editing : filter.editing;
   const pollable =
-    !error && !draft && (tab === "audit" || !filter.query.until_unix_ms);
+    !error &&
+    !draft &&
+    (tab === "audit" || (!filter.summary && !filter.query.until_unix_ms));
   useEffect(() => {
     if (!automatic || !pollable || blocked || loading || dialog) return;
     const timer = setInterval(() => {
@@ -497,20 +523,24 @@ function Workspace() {
       ? audit.value.items.filter((entry) => entry.source === source)
       : audit.value.items,
   };
-  const page = { access: accessPage, runtime: runtime.value, audit: auditPage }[
-    tab
-  ];
-  const exportable =
-    !blocked && !draft && !loading && !error && !!page?.items.length;
+  const summaryPage = summary.value;
+  const page = {
+    access: accessPage,
+    access_summary: summaryPage,
+    runtime: runtime.value,
+    audit: auditPage,
+  }[log];
+  const ready = !blocked && !draft && !loading && !error;
+  const exportable = ready && !!page?.items.length;
   const close = () => setDialog(null);
   function save() {
     if (!exportable) return;
     try {
       downloadLog(
-        tab,
+        log,
         JSON.stringify(
           {
-            log: tab,
+            log,
             scope: "loaded_results",
             exported_at_unix_ms: String(Date.now()),
             query: page.query,
@@ -611,11 +641,43 @@ function Workspace() {
               label: t("logs.access"),
               children: (
                 <Flex vertical gap={16}>
+                  {detail && (
+                    <Button
+                      autoFocus
+                      className="log-back"
+                      icon={<ArrowLeftOutlined aria-hidden />}
+                      onClick={() =>
+                        setAccessFilter({
+                          ...accessFilter,
+                          detail: undefined,
+                          editing: false,
+                        })
+                      }
+                    >
+                      {t("logs.backToSummary")}
+                    </Button>
+                  )}
                   <JournalSearch
+                    key={detail?.source_ip ?? "access"}
                     filter={accessFilter}
                     update={setAccessFilter}
                   />
                   {tab === "access" && notice}
+                  {summaryPage && (
+                    <AccessSummary
+                      page={summaryPage}
+                      hidden={!!detail}
+                      disabled={!ready}
+                      inspect={(source_ip) => {
+                        const { since_unix_ms, until_unix_ms } =
+                          summaryPage.query;
+                        setAccessFilter({
+                          ...accessFilter,
+                          detail: { source_ip, since_unix_ms, until_unix_ms },
+                        });
+                      }}
+                    />
+                  )}
                   {accessPage && (
                     <AccessLog
                       page={accessPage}
@@ -698,7 +760,10 @@ function Workspace() {
       <LogStorage open={dialog === "storage"} close={close} />
       <Modal
         open={dialog === "export" || dialog === "failed"}
-        title={t("logs.exportTitle", { count: page?.items.length ?? 0 })}
+        title={t(
+          log === "access_summary" ? "logs.exportSummary" : "logs.exportTitle",
+          { count: page?.items.length ?? 0 },
+        )}
         okText={t("logs.export")}
         cancelText={t("logs.cancel")}
         okButtonProps={{ disabled: !exportable }}
@@ -708,7 +773,13 @@ function Workspace() {
         <Flex vertical gap={12}>
           <span>{t("logs.privacy")}</span>
           {page?.truncated && (
-            <Alert showIcon type="warning" title={t("logs.exportGap")} />
+            <Alert
+              showIcon
+              type="warning"
+              title={t(
+                log === "access_summary" ? "logs.summaryGap" : "logs.exportGap",
+              )}
+            />
           )}
           {dialog === "failed" && (
             <Alert showIcon type="error" title={t("logs.exportFailed")} />

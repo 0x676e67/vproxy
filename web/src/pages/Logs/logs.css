@@ -46,9 +46,35 @@
   padding-inline: 0;
 }
 
+.logs-page .log-back {
+  align-self: flex-start;
+}
+
+.logs-page .log-ip {
+  height: auto;
+  max-width: 100%;
+  padding-inline: 0;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-align: start;
+}
+
+.logs-page .log-tls {
+  padding-inline-start: 12px;
+}
+
+.logs-page .log-summary .ant-pagination {
+  flex-wrap: wrap;
+  row-gap: 8px;
+}
+
 .logs-page .ant-table-cell time {
   display: inline-block;
   max-width: 13ch;
+}
+
+.logs-page .log-summary .ant-table-cell time {
+  max-width: 100%;
 }
 
 @media (max-width: 900px) {
@@ -76,14 +102,14 @@
 
 @media (max-width: 480px) {
   .logs-page
-    :is(.log-audit, .log-runtime)
+    :is(.log-audit, .log-runtime, .log-summary)
     tr.ant-table-row
     td.ant-table-cell:nth-child(n + 3) {
     display: block;
   }
 
   .logs-page
-    :is(.log-audit, .log-runtime)
+    :is(.log-audit, .log-runtime, .log-summary)
     td.ant-table-cell:nth-child(n + 3)::before {
     display: block;
   }

@@ -4,16 +4,35 @@ import { enums, type Query, type Schema } from "../../api/contract";
 import { useMessages } from "../../hooks/useMessages";
 
 export type JournalFilter = {
-  query: Query<"/logs/access"> | Query<"/logs/runtime">;
+  query:
+    | Query<"/logs/access">
+    | Query<"/logs/access/summary">
+    | Query<"/logs/runtime">;
   minutes: number;
   editing?: boolean;
+  summary?: boolean;
+  detail?: Query<"/logs/access">;
 };
 
-// Bind the exact rolling start to each read so an export can reuse it.
-export function journalQuery(query: JournalFilter["query"], minutes: number) {
-  return minutes
-    ? { ...query, since_unix_ms: String(Date.now() - minutes * 60_000) }
-    : query;
+// Freeze open-ended summaries so later activity cannot enter the drill-down.
+export function journalQuery(
+  query: JournalFilter["query"],
+  minutes: number,
+  summary = false,
+) {
+  if (!minutes && !summary) return query;
+  const now = Date.now();
+  return {
+    ...query,
+    since_unix_ms: minutes
+      ? String(now - minutes * 60_000)
+      : query.since_unix_ms,
+    until_unix_ms: query.until_unix_ms ?? (summary ? String(now) : undefined),
+  };
+}
+
+function utcInput(value?: string) {
+  return value ? new Date(Number(value)).toISOString().slice(0, -1) : "";
 }
 
 export default function JournalSearch({
@@ -31,11 +50,22 @@ export default function JournalSearch({
   };
   const [level, setLevel] = useState<Schema<"RuntimeLogLevel"> | "">("");
   const { t } = useMessages();
-  const [source, setSource] = useState("");
-  const [period, setPeriod] = useState<number | "custom">(0);
-  const [outcome, setOutcome] = useState<Schema<"AccessOutcome"> | "">("");
-  const [since, setSince] = useState("");
-  const [until, setUntil] = useState("");
+  const initial = filter.detail ?? filter.query;
+  const [source, setSource] = useState(
+    "source_ip" in initial ? (initial.source_ip ?? "") : "",
+  );
+  const [since, setSince] = useState(() => utcInput(initial.since_unix_ms));
+  const [until, setUntil] = useState(() => utcInput(initial.until_unix_ms));
+  const [period, setPeriod] = useState<number | "custom">(
+    since || until ? "custom" : filter.minutes,
+  );
+  const [outcome, setOutcome] = useState<Schema<"AccessOutcome"> | "">(
+    "has_outcome" in initial
+      ? (initial.has_outcome ?? "")
+      : "outcome" in initial
+        ? (initial.outcome ?? "")
+        : "",
+  );
   const custom = period === "custom";
   // The inputs and table use the same UTC clock, independent of the browser zone.
   const start = custom && since ? Date.parse(`${since}Z`) : undefined;
@@ -52,14 +82,18 @@ export default function JournalSearch({
           since_unix_ms: start?.toString(),
           until_unix_ms: end?.toString(),
         };
+        const summary =
+          (event.nativeEvent as SubmitEvent).submitter?.getAttribute(
+            "value",
+          ) === "summary";
+        const source_ip = source.trim() || undefined;
         update({
           query: runtime
             ? { ...times, level: level || undefined }
-            : {
-                ...times,
-                source_ip: source.trim() || undefined,
-                outcome: outcome || undefined,
-              },
+            : summary
+              ? { ...times, source_ip, has_outcome: outcome || undefined }
+              : { ...times, source_ip, outcome: outcome || undefined },
+          summary,
           minutes: custom ? 0 : period,
         });
       }}
@@ -180,10 +214,15 @@ export default function JournalSearch({
             </div>
           </>
         )}
-        <Flex gap={8}>
+        <Flex gap={8} wrap>
           <Button type="primary" htmlType="submit" disabled={invalidRange}>
             {t("logs.search")}
           </Button>
+          {!runtime && (
+            <Button htmlType="submit" value="summary" disabled={invalidRange}>
+              {t("logs.summarize")}
+            </Button>
+          )}
           <Button htmlType="reset">{t("logs.reset")}</Button>
         </Flex>
       </Flex>

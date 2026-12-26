@@ -3,6 +3,26 @@ import type zh from "./zh";
 export default {
   "menu.logs": "Logs & audit",
   "logs.access": "Proxy activity",
+  "logs.summarize": "Summarize by IP",
+  "logs.backToSummary": "Back to IP summary",
+  "logs.summaryScope":
+    "{count, plural, one {# source} other {# sources}}. Select an IP for details.",
+  "logs.summaryResult":
+    "Each IP had at least one “{result}” result. Counts include all results in the time range.",
+  "logs.summaryGap":
+    "Some journal entries could not be read. Sources, counts and time ranges may be incomplete. Narrow the search.",
+  "logs.noSources": "No matching sources in the retained local journal",
+  "logs.decisions": "{count, plural, one {# decision} other {# decisions}}",
+  "logs.breakdown": "Results",
+  "logs.tlsUnknown": "Unknown reason",
+  "logs.first": "First seen",
+  "logs.last": "Last seen",
+  "logs.authentication": "Authentication",
+  "logs.verifiedCount":
+    "Verified {count, plural, one {# time} other {# times}}",
+  "logs.lastVerified": "Last verified activity (UTC)",
+  "logs.exportSummary":
+    "Export the summary for {count, plural, one {# loaded source} other {# loaded sources}}?",
   "logs.audit": "Audit log",
   "logs.runtime": "Runtime logs",
   "logs.level": "Level",
@@ -51,7 +71,7 @@ export default {
   "logs.invalidRuntimeQuery":
     "Check the log level and time range, then search again.",
   "logs.invalidRange": "The end time must be later than the start time.",
-  "logs.pending": "Select Search to apply the new filters.",
+  "logs.pending": "Filter changes haven’t been applied.",
   "logs.noMatch": "No matches in the returned records",
   "logs.source": "Source IP",
   "logs.allSources": "IPv4 / IPv6",

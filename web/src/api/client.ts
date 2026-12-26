@@ -547,6 +547,10 @@ export class ManagementClient {
     return this.get("/logs/access", signal, { query });
   }
 
+  accessSummary(query: Query<"/logs/access/summary">, signal: AbortSignal) {
+    return this.get("/logs/access/summary", signal, { query });
+  }
+
   auditLog(query: Query<"/logs/audit">, signal: AbortSignal) {
     return this.get("/logs/audit", signal, { query });
   }

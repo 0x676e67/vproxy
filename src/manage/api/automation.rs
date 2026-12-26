@@ -255,6 +255,7 @@ mod tests {
             (Method::POST, USERS),
             (Method::GET, "/api/v1/targets"),
             (Method::GET, "/api/v1/logs/access"),
+            (Method::GET, "/api/v1/logs/access/summary"),
             (Method::GET, "/api/v1/logs/runtime"),
             (Method::GET, "/api/v1/logs/storage"),
             (Method::GET, "/api/v1/logs/audit"),

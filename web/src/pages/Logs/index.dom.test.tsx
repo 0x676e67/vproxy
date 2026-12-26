@@ -285,6 +285,78 @@ it("queries journal time and outcome, polling a rolling window only while it is 
   await screen.findByText(messages["logs.noAudit"]);
 });
 
+it("exports all outcomes for matching IPs and opens details in the same frozen window", async () => {
+  vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"] });
+  const ip = "2001:db8::1";
+  const last = String(Date.now() - 1000);
+  const summary: ReadResult<"/logs/access/summary"> = {
+    truncated: true,
+    items: [
+      {
+        source_ip: ip,
+        count: "137",
+        first_at_unix_ms: String(Date.now() - 8000),
+        last_at_unix_ms: last,
+        verified_count: "1",
+        last_verified_at_unix_ms: last,
+        outcomes: [
+          { outcome: "denied", count: "136" },
+          { outcome: "upstream_failed", count: "1" },
+        ],
+        tls_failures: [],
+      },
+    ],
+  };
+  const urls: URL[] = [];
+  vi.stubGlobal("fetch", async (url: string) => {
+    if (url === "/api/v1/auth/session") return jsonResponse(sessionFixture());
+    const request = new URL(url, location.href);
+    urls.push(request);
+    return jsonResponse(
+      request.pathname === "/api/v1/logs/access/summary"
+        ? summary
+        : { items: [], truncated: false },
+    );
+  });
+  renderLogs();
+  await screen.findByText(messages["logs.noAccess"]);
+  fireEvent.mouseDown(screen.getByLabelText(messages["logs.period"]));
+  fireEvent.click(
+    await screen.findByText(messages["logs.minutes"].replace("{minutes}", "5")),
+  );
+  fireEvent.mouseDown(screen.getByLabelText(messages["logs.result"]));
+  fireEvent.click(await screen.findByText(messages["logs.result.denied"]));
+  const bounds = {
+    since_unix_ms: String(Date.now() - 300_000),
+    until_unix_ms: String(Date.now()),
+  };
+  fireEvent.click(
+    screen.getByRole("button", { name: messages["logs.summarize"] }),
+  );
+  const origin = await screen.findByRole("button", { name: ip });
+  const query = { ...bounds, has_outcome: "denied" };
+  expect(Object.fromEntries(urls[1].searchParams)).toEqual(query);
+  expect(screen.getByText(messages["logs.summaryGap"])).toBeTruthy();
+  await act(() => vi.advanceTimersByTimeAsync(30_000));
+  expect(await exportedJson()).toMatchObject({
+    log: "access_summary",
+    query,
+    ...summary,
+  });
+  fireEvent.click(origin);
+  await screen.findByText(messages["logs.noAccess"]);
+  expect(Object.fromEntries(urls[2].searchParams)).toEqual({
+    ...bounds,
+    source_ip: ip,
+  });
+  expect(screen.getByDisplayValue(ip)).toBeTruthy();
+  fireEvent.click(
+    screen.getByRole("button", { name: messages["logs.backToSummary"] }),
+  );
+  expect(document.activeElement).toBe(origin);
+  expect(urls).toHaveLength(3);
+});
+
 it("exports the loaded runtime window without rereading it and checks storage only on demand", async () => {
   vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"] });
   const runtime: ReadResult<"/logs/runtime"> = {

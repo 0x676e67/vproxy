@@ -21,6 +21,20 @@ export interface components {
         };
         AccessOutcome: "authentication_required" | "invalid_credentials" | "denied" | "unavailable" | "invalid_request" | "upstream_failed" | "established" | "tls_failed" | "handshake_failed";
         AccessProtocol: "http" | "https" | "socks5" | "masque";
+        AccessSummary: {
+            count: components["schemas"]["Counter"];
+            first_at_unix_ms: components["schemas"]["Counter"];
+            last_at_unix_ms: components["schemas"]["Counter"];
+            last_verified_at_unix_ms: components["schemas"]["Counter"] | null;
+            outcomes: components["schemas"]["OutcomeCount"][];
+            source_ip: string;
+            tls_failures: components["schemas"]["TlsFailureCount"][];
+            verified_count: components["schemas"]["Counter"];
+        };
+        AccessSummaryPage: {
+            items: components["schemas"]["AccessSummary"][];
+            truncated: boolean;
+        };
         AcmeCertificate: {
             available: boolean;
             not_after_unix_s: components["schemas"]["Counter"];
@@ -513,6 +527,10 @@ export interface components {
                 state?: "saved" | "rejected";
             };
         };
+        OutcomeCount: {
+            count: components["schemas"]["Counter"];
+            outcome: components["schemas"]["AccessOutcome"];
+        };
         Page_Address_Id: {
             items: components["schemas"]["Address"][];
             next_cursor: components["schemas"]["Id"] | null;
@@ -891,6 +909,10 @@ export interface components {
             state: components["schemas"]["TargetState"];
         };
         TlsFailure: "protocol" | "certificate" | "early_close" | "timeout";
+        TlsFailureCount: {
+            count: components["schemas"]["Counter"];
+            tls_failure: components["schemas"]["TlsFailure"] | null;
+        };
         TlsIdentityEntry: {
             certificate: components["schemas"]["TlsLeafMetadata"] | null;
             id: components["schemas"]["Id"] | null;
@@ -1084,6 +1106,12 @@ export interface components {
             since_unix_ms?: components["schemas"]["Counter"];
             until_unix_ms?: components["schemas"]["Counter"];
         };
+        access_summary_query: {
+            source_ip?: string;
+            has_outcome?: components["schemas"]["AccessOutcome"];
+            since_unix_ms?: components["schemas"]["Counter"];
+            until_unix_ms?: components["schemas"]["Counter"];
+        };
         audit_log_query: {
             resource_id?: components["schemas"]["Id"];
             policy_revision?: components["schemas"]["Revision"];
@@ -1159,6 +1187,8 @@ export const schemas = {
   AccessLogPage: {"properties":{"items":{"items":{"$ref":"#/$defs/AccessLogEntry"},"type":"array"},"truncated":{"type":"boolean"}},"required":["items","truncated"],"type":"object"},
   AccessOutcome: {"enum":["authentication_required","invalid_credentials","denied","unavailable","invalid_request","upstream_failed","established","tls_failed","handshake_failed"],"type":"string"},
   AccessProtocol: {"enum":["http","https","socks5","masque"],"type":"string"},
+  AccessSummary: {"properties":{"count":{"$ref":"#/$defs/Counter"},"first_at_unix_ms":{"$ref":"#/$defs/Counter"},"last_at_unix_ms":{"$ref":"#/$defs/Counter"},"last_verified_at_unix_ms":{"oneOf":[{"$ref":"#/$defs/Counter"},{"type":"null"}]},"outcomes":{"items":{"$ref":"#/$defs/OutcomeCount"},"type":"array"},"source_ip":{"type":"string"},"tls_failures":{"items":{"$ref":"#/$defs/TlsFailureCount"},"type":"array"},"verified_count":{"$ref":"#/$defs/Counter"}},"required":["source_ip","count","first_at_unix_ms","last_at_unix_ms","verified_count","last_verified_at_unix_ms","outcomes","tls_failures"],"type":"object"},
+  AccessSummaryPage: {"properties":{"items":{"items":{"$ref":"#/$defs/AccessSummary"},"type":"array"},"truncated":{"type":"boolean"}},"required":["items","truncated"],"type":"object"},
   AcmeCertificate: {"additionalProperties":false,"properties":{"available":{"type":"boolean"},"not_after_unix_s":{"$ref":"#/$defs/Counter"},"not_before_unix_s":{"$ref":"#/$defs/Counter"}},"required":["not_before_unix_s","not_after_unix_s","available"],"type":"object"},
   AcmeChallenge: {"enum":["tls-alpn-01","http-01"],"type":"string"},
   AcmeEnvironment: {"enum":["staging","production"],"type":"string"},
@@ -1239,6 +1269,7 @@ export const schemas = {
   OperationResult: {"additionalProperties":false,"else":{"properties":{"user_id":{"$ref":"#/$defs/Id"}}},"if":{"properties":{"action":{"const":"create_user"},"result":{"properties":{"state":{"not":{"const":"saved"}}}}}},"properties":{"action":{"enum":["create_user","update_user","set_user_active","delete_user"],"type":"string"},"expected_epoch":{"$ref":"#/$defs/Revision"},"expected_revision":{"$ref":"#/$defs/Revision"},"id":{"$ref":"#/$defs/Id"},"node_id":{"$ref":"#/$defs/Id"},"result":{"$ref":"#/$defs/OperationState"},"sequence":{"$ref":"#/$defs/Revision"},"user_id":{"oneOf":[{"$ref":"#/$defs/Id"},{"type":"null"}]}},"required":["id","node_id","sequence","expected_revision","expected_epoch","action","user_id","result"],"then":{"properties":{"user_id":{"type":"null"}}},"type":"object"},
   OperationState: {"oneOf":[{"additionalProperties":false,"properties":{"state":{"enum":["reserved"],"type":"string"}},"required":["state"],"type":"object"},{"additionalProperties":false,"properties":{"saved_revision":{"$ref":"#/$defs/Revision"},"state":{"enum":["saved"],"type":"string"}},"required":["saved_revision","state"],"type":"object"},{"additionalProperties":false,"properties":{"rejection":{"$ref":"#/$defs/OperationRejection"},"state":{"enum":["rejected"],"type":"string"}},"required":["rejection","state"],"type":"object"}]},
   OperationTerminal: {"allOf":[{"$ref":"#/$defs/OperationResult"},{"properties":{"result":{"properties":{"state":{"enum":["saved","rejected"]}}}}}]},
+  OutcomeCount: {"properties":{"count":{"$ref":"#/$defs/Counter"},"outcome":{"$ref":"#/$defs/AccessOutcome"}},"required":["outcome","count"],"type":"object"},
   Page_Address_Id: {"additionalProperties":false,"properties":{"items":{"items":{"$ref":"#/$defs/Address"},"maxItems":50,"type":"array"},"next_cursor":{"anyOf":[{"$ref":"#/$defs/Id"},{"type":"null"}]},"revision":{"$ref":"#/$defs/Revision"}},"required":["revision","items","next_cursor"],"type":"object"},
   Page_Credential: {"additionalProperties":false,"properties":{"items":{"items":{"$ref":"#/$defs/Credential"},"maxItems":50,"type":"array"},"next_cursor":{"anyOf":[{"$ref":"#/$defs/Id"},{"type":"null"}]},"revision":{"$ref":"#/$defs/Revision"}},"required":["revision","items","next_cursor"],"type":"object"},
   Page_Id_Id: {"additionalProperties":false,"properties":{"items":{"items":{"$ref":"#/$defs/Id"},"maxItems":50,"type":"array","uniqueItems":true},"next_cursor":{"anyOf":[{"$ref":"#/$defs/Id"},{"type":"null"}]},"revision":{"$ref":"#/$defs/Revision"}},"required":["revision","items","next_cursor"],"type":"object"},
@@ -1304,6 +1335,7 @@ export const schemas = {
   TargetState: {"enum":["active","paused","retired"],"type":"string"},
   TargetStateInput: {"additionalProperties":false,"properties":{"expected_revision":{"$ref":"#/$defs/Revision"},"state":{"$ref":"#/$defs/TargetState"}},"required":["expected_revision","state"],"type":"object"},
   TlsFailure: {"enum":["protocol","certificate","early_close","timeout"],"type":"string"},
+  TlsFailureCount: {"properties":{"count":{"$ref":"#/$defs/Counter"},"tls_failure":{"oneOf":[{"$ref":"#/$defs/TlsFailure"},{"type":"null"}]}},"required":["tls_failure","count"],"type":"object"},
   TlsIdentityEntry: {"additionalProperties":false,"properties":{"certificate":{"oneOf":[{"$ref":"#/$defs/TlsLeafMetadata"},{"type":"null"}]},"id":{"oneOf":[{"$ref":"#/$defs/Id"},{"type":"null"}]},"protocol":{"oneOf":[{"enum":["http","https","socks5","masque","auto"],"type":"string"},{"type":"null"}]},"role":{"enum":["management","node","proxy"],"type":"string"},"source":{"enum":["manual","acme"],"type":"string"},"state":{"enum":["disabled","pending","unavailable","loaded"],"type":"string"},"valid_now":{"type":["boolean","null"]}},"required":["role","source","id","protocol","state","certificate","valid_now"],"type":"object"},
   TlsIdentityStatus: {"additionalProperties":false,"properties":{"entries":{"items":{"$ref":"#/$defs/TlsIdentityEntry"},"maxItems":18,"minItems":2,"type":"array"},"node_id":{"$ref":"#/$defs/Id"},"observed_at_unix_s":{"oneOf":[{"$ref":"#/$defs/TlsUnixSeconds"},{"type":"null"}]}},"required":["node_id","observed_at_unix_s","entries"],"type":"object"},
   TlsLeafMetadata: {"additionalProperties":false,"properties":{"not_after_unix_s":{"$ref":"#/$defs/TlsUnixSeconds"},"not_before_unix_s":{"$ref":"#/$defs/TlsUnixSeconds"},"sha256":{"pattern":"^[0-9a-f]{64}$","type":"string"}},"required":["sha256","not_before_unix_s","not_after_unix_s"],"type":"object"},
@@ -1337,6 +1369,7 @@ export const schemas = {
   list_alert_events_query: {"type":"object","additionalProperties":false,"properties":{"before":{"$ref":"#/$defs/Revision"},"limit":{"default":25,"maximum":50,"minimum":1,"type":"integer"},"origin_node_id":{"$ref":"#/$defs/Id"},"episode_id":{"$ref":"#/$defs/Revision"}},"required":[]},
   list_alerts_query: {"type":"object","additionalProperties":false,"properties":{"state":{"default":"active","enum":["active","recent"],"type":"string"},"after":{"$ref":"#/$defs/AlertCursor"},"limit":{"default":10,"maximum":16,"minimum":1,"type":"integer"}},"required":[]},
   access_log_query: {"type":"object","additionalProperties":false,"properties":{"source_ip":{"type":"string"},"outcome":{"$ref":"#/$defs/AccessOutcome"},"since_unix_ms":{"$ref":"#/$defs/Counter"},"until_unix_ms":{"$ref":"#/$defs/Counter"}},"required":[]},
+  access_summary_query: {"type":"object","additionalProperties":false,"properties":{"source_ip":{"type":"string"},"has_outcome":{"$ref":"#/$defs/AccessOutcome"},"since_unix_ms":{"$ref":"#/$defs/Counter"},"until_unix_ms":{"$ref":"#/$defs/Counter"}},"required":[]},
   audit_log_query: {"type":"object","additionalProperties":false,"properties":{"resource_id":{"$ref":"#/$defs/Id"},"policy_revision":{"$ref":"#/$defs/Revision"}},"required":[]},
   runtime_log_query: {"type":"object","additionalProperties":false,"properties":{"level":{"$ref":"#/$defs/RuntimeLogLevel"},"since_unix_ms":{"$ref":"#/$defs/Counter"},"until_unix_ms":{"$ref":"#/$defs/Counter"}},"required":[]},
   list_addresses_query: {"type":"object","additionalProperties":false,"properties":{"after":{"$ref":"#/$defs/Id"},"limit":{"default":25,"maximum":50,"minimum":1,"type":"integer"}},"required":[]},
@@ -1391,6 +1424,7 @@ export const queries = {
   "/alert-events": schemas.list_alert_events_query.properties,
   "/alerts": schemas.list_alerts_query.properties,
   "/logs/access": schemas.access_log_query.properties,
+  "/logs/access/summary": schemas.access_summary_query.properties,
   "/logs/audit": schemas.audit_log_query.properties,
   "/logs/runtime": schemas.runtime_log_query.properties,
   "/operations-alerts": schemas.list_alerts_query.properties,
@@ -1430,6 +1464,7 @@ export const reads = {
   "/alerts": {"method":"GET","status":200,"params":{},"response":"AlertPage","maxBytes":32768,"query":"list_alerts_query"},
   "/auth/session": {"method":"GET","status":200,"params":{},"response":"SessionView","query":null},
   "/logs/access": {"method":"GET","status":200,"params":{},"response":"AccessLogPage","maxBytes":65536,"query":"access_log_query"},
+  "/logs/access/summary": {"method":"GET","status":200,"params":{},"response":"AccessSummaryPage","maxBytes":12582912,"query":"access_summary_query"},
   "/logs/audit": {"method":"GET","status":200,"params":{},"response":"AuditLogPage","maxBytes":65536,"query":"audit_log_query"},
   "/logs/runtime": {"method":"GET","status":200,"params":{},"response":"RuntimeLogPage","maxBytes":65536,"query":"runtime_log_query"},
   "/logs/storage": {"method":"GET","status":200,"params":{},"response":"LogStorage","query":null},

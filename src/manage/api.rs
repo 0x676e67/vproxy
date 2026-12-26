@@ -46,6 +46,7 @@ fn definition() -> OpenApiRouter<Arc<AppState>> {
         .merge(alerts::definition())
         .merge(notifications::definition())
         .routes(routes!(logs::access_log))
+        .routes(routes!(logs::summary::access_summary))
         .routes(routes!(logs::runtime::runtime_log))
         .routes(routes!(logs::storage::log_storage))
         .routes(routes!(logs::audit_log))
@@ -1899,6 +1900,7 @@ mod tests {
         for path in [
             "/api/v1/node",
             "/api/v1/logs/access",
+            "/api/v1/logs/access/summary",
             "/api/v1/logs/runtime",
             "/api/v1/logs/storage",
             "/api/v1/logs/audit",

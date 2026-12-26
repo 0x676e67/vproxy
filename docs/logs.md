@@ -40,6 +40,30 @@ the handshake (`early_close`) or a timeout reported by the underlying I/O
 failures and other outcomes return `null`. These categories do not establish
 the peer's intent.
 
+## Summarize proxy activity by source
+
+Choose a time range and select **Summarize by IP**. Leave **Source IP**
+empty to include all peers. If you select **Invalid credentials**, each
+listed IP had at least one rejection. Its totals still include all other
+decisions in that interval. Select an IP to inspect up to 128 decisions
+with the same time range and no outcome filter. Choose **Back to IP summary**
+to compare another source.
+
+The summary lists every matching IP in the scan, sorted by descending
+`count`, then IP address. Counts and journal receipt times in Unix
+milliseconds are decimal strings in the API and JSON export.
+
+- `first_at_unix_ms` and `last_at_unix_ms` mark the earliest and latest
+  decisions observed for that IP. Each decision counts once, including a
+  handshake failure before authentication.
+- `verified_count` includes every decision with a verified managed identity,
+  even if the upstream connection failed. With no such decision the count
+  is `"0"` and `last_verified_at_unix_ms` is `null`. User and credential
+  IDs appear only in the details.
+- `outcomes` lists nonzero counts. `tls_failures` breaks down the
+  `tls_failed` count by reason, with `null` for unknown reasons. These
+  failures already count toward the total.
+
 ## Check runtime events and storage
 
 In **Runtime logs**, select a **Level** and a UTC time range, then choose
@@ -98,34 +122,41 @@ operational details before sharing.
 
 ## Query from the management API
 
-Use a local administrator session on the management HTTPS listener. All four
+Use a local administrator session on the management HTTPS listener. All
 reads use `Cache-Control: no-store`. Missing or expired sessions and automation
-credentials receive HTTP 403. No route accepts a remote node selector. The
-three searches return `{items, truncated}`. Export the types with
+credentials receive HTTP 403. No route accepts a remote node selector.
+Searches return `{items, truncated}`. Export the types with
 `vproxy manage api-spec`.
 
 | Request | Result |
 | --- | --- |
 | `GET /api/v1/logs/access` | Search retained decisions for this service and node. |
 | `GET /api/v1/logs/access?source_ip=192.0.2.5&outcome=invalid_credentials&since_unix_ms=1767225600000&until_unix_ms=1767226500000` | Rejected credentials from this peer during the first 15 minutes of January 1, 2026 UTC. |
+| `GET /api/v1/logs/access/summary?has_outcome=invalid_credentials&since_unix_ms=1767225600000&until_unix_ms=1767226500000` | All decisions grouped by IP for peers with at least one rejection in the same interval. |
 | `GET /api/v1/logs/runtime?level=warn&since_unix_ms=1767225600000&until_unix_ms=1767226500000` | Service warnings in the same interval. Each row includes `observed_at_unix_ms`, `level`, `component` and `message`. |
 | `GET /api/v1/logs/storage` | No parameters. Returns `used_bytes`, `oldest_at_unix_ms` and `newest_at_unix_ms` as decimal strings or `null` when unknown. |
 | `GET /api/v1/logs/audit` | Up to 128 matching records. `truncated` means more matches remain in the retained tables. |
 | `GET /api/v1/logs/audit?resource_id=AAAAAAAAAAAAAAAAAAAAAA` | Replace the example with a complete resource ID, such as the activity row's `credential_id`. |
 | `GET /api/v1/logs/audit?policy_revision=42` | Look up one retained policy change by its original revision. |
 
-All journal filters are optional and must match together. For proxy activity,
-`source_ip` takes one IPv4 or IPv6 address and `outcome` takes one
-`AccessOutcome` value. For runtime events, `level` accepts `info`, `warn` or
-`error`. The journal receipt time determines both ordering and `observed_at_unix_ms`,
-which is always a decimal string. Use decimal Unix milliseconds, including
+All journal filters are optional and must match together. Both proxy
+searches accept one IPv4 or IPv6 address in `source_ip`. Use `outcome` to
+filter individual decisions and `has_outcome` to select IPs in a summary.
+Each takes one `AccessOutcome` value. For runtime events, `level` accepts
+`info`, `warn` or `error`. The journal receipt time determines
+`observed_at_unix_ms`, a decimal string. Use decimal Unix milliseconds, including
 `since_unix_ms` and excluding `until_unix_ms`. Omit either bound to leave
 that side open. Empty, inverted or out-of-range intervals return HTTP 400.
 
-Both journal searches apply filters before the 128-row limit, newest first.
-`truncated` is true if another match exists or the reader reached its scan
-budget of 32,768 service entries or five seconds. A damaged, node-tagged
-proxy event also marks the activity search as incomplete.
+Each journal search scans up to 32,768 service entries or five seconds,
+newest first. An unfinished scan sets `truncated` to true. A damaged,
+node-tagged proxy event also marks the activity search as incomplete.
+Source summaries have no separate row limit. An incomplete summary can
+omit peers and undercount decisions. Its times cover only observed events.
+Narrow the time interval to check for missing activity.
+
+Decision details and runtime events apply filters before the 128-row limit
+and also set `truncated` to true when another match exists.
 For example, to look further back from a row at `1767225600123`, use
 `until_unix_ms=1767225600124` to include that millisecond. For more than
 128 matches in a single millisecond, filter by peer, outcome or level, or
@@ -149,10 +180,11 @@ unit. It checks the [trusted journal fields](https://www.freedesktop.org/softwar
 and, for proxy decisions, the node ID. Clients cannot supply units, file paths
 or expressions.
 
-Without a readable journal record from the current service, the access,
-runtime and storage APIs return HTTP 503 `access_log_unavailable`. This also
-applies outside Linux and when running directly in a terminal. The SQLite
-audit log and normal process logging remain available. Vproxy never changes
+Without a readable journal record from the current service, the APIs for
+proxy details, source summaries, runtime logs and storage return HTTP 503
+`access_log_unavailable`. This also applies outside Linux and when running
+directly in a terminal. The SQLite audit log and normal process logging
+remain available. Vproxy never changes
 [journal permissions](https://www.freedesktop.org/software/systemd/man/latest/journalctl.html).
 Membership in `systemd-journal` can expose logs from other services.
 

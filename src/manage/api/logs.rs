@@ -2,6 +2,7 @@
 
 pub(super) mod runtime;
 pub(super) mod storage;
+pub(super) mod summary;
 
 use super::*;
 use crate::access::revision::Counter;
@@ -132,13 +133,13 @@ fn service_journal() -> io::Result<sdjournal::JournalQuery> {
     Ok(scope)
 }
 
-/// Decode and filter before counting rows. A malformed event leaves a gap.
+/// Visit the scoped service journal newest first. A full page can stop early.
+/// A malformed event leaves a gap but does not hide older records.
 #[cfg(target_os = "linux")]
-fn scan<T>(
+fn visit_journal(
     (first, last): (u64, u64),
-    decode: impl Fn(&str, u64) -> io::Result<Option<T>>,
-) -> io::Result<(Vec<T>, bool)> {
-    const PAGE_SIZE: usize = 128;
+    mut visit: impl FnMut(&str, u64) -> io::Result<bool>,
+) -> io::Result<bool> {
     const SCAN_LIMIT: usize = 32_768;
     let started = Instant::now();
     let entries = service_journal()?
@@ -146,12 +147,11 @@ fn scan<T>(
         .until_realtime(last)
         .iter()
         .map_err(io::Error::other)?;
-    let mut items = Vec::new();
     let mut truncated = false;
     for (index, entry) in entries.enumerate() {
         let entry = entry.map_err(io::Error::other)?;
         if index == SCAN_LIMIT || started.elapsed() >= REQUEST_TIMEOUT / 2 {
-            return Ok((items, true));
+            return Ok(true);
         }
         let Some(message) = entry
             .get("MESSAGE")
@@ -159,13 +159,31 @@ fn scan<T>(
         else {
             continue;
         };
-        match decode(message, entry.realtime_usec() / 1000) {
-            Ok(Some(_)) if items.len() == PAGE_SIZE => return Ok((items, true)),
-            Ok(Some(item)) => items.push(item),
-            Ok(None) => {}
+        match visit(message, entry.realtime_usec() / 1000) {
+            Ok(true) => return Ok(true),
+            Ok(false) => {}
             Err(_) => truncated = true,
         }
     }
+    Ok(truncated)
+}
+
+#[cfg(target_os = "linux")]
+fn scan<T>(
+    bounds: (u64, u64),
+    decode: impl Fn(&str, u64) -> io::Result<Option<T>>,
+) -> io::Result<(Vec<T>, bool)> {
+    const PAGE_SIZE: usize = 128;
+    let mut items = Vec::new();
+    let truncated = visit_journal(bounds, |message, time| {
+        if let Some(item) = decode(message, time)? {
+            if items.len() == PAGE_SIZE {
+                return Ok(true);
+            }
+            items.push(item);
+        }
+        Ok(false)
+    })?;
     Ok((items, truncated))
 }
 
@@ -273,18 +291,19 @@ mod tests {
             app.call(req)
         };
         for path in [
+            "/api/v1/logs/access/summary?outcome=denied",
             "/api/v1/logs/runtime?level=debug",
             "/api/v1/logs/runtime?unit=other.service",
             "/api/v1/logs/storage?node=other",
         ] {
             assert_eq!(get(path).await.status(), StatusCode::BAD_REQUEST);
         }
-        for log in ["runtime", "storage"] {
+        for log in ["access/summary", "runtime", "storage"] {
             let path = format!("/api/v1/targets/AAAAAAAAAAAAAAAAAAAAAA/logs/{log}");
             assert_eq!(get(&path).await.status(), StatusCode::NOT_FOUND);
         }
         #[cfg(not(target_os = "linux"))]
-        for log in ["access", "runtime", "storage"] {
+        for log in ["access", "access/summary", "runtime", "storage"] {
             let response = get(&format!("/api/v1/logs/{log}")).await;
             assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
             let body = response.into_body().collect().await.unwrap().to_bytes();
