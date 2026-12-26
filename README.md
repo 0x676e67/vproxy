@@ -322,13 +322,13 @@ listener and obtain a usable connection. Administrator credentials and proxy
 credentials are separate. The node's default outbound address works without
 manually adding IP resources.
 
-This checkout requires management schema 31. It rejects older data directories
-and backup packages without migrating or clearing them. Keep existing data and
-[initialize a new node](docs/getting-started.md) in a separate directory.
+Management uses schema 32. For a schema 31 installation, stop management and
+[upgrade the existing node offline](docs/backup-recovery.md#management-data-format).
+Startup never changes the schema.
 
 The [user guide](docs/README.md) covers nodes, certificates, operations,
-monitoring and automation. See [Development](docs/development.md) for source
-changes.
+[proxy activity and audit logs](docs/logs.md), monitoring and automation.
+See [Development](docs/development.md) for source changes.
 
 ## Benchmark
 

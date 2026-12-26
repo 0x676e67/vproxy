@@ -8,7 +8,7 @@ export default {
   "alerts.recentCount": "近期结束数",
   "alerts.coverage": "观测范围",
   "alerts.localEgress": "本机出口检查",
-  "alerts.localTraffic": "本机流量记录",
+  "alerts.localTraffic": "本机流量保存",
   "alerts.localManagementHttps": "本机管理 HTTPS 证书",
   "alerts.localNodeTls": "本机节点 mTLS 证书",
   "alerts.localProxyTls": "本机代理 TLS 证书",
@@ -32,7 +32,7 @@ export default {
   "alerts.managementHttpsHint":
     "证书观测描述来源节点已加载的管理 HTTPS、节点 mTLS 与代理 TLS 身份。日期有效不代表受信任、名称匹配、未被吊销或连通。未纳入不代表健康；这些读取不会加载证书文件、签发证书或提供私钥。",
   "alerts.lifecycleHint":
-    "重启会重置当前和近期记录，仍存在的风险会再次记录。历史变化和已读记录可在事件历史中查看。",
+    "重启会重置当前和近期记录。“事件历史”保留告警变化和已读记录，计量缺口请查看“流量统计”。",
   "alerts.observationHint": "停止监测、缺少观测或观测过期都不能证明已恢复。",
   "alerts.refresh": "重新读取",
   "alerts.polling": "每 10 秒自动刷新",

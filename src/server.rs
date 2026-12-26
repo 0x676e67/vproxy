@@ -1,3 +1,4 @@
+pub(crate) mod activity;
 mod auth;
 mod auto;
 mod context;

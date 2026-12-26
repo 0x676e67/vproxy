@@ -19,6 +19,12 @@ const management = [
     component: "./Alerts",
   },
   {
+    path: "/logs",
+    name: "logs",
+    icon: "FileSearchOutlined",
+    component: "./Logs",
+  },
+  {
     path: "/resources",
     name: "resources",
     icon: "DatabaseOutlined",

@@ -157,17 +157,18 @@ export function scopeHref(path: ScopedPath, target: string | null): string {
   return target === null ? path : `${path}?${targetQuery(target)}`;
 }
 
-/** Service is local-only, so its menu link never carries a remote target.
+/** Local service and logs never carry a remote target.
  * Invalid scoped URLs offer only the global Nodes recovery link. */
 export function menuScopeHref(
   path: string | undefined,
   current: ScopeLocation,
 ): string | null {
   if (path === "/nodes") return "/nodes";
-  if (!path || (path !== "/service" && !isScopedPath(path))) return null;
+  if (!path) return null;
   try {
     const peer = isScopedPath(current.pathname) ? scopeLocation(current) : null;
-    return path === "/service" ? path : scopeHref(path, peer);
+    if (path === "/service" || path === "/logs") return path;
+    return isScopedPath(path) ? scopeHref(path, peer) : null;
   } catch {
     return null;
   }

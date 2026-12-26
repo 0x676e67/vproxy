@@ -557,11 +557,7 @@ impl TcpConnector<'_> {
                         }
                     }
                 }
-            }
-            .and_then(|stream| {
-                tracing::info!("[TCP] connect {} via {}", target_addr, stream.local_addr()?);
-                Ok(stream)
-            });
+            };
 
             match res {
                 Ok(s) => return Ok(s),
@@ -696,7 +692,6 @@ impl UdpConnector<'_> {
             match socket.connect(target).await {
                 Ok(()) => {
                     configure_udp_path(&socket)?;
-                    tracing::info!("[UDP] connected {} -> {}", socket.local_addr()?, target);
                     return Ok(socket);
                 }
                 Err(error) => last_err = Some(error),
@@ -728,7 +723,6 @@ impl UdpConnector<'_> {
             match socket.connect(target).await {
                 Ok(()) => {
                     configure_udp_path(&socket)?;
-                    tracing::info!("[UDP] connected {} -> {}", socket.local_addr()?, target);
                     return Ok(socket);
                 }
                 Err(error) => last_err = Some(error),
@@ -822,14 +816,14 @@ impl UdpConnector<'_> {
             }
             // An association keeps its admission's socket. In strict mode even
             // a supplied fallback socket is never polled or used.
-            return self.try_send_to_addr(pkt, addr, preferred_outbound).await;
+            return preferred_outbound.send_to(pkt, addr).await;
         }
-        let preferred_fut = self.try_send_to_addr(pkt, addr, preferred_outbound);
+        let preferred_fut = preferred_outbound.send_to(pkt, addr);
         futures_util::pin_mut!(preferred_fut);
 
         // If we have a fallback socket, prepare the fallback future
         if let Some(fallback_socket) = fallback_outbound {
-            let fallback_fut = self.try_send_to_addr(pkt, addr, fallback_socket);
+            let fallback_fut = fallback_socket.send_to(pkt, addr);
             futures_util::pin_mut!(fallback_fut);
 
             let fallback_delay = tokio::time::sleep(self.inner.connect_timeout);
@@ -889,25 +883,6 @@ impl UdpConnector<'_> {
         }
 
         Err(error(last_err))
-    }
-
-    /// Helper method to try sending UDP packet to a single address using a single socket
-    async fn try_send_to_addr(
-        &self,
-        pkt: &[u8],
-        addr: SocketAddr,
-        socket: &UdpSocket,
-    ) -> std::io::Result<usize> {
-        socket.send_to(pkt, addr).await.and_then(|size| {
-            tracing::trace!(
-                "[UDP] UDP packet sent to {} via {}, size: {}",
-                addr,
-                socket.local_addr()?,
-                size
-            );
-
-            Ok(size)
-        })
     }
 
     /// Sends a UDP packet to the specified target address using dual-stack UDP sockets.
@@ -1127,7 +1102,7 @@ fn source_family_error() -> std::io::Error {
 fn error(last_err: Option<std::io::Error>) -> std::io::Error {
     match last_err {
         Some(e) => {
-            tracing::error!("Failed to connect to any resolved address: {}", e);
+            tracing::debug!(kind = ?e.kind(), os_error = e.raw_os_error(), "no resolved address connected");
             e
         }
         None => std::io::Error::new(

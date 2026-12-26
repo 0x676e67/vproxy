@@ -33,15 +33,18 @@ pub(in crate::manage) fn start_run(
     expected_cursor: Sequence,
     observed_at: Option<u64>,
 ) -> io::Result<Status> {
-    gate.transaction(|transaction| {
+    let (status, unclosed_run) = gate.transaction(|transaction| {
         let mut state = state_in(transaction)?;
         validate_counts(transaction, &state)?;
         if &state.status.meter_epoch != expected_epoch || state.status.cursor != expected_cursor {
             return Err(conflict("traffic restoration is no longer current"));
         }
-        if !state.status.clean {
+        let unclosed_run = if state.status.clean {
+            None
+        } else {
             state.status.loss_possible = true;
-        }
+            state.status.run_id.take()
+        };
         state.status.clean = false;
         state.status.run_id = Some(RunId::random()?);
         advance_cursor(&mut state)?;
@@ -54,16 +57,26 @@ pub(in crate::manage) fn start_run(
                 .zip(state.last_observed)
                 .is_some_and(|(now, old)| now < old)
         {
-            state.status.time_uncertain = true;
-            state.status.history_gap = true;
+            mark_clock_gap(&mut state, now);
         }
         if let Some(now) = now {
             state.last_observed = Some(state.last_observed.map_or(now, |old| old.max(now)));
         }
         state.excluded_observed = None;
         save_state(transaction, &state)?;
-        Ok(state.status)
-    })
+        Ok((state.status, unclosed_run))
+    })?;
+    if let Some(run) = unclosed_run {
+        tracing::warn!(
+            node_id = %status.node_id,
+            meter_epoch = %status.meter_epoch,
+            previous_run_id = %run,
+            previous_cursor = %expected_cursor,
+            last_checkpoint_at_unix_ms = ?status.last_checkpoint_at,
+            "previous traffic run did not close cleanly, final bytes may be missing"
+        );
+    }
+    Ok(status)
 }
 
 /// Persists one bounded batch of absolute samples. Credential deltas update
@@ -79,7 +92,7 @@ pub(in crate::manage) fn checkpoint(
     pools: &[PoolSnapshot],
 ) -> io::Result<Status> {
     validate_checkpoint(samples, pools)?;
-    gate.transaction(|transaction| {
+    let (status, capacity_gap) = gate.transaction(|transaction| {
         let mut state = state_in(transaction)?;
         require_run(&state, run_id, false)?;
         advance_cursor(&mut state)?;
@@ -89,6 +102,7 @@ pub(in crate::manage) fn checkpoint(
             state.retention_at = Some(now);
         }
         let node_id = state.status.node_id.clone();
+        let mut capacity_gap = false;
         for sample in samples {
             let owned: bool = transaction
                 .query_row(
@@ -116,7 +130,7 @@ pub(in crate::manage) fn checkpoint(
                 let group = Series::read(transaction, subject, sample.protocol)?;
                 group.save(transaction, None, group.total.sum(delta))?;
                 if let Some(now) = now {
-                    group.add_windows(transaction, &mut state, delta, now)?;
+                    capacity_gap |= group.add_windows(transaction, &mut state, delta, now)?;
                 }
             }
         }
@@ -132,15 +146,26 @@ pub(in crate::manage) fn checkpoint(
             let delta = delta(pool.total, sample.value)?;
             pool.save(transaction, None, sample.value)?;
             if let Some(now) = now {
-                pool.add_windows(transaction, &mut state, delta, now)?;
+                capacity_gap |= pool.add_windows(transaction, &mut state, delta, now)?;
             }
         }
         // sample_time already validated the timestamp. It may omit history on a
         // clock jump, while the checkpoint itself still completed at this instant.
         state.status.last_checkpoint_at = observed_at;
+        state.status.history_gap |= capacity_gap;
         save_state(transaction, &state)?;
-        Ok(state.status)
-    })
+        Ok((state.status, capacity_gap))
+    })?;
+    if capacity_gap {
+        tracing::warn!(
+            node_id = %status.node_id,
+            meter_epoch = %status.meter_epoch,
+            cursor = %status.cursor,
+            window_limit = MAX_WINDOWS,
+            "traffic history capacity reached, checkpoint omitted new windows"
+        );
+    }
+    Ok(status)
 }
 
 /// Closes only the matching run, after the caller has stopped all forwarding
@@ -208,10 +233,35 @@ fn valid_time(value: Option<u64>) -> io::Result<Option<u64>> {
         .transpose()
 }
 
+fn mark_clock_gap(state: &mut State, observed_at: Option<u64>) {
+    // A clock that is still catching up can exclude many consecutive samples.
+    let repeated = match observed_at {
+        Some(now) => {
+            state
+                .excluded_observed
+                .is_some_and(|previous| previous <= now)
+                && state.last_observed.is_some_and(|high| now < high)
+        }
+        None => state.status.last_checkpoint_at.is_none() && state.status.time_uncertain,
+    };
+    state.status.time_uncertain = true;
+    state.status.history_gap = true;
+    if repeated {
+        return;
+    }
+    tracing::warn!(
+        node_id = %state.status.node_id,
+        meter_epoch = %state.status.meter_epoch,
+        cursor = %state.status.cursor,
+        previous_at_unix_ms = ?state.last_observed,
+        observed_at_unix_ms = ?observed_at,
+        "traffic clock unavailable or discontinuous"
+    );
+}
+
 fn sample_time(state: &mut State, value: Option<u64>) -> io::Result<Option<u64>> {
     let Some(now) = valid_time(value)? else {
-        state.status.time_uncertain = true;
-        state.status.history_gap = true;
+        mark_clock_gap(state, None);
         return Ok(None);
     };
     if state.status.meter_started_at.is_none() {
@@ -226,8 +276,7 @@ fn sample_time(state: &mut State, value: Option<u64>) -> io::Result<Option<u64>>
     // Backward time remains fenced until UTC catches up; a forward jump omits
     // one interval then establishes a new baseline for subsequent samples.
     if !acceptable {
-        state.status.time_uncertain = true;
-        state.status.history_gap = true;
+        mark_clock_gap(state, Some(now));
         // All batches from this same sampled instant share its discontinuity.
         // Otherwise batch two would see a zero step and misattribute its delta.
         state.excluded_observed = Some(now);
@@ -348,14 +397,16 @@ impl<'a> Series<'a> {
         Ok(())
     }
 
+    /// Returns whether capacity prevented adding any new window in this series.
     fn add_windows(
         &self,
         connection: &Connection,
         state: &mut State,
         delta: Snapshot,
         now: u64,
-    ) -> io::Result<()> {
+    ) -> io::Result<bool> {
         let (scope, id) = self.subject.sql();
+        let mut capacity_gap = false;
         for resolution in Resolution::ALL {
             let window = sql_number(now / resolution.width() * resolution.width())?;
             let old = read_counter(
@@ -366,7 +417,7 @@ impl<'a> Series<'a> {
             )?;
             if old.is_none() {
                 if state.window_count >= MAX_WINDOWS {
-                    state.status.history_gap = true;
+                    capacity_gap = true;
                     continue;
                 }
                 state.window_count += 1;
@@ -390,7 +441,7 @@ impl<'a> Series<'a> {
                 ],
             ).map_err(|error| sqlite_error("cannot persist traffic history window", error))?;
         }
-        Ok(())
+        Ok(capacity_gap)
     }
 }
 
@@ -424,9 +475,6 @@ fn prune_windows(connection: &Connection, state: &mut State, now: u64) -> io::Re
             .window_count
             .checked_sub(removed)
             .ok_or_else(|| invalid_data("traffic history count underflow"))?;
-        if removed > 0 {
-            state.status.history_gap = true;
-        }
     }
     Ok(())
 }

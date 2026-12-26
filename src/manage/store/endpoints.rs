@@ -401,8 +401,8 @@ fn audit(
         .execute(
             "INSERT INTO endpoint_audit(
             sequence, administrator_id, controller_node_id, controller_epoch,
-            source_administrator_id, listener_id, selection
-        ) VALUES(?1,?2,?3,?4,?5,?6,?7)",
+            source_administrator_id, listener_id, selection, recorded_at_ms
+        ) VALUES(?1,?2,?3,?4,?5,?6,?7,round(unixepoch('subsec')*1000))",
             params![
                 revision,
                 actor.administrator,

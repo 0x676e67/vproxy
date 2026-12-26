@@ -16,6 +16,7 @@ describe("fixed internal navigation boundary", () => {
       "/service",
       "/traffic",
       "/alerts",
+      "/logs",
       "/resources",
       "*",
     ]);

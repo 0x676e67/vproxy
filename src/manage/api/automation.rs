@@ -254,6 +254,8 @@ mod tests {
         for (method, path) in [
             (Method::POST, USERS),
             (Method::GET, "/api/v1/targets"),
+            (Method::GET, "/api/v1/logs/access"),
+            (Method::GET, "/api/v1/logs/audit"),
             (Method::GET, "/index.html"),
         ] {
             let response = app.call(authorized(method, path, &token)).await;
@@ -339,6 +341,18 @@ mod tests {
         assert_eq!(body(replay).await, saved);
         let read = app.call(authorized(Method::GET, USERS, &current)).await;
         assert_eq!(read.status(), StatusCode::OK);
+
+        // A replay using the rotated key must leave the original attribution intact.
+        let mut audit = request(Method::GET, "/api/v1/logs/audit?policy_revision=2", "");
+        audit
+            .headers_mut()
+            .insert(header::COOKIE, app.cookie.parse().unwrap());
+        let page = body(app.call(audit).await).await;
+        let rows = page["items"].as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["source"], "automation");
+        assert_eq!(rows[0]["actor_id"], identity.id.as_str());
+        assert_eq!(rows[0]["actor_revision"], "1");
     }
 
     #[test]

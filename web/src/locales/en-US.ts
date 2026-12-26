@@ -7,6 +7,7 @@ import presets from "./presets/en";
 import connections from "./connections/en";
 import setup from "./setup/en";
 import alerts from "./alerts/en";
+import logs from "./logs/en";
 import certificates from "./certificates/en";
 import maintenance from "./maintenance/en";
 import runtime from "./runtime/en";
@@ -34,6 +35,7 @@ export default {
   ...connections,
   ...setup,
   ...alerts,
+  ...logs,
   ...certificates,
   ...maintenance,
   ...runtime,

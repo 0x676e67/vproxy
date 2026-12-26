@@ -13,7 +13,7 @@ use sha2::{Digest as _, Sha256};
 use subtle::ConstantTimeEq as _;
 use zeroize::Zeroizing;
 
-use super::{admission, invalid_data, read_snapshot, sqlite_error, update_lock};
+use super::{admission, audit, invalid_data, sqlite_error, update_lock};
 use crate::{
     access::{self, CredentialId, Revision, UserId},
     manage::{NodeId, files},
@@ -200,7 +200,7 @@ pub(super) fn save(
 }
 
 /// Disclose only the selected user's current credential generation. The update
-/// gate covers authorization, key access and decryption in one snapshot. The
+/// gate covers authorization, decryption and audit in one transaction. The
 /// current owner can read disabled credentials, but never revoked or deleted ones.
 pub(in crate::manage) fn reveal(
     directory: &Path,
@@ -211,7 +211,7 @@ pub(in crate::manage) fn reveal(
     expected_generation: Revision,
 ) -> io::Result<Secret> {
     let gate = update_lock(directory)?;
-    read_snapshot(gate.directory(), |connection| {
+    gate.transaction(|connection| {
         let (overview, _) = authority.authorize_in(connection, Some(assertion))?;
         let revision = super::policy::read_state(connection)?.revision;
         let access::CredentialRecord {
@@ -276,6 +276,18 @@ pub(in crate::manage) fn reveal(
                 .map_err(|_| corrupt())?
                 .to_owned(),
         );
+        let (administrator, controller) = match authority {
+            admission::Authority::Local(id) => (Some(id), None),
+            admission::Authority::Remote(peer) => (None, Some((&peer.node_id, assertion.epoch))),
+        };
+        audit::disclosure(
+            connection,
+            administrator,
+            controller,
+            None,
+            id,
+            expected_generation,
+        )?;
         Ok(Secret {
             credential_id: credential.id,
             user_id: credential.user_id,

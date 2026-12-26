@@ -2,12 +2,13 @@
 //!
 //! The database is durable node state, not a cache: an unreadable or partially
 //! initialized file must never cause this module to generate a replacement node
-//! identity. Only the current schema is accepted. Policy writes belong to the
+//! identity. Only an explicit offline upgrade changes schema. Policy writes belong to the
 //! live management coordinator, while peer authorization is rechecked per request.
 
 pub(super) mod administrators;
 pub(super) mod admission;
 pub(super) mod alerts;
+pub(super) mod audit;
 mod author;
 pub(super) mod automation;
 mod backup;
@@ -35,7 +36,7 @@ use crate::manage::{AdminId, NodeId, views::Page};
 pub(super) use administrators::reset_password;
 pub(super) use author::{Guard, UpdateGuard, lock, update_lock};
 pub(super) use backup::{
-    BackupImage, BackupManifest, MANIFEST_NAME, create_backup, create_identity_snapshot,
+    BackupImage, BackupManifest, MANIFEST_NAME, create_backup, create_identity_snapshot, upgrade,
     verify_backup,
 };
 pub(super) use content::encode_sha256;
@@ -73,7 +74,8 @@ const DATABASE_NAME: &str = "management.sqlite3";
 // SQLite reserves application_id for distinguishing unrelated file formats.
 // The big-endian ASCII namespace "VPXY" is independent of the schema version.
 const APPLICATION_ID: i32 = i32::from_be_bytes(*b"VPXY");
-pub(super) const SCHEMA_VERSION: u32 = 31;
+const PREVIOUS_SCHEMA: u32 = 31;
+pub(super) const SCHEMA_VERSION: u32 = 32;
 const BUSY_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Non-secret, locally observed facts for offline initialization and inspection.
@@ -271,6 +273,7 @@ fn initialize_with(
     witness::create_schema(&transaction)?;
     proxy_service::create_schema(&transaction)?;
     secrets::create_schema(&transaction)?;
+    audit::create_schema(&transaction)?;
     transaction
         .execute(
             "INSERT INTO node_identity (singleton, node_id, name) VALUES (1, ?1, ?2)",
@@ -508,6 +511,16 @@ fn configure(connection: &Connection) -> io::Result<()> {
 
 /// Opens only validated existing storage; durability is connection-local in SQLite.
 fn open_existing(directory: &Path, writable: bool) -> io::Result<Connection> {
+    let connection = open_database(directory, writable)?;
+    if writable {
+        recovery::require_writable(&connection)?;
+    }
+    Ok(connection)
+}
+
+// Offline upgrade checks the old schema and recovery phase in its own
+// immediate transaction. All ordinary writers require the current schema.
+fn open_database(directory: &Path, writable: bool) -> io::Result<Connection> {
     if writable {
         reject_archive_directory(directory)?;
     }
@@ -524,7 +537,6 @@ fn open_existing(directory: &Path, writable: bool) -> io::Result<Connection> {
     )?;
     configure(&connection)?;
     if writable {
-        recovery::require_writable(&connection)?;
         connection
             .pragma_update(None, "synchronous", "FULL")
             .map_err(|error| {
@@ -582,7 +594,7 @@ impl UpdateGuard {
 
 // A current user_version alone cannot prove that required tables exist. This
 // checks the table catalog, not exact DDL or every application's row semantics.
-pub(super) const TABLES: &[&str] = &[
+const TABLES: &[&str] = &[
     "node_identity",
     "administrators",
     "administrator_audit",
@@ -624,8 +636,15 @@ pub(super) const TABLES: &[&str] = &[
     "proxy_credential_secrets",
 ];
 
-fn require_tables(connection: &Connection) -> io::Result<()> {
-    let mut missing: std::collections::HashSet<&str> = TABLES.iter().copied().collect();
+fn tables(version: u32) -> impl Iterator<Item = &'static str> {
+    TABLES
+        .iter()
+        .copied()
+        .chain((version == SCHEMA_VERSION).then_some("security_audit"))
+}
+
+fn require_tables(connection: &Connection, version: u32) -> io::Result<()> {
+    let mut missing: std::collections::HashSet<&str> = tables(version).collect();
     let mut catalog = connection
         .prepare("SELECT name FROM sqlite_schema WHERE type='table'")
         .map_err(|error| sqlite_error("cannot inspect management database table catalog", error))?;
@@ -655,12 +674,12 @@ fn require_tables(connection: &Connection) -> io::Result<()> {
 /// management boundaries. Ordinary catalog reads only consume node metadata
 /// and the selected records in their own transaction.
 fn read_overview(connection: &Connection) -> io::Result<Overview> {
-    read_overview_as(connection, APPLICATION_ID)
+    read_overview_as(connection, APPLICATION_ID, SCHEMA_VERSION)
 }
 
-fn read_overview_as(connection: &Connection, namespace: i32) -> io::Result<Overview> {
-    let node = read_node_as(connection, namespace)?;
-    require_tables(connection)?;
+fn read_overview_as(connection: &Connection, namespace: i32, version: u32) -> io::Result<Overview> {
+    let node = read_node_as(connection, namespace, version)?;
+    require_tables(connection, version)?;
     endpoints::read_in(connection, &node.node_id)?;
     automation::validate_schema(connection)?;
     policy::read_state(connection)?;
@@ -668,16 +687,19 @@ fn read_overview_as(connection: &Connection, namespace: i32) -> io::Result<Overv
     notifications::validate_schema(connection)?;
     witness::validate_schema(connection)?;
     proxy_service::validate_schema(connection)?;
+    if version == SCHEMA_VERSION {
+        audit::validate_schema(connection)?;
+    }
     Ok(node)
 }
 
 /// The live node identity, namespace and recovery binding are never cached.
 /// Reading a user must not load service settings or webhook configuration.
 fn read_node(connection: &Connection) -> io::Result<Overview> {
-    read_node_as(connection, APPLICATION_ID)
+    read_node_as(connection, APPLICATION_ID, SCHEMA_VERSION)
 }
 
-fn read_node_as(connection: &Connection, namespace: i32) -> io::Result<Overview> {
+fn read_node_as(connection: &Connection, namespace: i32, version: u32) -> io::Result<Overview> {
     let application_id: i32 = connection
         .pragma_query_value(None, "application_id", |row| row.get(0))
         .map_err(|error| sqlite_error("cannot read management database namespace", error))?;
@@ -687,10 +709,13 @@ fn read_node_as(connection: &Connection, namespace: i32) -> io::Result<Overview>
     let schema_version: u32 = connection
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .map_err(|error| sqlite_error("cannot read management schema version", error))?;
-    if schema_version != SCHEMA_VERSION {
-        return Err(invalid_data(
-            "unsupported management schema version; initialize a new data directory",
-        ));
+    if schema_version != version {
+        if schema_version == PREVIOUS_SCHEMA && namespace == APPLICATION_ID {
+            return Err(invalid_data(
+                "management schema 31 requires an offline upgrade; see vproxy manage upgrade --help",
+            ));
+        }
+        return Err(invalid_data("unexpected management schema version"));
     }
     let (node_id, name, administrator_count, recovery): (
         NodeId,

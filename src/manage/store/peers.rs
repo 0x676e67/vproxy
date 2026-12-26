@@ -461,7 +461,8 @@ fn audit(
 ) -> io::Result<()> {
     connection
         .execute(
-            "INSERT INTO peer_audit (action, node_id, authorization_revision) VALUES (?1, ?2, ?3)",
+            "INSERT INTO peer_audit (action, node_id, authorization_revision, recorded_at_ms)
+             VALUES (?1, ?2, ?3, round(unixepoch('subsec')*1000))",
             params![action, node_id, revision],
         )
         .map_err(|error| sqlite_error("cannot record peer authorization audit", error))?;

@@ -607,14 +607,14 @@ impl Coordinator {
             .map(|live| live.active_operations)
     }
 
-    /// Resolve one explicitly selected generation in the authorized snapshot.
+    /// Authorize, decrypt and audit one selected generation in the same transaction.
     pub(super) async fn credential_secret(
         self: &Arc<Self>,
         authority: admission::Authority,
         credential: CredentialId,
         input: views::SecretRequest,
     ) -> io::Result<views::CredentialSecret> {
-        self.read(move |directory| {
+        self.metadata_write(move |directory| {
             let target = admission::Assertion {
                 node_id: input.expected_node_id,
                 epoch: input.controller_epoch,

@@ -25,8 +25,9 @@ use crate::{
 };
 
 use super::{
-    APPLICATION_ID, DATABASE_NAME, Overview, SCHEMA_VERSION, configure, invalid_data, lock,
-    open_existing, read_overview, sqlite_error, update_lock, validate_database, validate_directory,
+    APPLICATION_ID, DATABASE_NAME, Overview, PREVIOUS_SCHEMA, SCHEMA_VERSION, configure,
+    invalid_data, lock, open_existing, read_overview, sqlite_error, update_lock, validate_database,
+    validate_directory,
 };
 
 pub(in crate::manage) const MANIFEST_NAME: &str = "vproxy-backup.json";
@@ -98,6 +99,30 @@ pub(in crate::manage) fn create_backup(
     let _author = lock(directory)?;
     let _update = update_lock(directory)?;
     copy_locked(directory, &output, None)
+}
+
+/// Upgrade only a stopped, ready v31 database. Retain both locks and the
+/// immediate transaction from verified backup through the schema commit.
+pub(in crate::manage) fn upgrade(directory: &Path, output: &Path) -> io::Result<Overview> {
+    validate_directory(directory)?;
+    private_file(&directory.join(DATABASE_NAME))?;
+    let output = output_path(directory, output)?;
+    let _author = lock(directory)?;
+    let _update = update_lock(directory)?;
+    let mut source = super::open_database(directory, true)?;
+    let tx = source
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|error| sqlite_error("cannot begin management upgrade", error))?;
+    let before = super::read_overview_as(&tx, APPLICATION_ID, PREVIOUS_SCHEMA)?;
+    super::recovery::ready_key(before.recovery.as_ref())?;
+    write_package(directory, &output, before, BackupImage::Database)?;
+    super::audit::create_schema(&tx)?;
+    tx.pragma_update(None, "user_version", SCHEMA_VERSION)
+        .map_err(|error| sqlite_error("cannot version upgraded management schema", error))?;
+    let overview = read_overview(&tx)?;
+    tx.commit()
+        .map_err(|error| sqlite_error("cannot commit management upgrade", error))?;
+    Ok(overview)
 }
 
 /// Copy under the source guards already held while collecting identity assets.
@@ -219,9 +244,9 @@ pub(super) fn backup_existing(
     let copied = super::read_overview_as(
         &destination,
         image.map_or(APPLICATION_ID, BackupImage::namespace),
+        before.schema_version,
     )?;
     if integrity != "ok"
-        || copied.schema_version != before.schema_version
         || copied.node_id != before.node_id
         || copied.name != before.name
         || copied.administrator_count != before.administrator_count
@@ -253,16 +278,29 @@ fn copy_locked(
         Some(node_key_sha256) => BackupImage::Identity {
             id: SnapshotId::random()?,
             node_key_sha256,
-            database_content_sha256: super::content::calculate_in(&transaction)?,
+            database_content_sha256: super::content::calculate_in(
+                &transaction,
+                overview.schema_version,
+            )?,
         },
         None => BackupImage::Database,
     };
-    files::create_directory(output)?;
-    let destination = output.join(ARCHIVE_FILE);
-    backup_existing(directory, &destination, &overview, Some(&image))?;
+    let manifest = write_package(directory, output, overview, image)?;
     transaction
         .commit()
         .map_err(|error| sqlite_error("cannot complete offline backup snapshot", error))?;
+    Ok(manifest)
+}
+
+fn write_package(
+    directory: &Path,
+    output: &Path,
+    overview: Overview,
+    image: BackupImage,
+) -> io::Result<BackupManifest> {
+    files::create_directory(output)?;
+    let destination = output.join(ARCHIVE_FILE);
+    backup_existing(directory, &destination, &overview, Some(&image))?;
     let (database_bytes, database_sha256) = fingerprint(&destination)?;
     let manifest = BackupManifest {
         format_version: FORMAT_VERSION,
@@ -334,7 +372,7 @@ fn read_manifest(input: &Path) -> io::Result<BackupManifest> {
     let manifest: BackupManifest = serde_json::from_slice(&encoded)
         .map_err(|_| invalid_data("management backup manifest is malformed"))?;
     if manifest.format_version != FORMAT_VERSION
-        || manifest.schema_version != SCHEMA_VERSION
+        || !matches!(manifest.schema_version, PREVIOUS_SCHEMA | SCHEMA_VERSION)
         || !crate::manage::witness::digest(&manifest.database_sha256)
     {
         return Err(invalid_data(
@@ -491,7 +529,11 @@ fn validate_snapshot(directory: &Path, manifest: &BackupManifest) -> io::Result<
     let connection = database
         .transaction()
         .map_err(|error| sqlite_error("cannot begin backup inspection", error))?;
-    let overview = super::read_overview_as(&connection, manifest.image.namespace())?;
+    let overview = super::read_overview_as(
+        &connection,
+        manifest.image.namespace(),
+        manifest.schema_version,
+    )?;
     if overview.node_id != manifest.node_id {
         return Err(invalid_data(
             "management backup identity does not match its manifest",
@@ -508,7 +550,8 @@ fn validate_snapshot(directory: &Path, manifest: &BackupManifest) -> io::Result<
         // The archive format forbids reusing the node's encoded identity as a snapshot ID.
         if id.as_str() == overview.node_id.as_str()
             || pin.is_some_and(|pin| pin != *node_key_sha256)
-            || super::content::calculate_in(&connection)? != *database_content_sha256
+            || super::content::calculate_in(&connection, manifest.schema_version)?
+                != *database_content_sha256
         {
             return Err(invalid_data(
                 "identity snapshot binding does not match its database",

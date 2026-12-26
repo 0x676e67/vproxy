@@ -30,11 +30,11 @@ use hyper_util::{
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite, AsyncWriteExt},
-    net::{TcpListener, TcpSocket, TcpStream},
+    net::{TcpListener, TcpStream},
     sync::{OwnedSemaphorePermit, Semaphore},
 };
 use tokio_util::task::TaskTracker;
-use tracing::{Level, instrument};
+use tracing::{Dispatch, instrument::WithSubscriber, level_filters::LevelFilter};
 
 use self::{
     accept::{Accept, DefaultAcceptor},
@@ -43,7 +43,10 @@ use self::{
     tls::{RustlsAcceptor, RustlsConfig},
 };
 use super::{Acceptor, Connector, Context, Handle, Server, drain_connections, drain_permits};
-use crate::server::auth::{Authenticated, Service};
+use crate::server::{
+    activity::{Attempt, Outcome},
+    auth::{Authenticated, Service},
+};
 
 #[cfg(feature = "management")]
 use crate::traffic::{Data, Direction, Io, Meter};
@@ -169,20 +172,11 @@ impl HttpServer {
     }
 
     /// Create a new [`HttpServer`] instance.
-    pub fn new(ctx: Context) -> std::io::Result<HttpServer<DefaultAcceptor>> {
+    pub fn new(mut ctx: Context) -> std::io::Result<HttpServer<DefaultAcceptor>> {
         let capacity = ctx.concurrent;
         let limit = super::connection_limit(ctx.concurrent)?;
-        let socket = if ctx.bind.is_ipv4() {
-            TcpSocket::new_v4()?
-        } else {
-            TcpSocket::new_v6()?
-        };
-
-        socket.set_nodelay(true)?;
-        socket.set_reuseaddr(true)?;
-        socket.bind(ctx.bind)?;
-        socket.listen(ctx.concurrent).map(|listener| HttpServer {
-            listener,
+        Ok(HttpServer {
+            listener: ctx.listen()?,
             inner: HttpAcceptor::new(ctx),
             limit,
             capacity,
@@ -274,13 +268,15 @@ where
         let builder = self.builder.clone();
         let handler = self.handler.clone();
         let connection_permit = self.connection_permit;
+        let attempt = || Attempt::new(socket_addr, handler.listener_port, handler.service);
 
         let stream = tokio::select! {
             _ = handle.wait_graceful_shutdown() => return,
             stream = acceptor.accept(stream) => match stream {
                 Ok(stream) => stream,
                 Err(error) => {
-                    tracing::debug!("[HTTP] failed to accept connection: {error}");
+                    attempt().record(Outcome::TlsFailed, None);
+                    tracing::debug!(kind = ?error.kind(), "[HTTP] failed to accept connection");
                     return;
                 }
             },
@@ -294,7 +290,7 @@ where
                 let worker =
                     (request.method() == Method::CONNECT).then(|| handle.runtime_handle().clone());
                 <Handler as Clone>::clone(&handler).proxy(
-                    socket_addr,
+                    attempt(),
                     request,
                     worker,
                     connection_permit.clone(),
@@ -307,8 +303,12 @@ where
         loop {
             tokio::select! {
                 result = connection.as_mut() => {
-                    if let Err(error) = result {
-                        tracing::debug!("[HTTP] failed to serve connection: {error}");
+                    // A parser rejection bypasses the service. Counting every
+                    // connection error here would repeat forwarding failures.
+                    if let Err(error) = result
+                        && error.downcast_ref::<hyper::Error>().is_some_and(hyper::Error::is_parse)
+                    {
+                        attempt().record(Outcome::InvalidRequest, None);
                     }
                     return;
                 }
@@ -359,6 +359,7 @@ impl HttpServer<RustlsAcceptor> {
 #[derive(Clone)]
 struct Handler {
     authenticator: Arc<Authenticator>,
+    listener_port: u16,
     service: Service,
     connector: Connector,
     tasks: TaskTracker,
@@ -370,6 +371,7 @@ impl From<Context> for Handler {
 
         Handler {
             authenticator: Arc::new(authenticator),
+            listener_port: ctx.bind.port(),
             service: Service::Http,
             connector: ctx.connector,
             tasks: TaskTracker::new(),
@@ -378,21 +380,21 @@ impl From<Context> for Handler {
 }
 
 impl Handler {
-    #[instrument(skip(self, req, worker, connection_permit), fields(method = %req.method()), level = Level::DEBUG)]
     async fn proxy(
         self,
-        socket: SocketAddr,
+        mut attempt: Attempt,
         mut req: Request<Incoming>,
         worker: Option<tokio::runtime::Handle>,
         connection_permit: Option<Arc<OwnedSemaphorePermit>>,
     ) -> Result<Response<BoxBody<Payload, hyper::Error>>, Error> {
         // CONNECT's request target is only host:port, with no default port.
-        // Reject malformed targets before authentication, logging or dialing.
+        // Reject malformed targets before authentication or dialing.
         // https://www.rfc-editor.org/rfc/rfc9110.html#section-9.3.6
         let target = if req.method() == Method::CONNECT {
             match connect_target(req.uri()) {
                 Some(authority) => Some(authority),
                 None => {
+                    attempt.record(Outcome::InvalidRequest, Some(StatusCode::BAD_REQUEST));
                     return Ok(Response::builder()
                         .status(StatusCode::BAD_REQUEST)
                         .body(full("CONNECT requires a host and explicit valid port"))?);
@@ -401,7 +403,11 @@ impl Handler {
         } else {
             None
         };
-        // Check if the client is authorized
+        let has_http_target = req.uri().scheme_str() == Some("http") && req.uri().host().is_some();
+        attempt.target_port = req
+            .uri()
+            .port_u16()
+            .or_else(|| has_http_target.then_some(80));
         let authenticated = match self
             .authenticator
             .authenticate(req.headers(), self.service)
@@ -429,10 +435,12 @@ impl Handler {
                         .body(empty()),
                 }?;
 
+                attempt.reject_authentication(req.headers(), resp.status());
                 return Ok(resp);
             }
         };
 
+        attempt.identify(&authenticated);
         // These credentials belong to this proxy, never the origin. There is no
         // cooperative upstream proxy chain here (RFC 9110 §11.7.2).
         // https://www.rfc-editor.org/rfc/rfc9110.html#section-11.7.2
@@ -440,6 +448,7 @@ impl Handler {
 
         let connector = self.connector.with_source(authenticated.source);
         if connector.require_profile(authenticated.extension).is_err() {
+            attempt.record(Outcome::Unavailable, Some(StatusCode::SERVICE_UNAVAILABLE));
             return Ok(Response::builder()
                 .status(StatusCode::SERVICE_UNAVAILABLE)
                 .body(empty())?);
@@ -453,27 +462,31 @@ impl Handler {
             // https://www.rfc-editor.org/rfc/rfc9110.html#section-9.3.6
             let server = match tokio::time::timeout(
                 connector.connect_timeout(),
-                connector
-                    .tcp(authenticated.extension)
-                    .connect(authority.clone()),
+                connector.tcp(authenticated.extension).connect(authority),
             )
             .await
             {
                 Ok(Ok(server)) => server,
                 Ok(Err(error)) => {
-                    tracing::debug!(kind = ?error.kind(), os_error = error.raw_os_error(), %error,
+                    tracing::debug!(kind = ?error.kind(), os_error = error.raw_os_error(),
                         "[HTTP] CONNECT target setup failed");
-                    return Ok(Response::builder()
-                        .status(connect_failure_status(&error))
-                        .body(empty())?);
+                    let status = connect_failure_status(&error);
+                    let outcome = if status == StatusCode::SERVICE_UNAVAILABLE {
+                        Outcome::Unavailable
+                    } else {
+                        Outcome::UpstreamFailed
+                    };
+                    attempt.record(outcome, Some(status));
+                    return Ok(Response::builder().status(status).body(empty())?);
                 }
                 Err(_) => {
-                    tracing::debug!("[HTTP] CONNECT target setup timed out");
+                    attempt.record(Outcome::UpstreamFailed, Some(StatusCode::GATEWAY_TIMEOUT));
                     return Ok(Response::builder()
                         .status(StatusCode::GATEWAY_TIMEOUT)
                         .body(empty())?);
                 }
             };
+            attempt.record(Outcome::Established, Some(StatusCode::OK));
             self.tasks.spawn_on(
                 async move {
                     // Admission and the established stream survive the HTTP
@@ -482,9 +495,7 @@ impl Handler {
                     let _connection_permit = connection_permit;
                     match hyper::upgrade::on(req).await {
                         Ok(upgraded) => {
-                            if let Err(error) =
-                                tunnel(socket, authority, upgraded, server, &_authenticated).await
-                            {
+                            if let Err(error) = tunnel(upgraded, server, &_authenticated).await {
                                 tracing::debug!("[HTTP] server io error: {error}");
                             }
                         }
@@ -495,31 +506,48 @@ impl Handler {
             );
             Ok(Response::new(empty()))
         } else {
-            connector
-                .http(authenticated.extension)
-                .send_request(req.map(|body| {
-                    LeaseBody::new(
-                        body,
-                        &authenticated,
-                        #[cfg(feature = "management")]
-                        Direction::Upload,
-                    )
-                    .with_connection_permit(connection_permit.clone())
-                }))
-                .await
-                .map(|res| {
-                    res.map(|body| {
-                        LeaseBody::new(
-                            body,
-                            &authenticated,
-                            #[cfg(feature = "management")]
-                            Direction::Download,
-                        )
-                        .with_connection_permit(connection_permit)
-                        .boxed()
-                    })
-                })
-                .map_err(Into::into)
+            let http = connector.http(authenticated.extension);
+            let forwarding = http.send_request(req.map(|body| {
+                LeaseBody::new(
+                    body,
+                    &authenticated,
+                    #[cfg(feature = "management")]
+                    Direction::Upload,
+                )
+                .with_connection_permit(connection_permit.clone())
+            }));
+            // hyper-util's verbose connect/pool events include the full URI
+            // or destination. Scope suppression to this future in either CLI.
+            let response = if LevelFilter::current() >= LevelFilter::DEBUG {
+                forwarding.with_subscriber(Dispatch::none()).await
+            } else {
+                forwarding.await
+            };
+            let response = match response {
+                Ok(response) => response,
+                Err(error) => {
+                    let outcome = if has_http_target {
+                        Outcome::UpstreamFailed
+                    } else {
+                        Outcome::InvalidRequest
+                    };
+                    attempt.record(outcome, None);
+                    return Err(error.into());
+                }
+            };
+            // Receiving a response establishes forwarding, including an
+            // origin's own 4xx/5xx. Only proxy decisions classify access.
+            attempt.record(Outcome::Established, Some(response.status()));
+            Ok(response.map(|body| {
+                LeaseBody::new(
+                    body,
+                    &authenticated,
+                    #[cfg(feature = "management")]
+                    Direction::Download,
+                )
+                .with_connection_permit(connection_permit)
+                .boxed()
+            }))
         }
     }
 }
@@ -667,14 +695,10 @@ fn full<T: Into<Bytes>>(chunk: T) -> BoxBody<Payload, hyper::Error> {
 /// Forward an already established target stream after the successful CONNECT
 /// response. The caller owns admission across both setup and this upgrade wait.
 async fn tunnel(
-    source: SocketAddr,
-    target: Authority,
     upgraded: Upgraded,
     mut server: TcpStream,
     _authenticated: &Authenticated,
 ) -> std::io::Result<()> {
-    tracing::info!("[HTTP] {source} -> {target} forwarding connection");
-
     #[cfg(target_os = "linux")]
     let res =
         match hyper_util::server::conn::auto::upgrade::downcast::<TokioIo<TcpStream>>(upgraded) {
@@ -707,7 +731,7 @@ async fn tunnel(
 
     match res {
         Ok((from_client, from_server)) => {
-            tracing::info!(
+            tracing::trace!(
                 "[HTTP] client wrote {} bytes and received {} bytes",
                 from_client,
                 from_server
@@ -885,8 +909,7 @@ mod security_tests {
     };
 
     use base64::Engine;
-    use tracing::instrument::WithSubscriber;
-    use tracing_subscriber::fmt::format::FmtSpan;
+    use tracing::Level;
 
     use super::*;
     use crate::AuthMode;
@@ -935,8 +958,26 @@ mod security_tests {
     }).await.expect("backend rejection must not wait for an unreachable destination");
     }
 
-    #[derive(Clone)]
+    #[derive(Clone, Default)]
     struct LogBuffer(Arc<Mutex<Vec<u8>>>);
+
+    impl LogBuffer {
+        fn subscriber(&self) -> Dispatch {
+            let writer = self.clone();
+            Dispatch::new(
+                tracing_subscriber::fmt()
+                    .with_max_level(Level::TRACE)
+                    .with_ansi(false)
+                    .without_time()
+                    .with_writer(move || writer.clone())
+                    .finish(),
+            )
+        }
+
+        fn text(&self) -> String {
+            String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+        }
+    }
 
     impl Write for LogBuffer {
         fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
@@ -996,15 +1037,7 @@ mod security_tests {
 
                 let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
                 let proxy_address = proxy.local_addr().unwrap();
-                let log = LogBuffer(Arc::new(Mutex::new(Vec::new())));
-                let writer = log.clone();
-                let subscriber = tracing_subscriber::fmt()
-                    .with_max_level(Level::DEBUG)
-                    .with_ansi(false)
-                    .without_time()
-                    .with_span_events(FmtSpan::NEW | FmtSpan::CLOSE)
-                    .with_writer(move || writer.clone())
-                    .finish();
+                let log = LogBuffer::default();
                 let context = Context {
                     auth: AuthMode {
                         username: protected.then(|| "gate-user".into()),
@@ -1035,7 +1068,7 @@ mod security_tests {
                             .accept(connection, Handle::new())
                             .await;
                     }
-                    .with_subscriber(subscriber),
+                    .with_subscriber(log.subscriber()),
                 );
 
                 let token =
@@ -1047,7 +1080,9 @@ mod security_tests {
                     .build()
                     .unwrap();
                 let response = client
-                    .get(format!("http://{origin_address}/"))
+                    .get(format!(
+                        "http://{origin_address}/private-path?key=query-secret"
+                    ))
                     .header(header::PROXY_AUTHORIZATION, format!("Basic {token}"))
                     .header(header::AUTHORIZATION, "Bearer origin-only-secret")
                     .header(header::COOKIE, "origin-session=private-cookie")
@@ -1061,15 +1096,15 @@ mod security_tests {
                 proxy_task.await.unwrap();
                 origin_task.await.unwrap();
 
-                let output = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
-                assert!(
-                    output
-                        .lines()
-                        .any(|line| line.contains("proxy{") && line.contains("method=GET")),
-                    "the test must actually capture the handler span"
-                );
+                let output = log.text();
+                assert_eq!(output.matches("proxy access").count(), 1);
+                assert!(output.contains("outcome=\"established\""));
+                assert!(!output.contains(&origin_address.to_string()));
                 for secret in [
                     token.as_str(),
+                    "gate-user",
+                    "private-path",
+                    "query-secret",
                     "sentinel-secret",
                     "origin-only-secret",
                     "private-cookie",
@@ -1126,6 +1161,9 @@ mod security_tests {
                 #[cfg(any(target_os = "android", target_os = "fuchsia", target_os = "linux"))] None, None),
         };
         let acceptor = HttpAcceptor::new(context);
+        let _parallel_dispatch = Dispatch::new(tracing::subscriber::NoSubscriber::default());
+        let log = LogBuffer::default();
+        let subscriber = log.subscriber();
         let mut servers = tokio::task::JoinSet::new();
         servers.spawn(async move {
             let mut connections = tokio::task::JoinSet::new();
@@ -1134,7 +1172,10 @@ mod security_tests {
                     result = connections.join_next(), if !connections.is_empty() => { result.unwrap().unwrap(); }
                     incoming = proxy.accept() => {
                         let incoming = incoming.unwrap();
-                        connections.spawn(acceptor.clone().accept(incoming, Handle::new()));
+                        connections.spawn(
+                            acceptor.clone().accept(incoming, Handle::new())
+                                .with_subscriber(subscriber.clone()),
+                        );
                     }
                 }
             }
@@ -1171,6 +1212,23 @@ mod security_tests {
             .send().await.unwrap();
         assert_eq!(unavailable.status(), StatusCode::SERVICE_UNAVAILABLE);
         servers.shutdown().await;
+        let output = log.text();
+        assert!(!output.contains(LOGIN) && !output.contains(&token));
+        let mut decisions = output.lines().filter(|line| line.contains("proxy access"));
+        for outcome in [
+            "authentication_required",
+            "established",
+            "unavailable",
+            "denied",
+            "invalid_credentials",
+            "unavailable",
+        ] {
+            let line = decisions.next().unwrap();
+            assert!(line.contains(&format!("outcome=\"{outcome}\"")));
+            assert_eq!(line.contains("credential_id="), outcome == "established");
+            assert_eq!(line.contains("user_id="), outcome == "established");
+        }
+        assert!(decisions.next().is_none());
     }).await.expect("managed HTTP streaming regression must finish");
     }
 

@@ -120,9 +120,10 @@ impl Runner {
                     else {
                         return false;
                     };
-                    // Explicit Unmonitored is represented by absence from this
-                    // complete set, never translated to a healthy observation.
-                    if item.status == Status::Unmonitored {
+                    // Older peers still publish historical meter flags. Keep
+                    // them out of this observer's live incidents and journal.
+                    // Unmonitored is absence from the set, never a success.
+                    if item.kind == Kind::TrafficContinuity || item.status == Status::Unmonitored {
                         return true;
                     }
                     let sequence = item

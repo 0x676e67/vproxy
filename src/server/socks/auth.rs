@@ -20,31 +20,24 @@ pub(crate) trait Auth: Send {
     ) -> impl Future<Output = Self::Output> + Send;
 }
 
+/// Preserve the negotiation decision until the protocol handler records it.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum AuthError {
+    #[error("no acceptable SOCKS5 authentication method")]
+    NoAcceptableMethods(Method),
+
     #[error("{0}")]
     Rejected(&'static str),
 
+    #[cfg(feature = "management")]
+    #[error("proxy policy denies access")]
+    Denied,
+
     #[error(transparent)]
-    Internal(#[from] Error),
-}
+    Internal(Error),
 
-impl AuthError {
-    #[inline]
-    pub(super) fn is_rejected(&self) -> bool {
-        matches!(self, Self::Rejected(_))
-    }
-}
-
-impl From<AuthError> for Error {
-    fn from(error: AuthError) -> Self {
-        match error {
-            AuthError::Rejected(message) => {
-                Error::new(std::io::ErrorKind::PermissionDenied, message)
-            }
-            AuthError::Internal(error) => error,
-        }
-    }
+    #[error(transparent)]
+    Io(#[from] Error),
 }
 
 /// Unified interface for different SOCKS authentication methods.
@@ -116,9 +109,7 @@ impl Auth for AuthAdaptor {
                         crate::server::auth::Error::InvalidCredentials => {
                             AuthError::Rejected("username or password is incorrect")
                         }
-                        crate::server::auth::Error::Denied => {
-                            AuthError::Rejected("proxy policy denies access")
-                        }
+                        crate::server::auth::Error::Denied => AuthError::Denied,
                         crate::server::auth::Error::Unavailable => AuthError::Internal(
                             Error::other("managed proxy admission is unavailable"),
                         ),

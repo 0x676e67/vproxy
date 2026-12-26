@@ -13,6 +13,7 @@ Start with the guide for the way you want to use vproxy.
 | Back up state, restore a node or recover an administrator | [Backup and recovery](backup-recovery.md) |
 | Install a service, pause admission or drain connections | [Operating a node](operations.md) |
 | Check health, traffic, alerts and notifications | [Monitoring](observability.md) |
+| Trace proxy decisions and management changes | [Logs and audit](logs.md) |
 | Query the API or automate user changes | [Automation and API](automation.md) |
 | Build, test or change the project | [Development](development.md) |
 

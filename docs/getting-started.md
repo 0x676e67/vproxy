@@ -1,9 +1,9 @@
 # Set up Web management locally
 
 Install a [Web build](installation.md) before creating your first local node.
-Use a new private directory under your home directory. If you have an older
-installation, keep its files separate. This build accepts only
-[schema 31](backup-recovery.md#management-data-format).
+Use a new private directory under your home directory. New nodes use schema 32.
+For an existing schema 31 node, follow the
+[offline upgrade instructions](backup-recovery.md#management-data-format).
 
 ## 1. Create a local signing authority
 

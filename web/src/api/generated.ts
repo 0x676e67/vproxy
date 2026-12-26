@@ -3,6 +3,23 @@ import type { Schema as JsonSchema } from "@cfworker/json-schema";
 
 export interface components {
     schemas: {
+        AccessLogEntry: {
+            credential_id: components["schemas"]["Id"] | null;
+            listener_port: number;
+            observed_at_unix_ms: components["schemas"]["Counter"] | null;
+            outcome: components["schemas"]["AccessOutcome"];
+            protocol: components["schemas"]["AccessProtocol"];
+            source_ip: string;
+            status: number | null;
+            target_port: number | null;
+            user_id: components["schemas"]["Id"] | null;
+        };
+        AccessLogPage: {
+            items: components["schemas"]["AccessLogEntry"][];
+            truncated: boolean;
+        };
+        AccessOutcome: "authentication_required" | "invalid_credentials" | "denied" | "unavailable" | "invalid_request" | "upstream_failed" | "established" | "tls_failed" | "handshake_failed";
+        AccessProtocol: "http" | "https" | "socks5" | "masque";
         AcmeCertificate: {
             available: boolean;
             not_after_unix_s: components["schemas"]["Counter"];
@@ -220,6 +237,26 @@ export interface components {
                 code: string;
             };
         };
+        AuditAction: "login_succeeded" | "login_failed" | "read_credential_secret" | "change_password" | "reset_password" | "create_user" | "update_user" | "enable_user" | "disable_user" | "delete_user" | "create_credential" | "enable_credential" | "disable_credential" | "rotate_credential" | "revoke_credential" | "create_prefix" | "retire_prefix" | "create_address" | "set_address_state" | "create_pool" | "set_pool_state" | "add_pool_member" | "remove_pool_member" | "set_route_permission" | "set_user_presets" | "set_pool_preset" | "pause_admission" | "resume_admission" | "register_peer" | "update_peer" | "enable_peer" | "disable_peer" | "revoke_peer_certificate" | "register_target" | "update_target" | "set_target_state" | "retire_target" | "delegate_control" | "take_control" | "create_automation_principal" | "rotate_automation_principal" | "revoke_automation_principal" | "inherit_endpoint" | "custom_endpoint" | "hidden_endpoint" | "save_enabled_service" | "save_disabled_service";
+        AuditLogEntry: {
+            action: components["schemas"]["AuditAction"];
+            actor_id: components["schemas"]["Id"] | null;
+            actor_revision: components["schemas"]["Revision"] | null;
+            observed_at_unix_ms: components["schemas"]["Counter"] | null;
+            resource_id: components["schemas"]["Id"] | null;
+            revision: components["schemas"]["Revision"] | null;
+            sequence: components["schemas"]["Revision"];
+            service_outcome: components["schemas"]["ProxyServiceOutcome"] | null;
+            source: components["schemas"]["AuditSource"];
+            source_administrator_id: components["schemas"]["Id"] | null;
+            source_ip: string | null;
+            target_node_id: components["schemas"]["Id"] | null;
+        };
+        AuditLogPage: {
+            items: components["schemas"]["AuditLogEntry"][];
+            truncated: boolean;
+        };
+        AuditSource: "administrator" | "controller" | "automation" | "local_operator" | "unauthenticated";
         Capability: "local_administration";
         CheckpointStage: "sample" | "write_admission" | "update_gate" | "store" | "worker" | "observation";
         Counter: string;
@@ -656,6 +693,7 @@ export interface components {
             protocol: components["schemas"]["ListenerProtocol"];
             public_address: components["schemas"]["PublicAddress"] | null;
         };
+        ProxyServiceOutcome: "pending" | "applied" | "failed" | "interrupted";
         ProxyServiceReceipt: {
             controller_epoch: components["schemas"]["Revision"];
             enabled: boolean;
@@ -1022,6 +1060,10 @@ export interface components {
             after?: components["schemas"]["AlertCursor"];
             limit?: number;
         };
+        audit_log_query: {
+            resource_id?: components["schemas"]["Id"];
+            policy_revision?: components["schemas"]["Revision"];
+        };
         list_addresses_query: {
             after?: components["schemas"]["Id"];
             limit?: number;
@@ -1084,6 +1126,10 @@ export interface components {
 export const limits = {"default-json-body-bytes":4096,"json-body-timeout-seconds":5,"max-registered-targets":128,"password-change-json-body-bytes":16384,"request-timeout-seconds":10} as const;
 
 export const schemas = {
+  AccessLogEntry: {"properties":{"credential_id":{"oneOf":[{"$ref":"#/$defs/Id"},{"type":"null"}]},"listener_port":{"format":"int32","minimum":0,"type":"integer"},"observed_at_unix_ms":{"oneOf":[{"$ref":"#/$defs/Counter"},{"type":"null"}]},"outcome":{"$ref":"#/$defs/AccessOutcome"},"protocol":{"$ref":"#/$defs/AccessProtocol"},"source_ip":{"type":"string"},"status":{"format":"int32","minimum":0,"type":["integer","null"]},"target_port":{"format":"int32","minimum":0,"type":["integer","null"]},"user_id":{"oneOf":[{"$ref":"#/$defs/Id"},{"type":"null"}]}},"required":["observed_at_unix_ms","source_ip","listener_port","protocol","outcome","user_id","credential_id","target_port","status"],"type":"object"},
+  AccessLogPage: {"properties":{"items":{"items":{"$ref":"#/$defs/AccessLogEntry"},"type":"array"},"truncated":{"type":"boolean"}},"required":["items","truncated"],"type":"object"},
+  AccessOutcome: {"enum":["authentication_required","invalid_credentials","denied","unavailable","invalid_request","upstream_failed","established","tls_failed","handshake_failed"],"type":"string"},
+  AccessProtocol: {"enum":["http","https","socks5","masque"],"type":"string"},
   AcmeCertificate: {"additionalProperties":false,"properties":{"available":{"type":"boolean"},"not_after_unix_s":{"$ref":"#/$defs/Counter"},"not_before_unix_s":{"$ref":"#/$defs/Counter"}},"required":["not_before_unix_s","not_after_unix_s","available"],"type":"object"},
   AcmeChallenge: {"enum":["tls-alpn-01","http-01"],"type":"string"},
   AcmeEnvironment: {"enum":["staging","production"],"type":"string"},
@@ -1115,6 +1161,10 @@ export const schemas = {
   AlertStatus: {"enum":["active","recovered","unmonitored"],"type":"string"},
   AlertUnreadPage: {"additionalProperties":false,"properties":{"items":{"items":{"$ref":"#/$defs/AlertHistoryEpisode"},"maxItems":32,"type":"array"},"next_cursor":{"oneOf":[{"$ref":"#/$defs/Revision"},{"type":"null"}]},"node_id":{"$ref":"#/$defs/Id"},"through_sequence":{"$ref":"#/$defs/Sequence"}},"required":["node_id","items","next_cursor","through_sequence"],"type":"object"},
   ApiError: {"additionalProperties":false,"properties":{"error":{"additionalProperties":false,"properties":{"code":{"pattern":"^[a-z][a-z0-9_]*$","type":"string"}},"required":["code"],"type":"object"}},"required":["error"],"type":"object"},
+  AuditAction: {"enum":["login_succeeded","login_failed","read_credential_secret","change_password","reset_password","create_user","update_user","enable_user","disable_user","delete_user","create_credential","enable_credential","disable_credential","rotate_credential","revoke_credential","create_prefix","retire_prefix","create_address","set_address_state","create_pool","set_pool_state","add_pool_member","remove_pool_member","set_route_permission","set_user_presets","set_pool_preset","pause_admission","resume_admission","register_peer","update_peer","enable_peer","disable_peer","revoke_peer_certificate","register_target","update_target","set_target_state","retire_target","delegate_control","take_control","create_automation_principal","rotate_automation_principal","revoke_automation_principal","inherit_endpoint","custom_endpoint","hidden_endpoint","save_enabled_service","save_disabled_service"],"type":"string"},
+  AuditLogEntry: {"additionalProperties":false,"properties":{"action":{"$ref":"#/$defs/AuditAction"},"actor_id":{"oneOf":[{"$ref":"#/$defs/Id"},{"type":"null"}]},"actor_revision":{"oneOf":[{"$ref":"#/$defs/Revision"},{"type":"null"}]},"observed_at_unix_ms":{"oneOf":[{"$ref":"#/$defs/Counter"},{"type":"null"}]},"resource_id":{"oneOf":[{"$ref":"#/$defs/Id"},{"type":"null"}]},"revision":{"oneOf":[{"$ref":"#/$defs/Revision"},{"type":"null"}]},"sequence":{"$ref":"#/$defs/Revision"},"service_outcome":{"oneOf":[{"$ref":"#/$defs/ProxyServiceOutcome"},{"type":"null"}]},"source":{"$ref":"#/$defs/AuditSource"},"source_administrator_id":{"oneOf":[{"$ref":"#/$defs/Id"},{"type":"null"}]},"source_ip":{"maxLength":45,"type":["string","null"]},"target_node_id":{"oneOf":[{"$ref":"#/$defs/Id"},{"type":"null"}]}},"required":["action","source","actor_id","actor_revision","source_administrator_id","source_ip","target_node_id","resource_id","revision","sequence","observed_at_unix_ms","service_outcome"],"type":"object"},
+  AuditLogPage: {"additionalProperties":false,"properties":{"items":{"items":{"$ref":"#/$defs/AuditLogEntry"},"maxItems":128,"type":"array"},"truncated":{"type":"boolean"}},"required":["items","truncated"],"type":"object"},
+  AuditSource: {"enum":["administrator","controller","automation","local_operator","unauthenticated"],"type":"string"},
   Capability: {"enum":["local_administration"],"type":"string"},
   CheckpointStage: {"enum":["sample","write_admission","update_gate","store","worker","observation"],"type":"string"},
   Counter: {"maxLength":20,"pattern":"^(0|[1-9][0-9]{0,19})$","type":"string","x-vproxy-maximum-decimal":"18446744073709551615"},
@@ -1189,6 +1239,7 @@ export const schemas = {
   ProxyServiceConfiguration: {"additionalProperties":false,"properties":{"concurrent":{"maximum":2147483647,"minimum":1,"type":"integer"},"connect_timeout":{"maximum":300,"minimum":1,"type":"integer"},"listeners":{"items":{"$ref":"#/$defs/ProxyServiceListener"},"maxItems":16,"minItems":1,"type":"array"},"workers":{"maximum":256,"minimum":1,"type":"integer"}},"required":["listeners","workers","concurrent","connect_timeout"],"type":"object"},
   ProxyServiceInput: {"additionalProperties":false,"properties":{"configuration":{"$ref":"#/$defs/ProxyServiceConfiguration"},"controller_epoch":{"$ref":"#/$defs/Revision"},"enabled":{"type":"boolean"},"expected_node_id":{"$ref":"#/$defs/Id"},"expected_revision":{"$ref":"#/$defs/Revision"},"request_id":{"$ref":"#/$defs/Id"}},"required":["expected_node_id","controller_epoch","expected_revision","request_id","enabled","configuration"],"type":"object"},
   ProxyServiceListener: {"additionalProperties":false,"properties":{"bind":{"$ref":"#/$defs/ListenerBind"},"protocol":{"$ref":"#/$defs/ListenerProtocol"},"public_address":{"anyOf":[{"$ref":"#/$defs/PublicAddress"},{"type":"null"}]}},"required":["protocol","bind","public_address"],"type":"object"},
+  ProxyServiceOutcome: {"enum":["pending","applied","failed","interrupted"],"type":"string"},
   ProxyServiceReceipt: {"additionalProperties":false,"properties":{"controller_epoch":{"$ref":"#/$defs/Revision"},"enabled":{"type":"boolean"},"node_id":{"$ref":"#/$defs/Id"},"request_id":{"$ref":"#/$defs/Id"},"revision":{"$ref":"#/$defs/Revision"},"state":{"enum":["pending","applied","failed","interrupted"],"type":"string"}},"required":["node_id","revision","request_id","controller_epoch","enabled","state"],"type":"object"},
   ProxyServiceRuntime: {"additionalProperties":false,"properties":{"configuration_revision":{"oneOf":[{"$ref":"#/$defs/Revision"},{"type":"null"}]},"error":{"oneOf":[{"enum":["address_in_use","address_unavailable","permission_denied","timed_out","not_ready","service_failed"],"type":"string"},{"type":"null"}]},"generation":{"oneOf":[{"$ref":"#/$defs/Counter"},{"type":"null"}]},"listeners":{"items":{"$ref":"#/$defs/ProxyServiceListener"},"maxItems":16,"type":"array"},"state":{"enum":["stopped","starting","running","stopping","failed"],"type":"string"}},"required":["generation","configuration_revision","state","error","listeners"],"type":"object"},
   ProxyServiceSaved: {"additionalProperties":false,"properties":{"configuration":{"oneOf":[{"$ref":"#/$defs/ProxyServiceConfiguration"},{"type":"null"}]},"enabled":{"type":"boolean"},"revision":{"$ref":"#/$defs/Revision"}},"required":["revision","enabled","configuration"],"type":"object"},
@@ -1251,6 +1302,7 @@ export const schemas = {
   list_unread_episodes_query: {"type":"object","additionalProperties":false,"properties":{"before":{"$ref":"#/$defs/Revision"},"through":{"$ref":"#/$defs/Sequence"}},"required":[]},
   list_alert_events_query: {"type":"object","additionalProperties":false,"properties":{"before":{"$ref":"#/$defs/Revision"},"limit":{"default":25,"maximum":50,"minimum":1,"type":"integer"},"origin_node_id":{"$ref":"#/$defs/Id"},"episode_id":{"$ref":"#/$defs/Revision"}},"required":[]},
   list_alerts_query: {"type":"object","additionalProperties":false,"properties":{"state":{"default":"active","enum":["active","recent"],"type":"string"},"after":{"$ref":"#/$defs/AlertCursor"},"limit":{"default":10,"maximum":16,"minimum":1,"type":"integer"}},"required":[]},
+  audit_log_query: {"type":"object","additionalProperties":false,"properties":{"resource_id":{"$ref":"#/$defs/Id"},"policy_revision":{"$ref":"#/$defs/Revision"}},"required":[]},
   list_addresses_query: {"type":"object","additionalProperties":false,"properties":{"after":{"$ref":"#/$defs/Id"},"limit":{"default":25,"maximum":50,"minimum":1,"type":"integer"}},"required":[]},
   list_credentials_query: {"type":"object","additionalProperties":false,"properties":{"after":{"$ref":"#/$defs/Id"},"limit":{"default":25,"maximum":50,"minimum":1,"type":"integer"},"user_id":{"$ref":"#/$defs/Id"}},"required":[]},
   get_health_query: {"type":"object","additionalProperties":false,"properties":{"after":{"$ref":"#/$defs/Id"},"limit":{"default":10,"maximum":16,"minimum":1,"type":"integer"}},"required":[]},
@@ -1264,6 +1316,8 @@ export const schemas = {
 } as const satisfies Record<keyof components["schemas"], JsonSchema>;
 
 export const enums = {
+  AccessOutcome: schemas.AccessOutcome.enum,
+  AccessProtocol: schemas.AccessProtocol.enum,
   AcmeChallenge: schemas.AcmeChallenge.enum,
   AcmeEnvironment: schemas.AcmeEnvironment.enum,
   AcmeFailure: schemas.AcmeFailure.enum,
@@ -1273,6 +1327,8 @@ export const enums = {
   AlertHistoryTransition: schemas.AlertHistoryTransition.enum,
   AlertKind: schemas.AlertKind.enum,
   AlertStatus: schemas.AlertStatus.enum,
+  AuditAction: schemas.AuditAction.enum,
+  AuditSource: schemas.AuditSource.enum,
   Capability: schemas.Capability.enum,
   CheckpointStage: schemas.CheckpointStage.enum,
   HealthCheckKind: schemas.HealthCheckKind.enum,
@@ -1283,6 +1339,7 @@ export const enums = {
   PresetProfile: schemas.PresetProfile.enum,
   Protocol: schemas.Protocol.enum,
   ProxyRuntimePhase: schemas.ProxyRuntimePhase.enum,
+  ProxyServiceOutcome: schemas.ProxyServiceOutcome.enum,
   RemoteTrafficState: schemas.RemoteTrafficState.enum,
   ResourceState: schemas.ResourceState.enum,
   TargetState: schemas.TargetState.enum,
@@ -1295,6 +1352,7 @@ export const queries = {
   "/alert-episodes": schemas.list_unread_episodes_query.properties,
   "/alert-events": schemas.list_alert_events_query.properties,
   "/alerts": schemas.list_alerts_query.properties,
+  "/logs/audit": schemas.audit_log_query.properties,
   "/operations-alerts": schemas.list_alerts_query.properties,
   "/proxy/addresses": schemas.list_addresses_query.properties,
   "/proxy/credentials": schemas.list_credentials_query.properties,
@@ -1331,6 +1389,8 @@ export const reads = {
   "/alert-summary": {"method":"GET","status":200,"params":{},"response":"AlertHistorySummary","maxBytes":32768,"query":null},
   "/alerts": {"method":"GET","status":200,"params":{},"response":"AlertPage","maxBytes":32768,"query":"list_alerts_query"},
   "/auth/session": {"method":"GET","status":200,"params":{},"response":"SessionView","query":null},
+  "/logs/access": {"method":"GET","status":200,"params":{},"response":"AccessLogPage","maxBytes":65536,"query":null},
+  "/logs/audit": {"method":"GET","status":200,"params":{},"response":"AuditLogPage","maxBytes":65536,"query":"audit_log_query"},
   "/node": {"method":"GET","status":200,"params":{},"response":"NodeView","query":null},
   "/notifications/webhook": {"method":"GET","status":200,"params":{},"response":"WebhookStatus","maxBytes":32768,"query":null},
   "/operations-alerts": {"method":"GET","status":200,"params":{},"response":"NodeAlertPage","maxBytes":32768,"query":"list_alerts_query"},

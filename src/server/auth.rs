@@ -21,10 +21,15 @@ impl From<AuthMode> for Source {
 /// Actual client-to-proxy service. HTTP and HTTPS share one access permission,
 /// but retain separate accounting identities; CONNECT targets do not select it.
 #[derive(Clone, Copy)]
+#[cfg_attr(
+    feature = "management",
+    derive(serde::Serialize, utoipa::ToSchema),
+    serde(rename_all = "snake_case"),
+    schema(as = AccessProtocol)
+)]
 pub(crate) enum Service {
     Http,
     Https,
-    #[cfg(feature = "management")]
     Socks5,
     Masque,
 }
@@ -165,13 +170,6 @@ impl Source {
                     crate::access::Error::Unavailable => Error::Unavailable,
                     crate::access::Error::Capacity => Error::Capacity,
                 })?;
-                // Stable non-secret IDs let an operator correlate a flow with
-                // its policy; wire login, extensions and secret stay absent.
-                tracing::trace!(
-                    user_id = result.lease.user_id.as_str(),
-                    credential_id = result.lease.credential_id.as_str(),
-                    "managed proxy flow admitted"
-                );
                 Ok(Authenticated {
                     extension: result.extension,
                     source: result.source,

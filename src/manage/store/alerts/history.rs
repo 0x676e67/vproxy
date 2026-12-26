@@ -496,6 +496,13 @@ fn start_in(tx: &Connection, boot_id: &AlertBootId) -> io::Result<u64> {
     for mut episode in episodes {
         s.check_episode(node, &episode)?;
         episode.status = Status::Unmonitored;
+        if episode.observation.kind == Kind::TrafficContinuity {
+            // This source was retired for both local and mirrored meters.
+            // Keep the last real change and its receipt, with no new event.
+            episode.ended_reason = Some(EndReason::SourceUnmonitored);
+            episode.save_projection(tx)?;
+            continue;
+        }
         episode.ended_reason = Some(EndReason::MonitorRestarted);
         episode.ended_at_unix_ms = at;
         episode.last_transition_sequence = s.next()?;
@@ -748,6 +755,24 @@ fn same_subject(a: &Observation, b: &Observation) -> bool {
 }
 
 impl Episode {
+    fn matches_transition(&self, event: &Event) -> bool {
+        if event.episode_id != self.id || event.observation != self.observation {
+            return false;
+        }
+        // Retiring the legacy meter source changes only its projection.
+        // The immutable transition still describes the last active observation.
+        if self.observation.kind == Kind::TrafficContinuity
+            && self.ended_reason == Some(EndReason::SourceUnmonitored)
+            && self.ended_at_unix_ms.is_none()
+            && matches!(event.kind, EventKind::Opened | EventKind::ReasonChanged)
+        {
+            return (event.kind == EventKind::Opened) == (self.id == self.last_transition_sequence);
+        }
+        event.kind == self.transition_kind()
+            && event.ended_reason == self.ended_reason
+            && (self.status == Status::Active || event.observed_at_unix_ms == self.ended_at_unix_ms)
+    }
+
     fn transition_kind(&self) -> EventKind {
         match self.status {
             Status::Active if self.last_transition_sequence == self.id => EventKind::Opened,
@@ -801,6 +826,11 @@ impl Episode {
                 params![event.sequence, event.administrator_id, encode(&event)?],
             )
             .map_err(|e| sqlite_error("cannot append alert event", e))?;
+        self.save_projection(connection)?;
+        Ok(self)
+    }
+
+    fn save_projection(&self, connection: &Connection) -> io::Result<()> {
         connection
             .execute(
                 "INSERT INTO alert_episodes(id, ack_administrator_id, payload)
@@ -812,11 +842,11 @@ impl Episode {
                     self.acknowledgement
                         .as_ref()
                         .and_then(|a| a.administrator_id.as_ref()),
-                    encode(&self)?
+                    encode(self)?
                 ],
             )
             .map_err(|e| sqlite_error("cannot save alert episode", e))?;
-        Ok(self)
+        Ok(())
     }
 }
 
@@ -1347,16 +1377,10 @@ pub(in crate::manage) fn validate_snapshot(
     }
     for p in &episodes {
         state.check_episode(node, p)?;
-        if p.last_transition_sequence.get() > trimmed {
-            let e = event(p.last_transition_sequence)?;
-            if e.episode_id != p.id
-                || e.kind != p.transition_kind()
-                || e.observation != p.observation
-                || e.ended_reason != p.ended_reason
-                || p.status != Status::Active && e.observed_at_unix_ms != p.ended_at_unix_ms
-            {
-                return Err(corrupt());
-            }
+        if p.last_transition_sequence.get() > trimmed
+            && !p.matches_transition(event(p.last_transition_sequence)?)
+        {
+            return Err(corrupt());
         }
         if let Some(a) = &p.acknowledgement
             && a.event_sequence.get() > trimmed

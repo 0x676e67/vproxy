@@ -28,6 +28,9 @@ describe("scope-aware ProLayout navigation adapter", () => {
     expect(
       render(`/alerts?view=history&target=${target}`, "/service"),
     ).toContain('href="/service"');
+    expect(render(`/users?target=${target}`, "/logs")).toContain(
+      'href="/logs"',
+    );
     expect(render("/users?target=", "/users")).toContain(
       'aria-disabled="true"',
     );

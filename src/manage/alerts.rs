@@ -64,6 +64,7 @@ pub(super) enum Kind {
     ProxyTls,
     Policy,
     TrafficCheckpoint,
+    // Retained events and responses from older peers still use this kind.
     TrafficContinuity,
     RemoteTraffic,
     /// This observer cannot obtain current evidence from a selected peer. It
@@ -825,7 +826,7 @@ impl Handle {
         coverage.remote_observation = self.0.remote_observation.load(Ordering::Acquire);
         coverage
     }
-    /// Snapshot this node's eight source kinds from one published observation.
+    /// Snapshot this node's own incidents from one published observation.
     /// Neither downstream mirrors nor collector diagnostics can recurse.
     pub(super) fn node_snapshot(&self) -> Result<NodeSnapshot, SnapshotError> {
         let state = self.0.snapshot().map_err(|_| SnapshotError::Unavailable)?;
@@ -1135,27 +1136,28 @@ impl State {
         let mut events = Vec::new();
         // Count once per frame. Remote inventories cannot consume the existing
         // local-source budget, nor turn admission into an O(N²) map scan.
+        let incoming = frame
+            .facts
+            .iter()
+            .map(|fact| &fact.key)
+            .collect::<BTreeSet<_>>();
         let mut counts = [0_usize; 3];
+        let mut departed = Vec::new();
+        let mut retained_remote = 0_usize;
         for key in self.known.keys() {
             let group = key.budget(&self.node_id);
             counts[group] = counts[group].checked_add(1).ok_or_else(unavailable)?;
             if counts[group] > SOURCE_LIMITS[group] {
                 return Err(unavailable());
             }
+            if key.covered(&self.node_id, &frame.complete, &frame.remote_complete)
+                && !incoming.contains(key)
+            {
+                departed.push(key.clone());
+            } else if key.mirrored(&self.node_id) {
+                retained_remote += 1;
+            }
         }
-        let incoming = frame
-            .facts
-            .iter()
-            .map(|fact| &fact.key)
-            .collect::<BTreeSet<_>>();
-        let retained_remote = self
-            .known
-            .keys()
-            .filter(|key| {
-                key.mirrored(&self.node_id)
-                    && (!frame.remote_complete.contains(&key.origin) || incoming.contains(key))
-            })
-            .count();
         let added_remote = incoming
             .iter()
             .filter(|key| key.mirrored(&self.node_id) && !self.known.contains_key(*key))
@@ -1166,6 +1168,7 @@ impl State {
         {
             // Never partially retire a source and then drop its replacement
             // incidents for capacity. Preserve all old mirrors as stale.
+            departed.retain(|key| !key.mirrored(&self.node_id));
             frame.remote_complete.clear();
             frame.remote_proofs.clear();
             frame.facts.retain(|fact| !fact.key.mirrored(&self.node_id));
@@ -1195,11 +1198,6 @@ impl State {
             self.completed = Some(now);
             self.observed_at = wall;
         }
-        let seen = frame
-            .facts
-            .iter()
-            .map(|fact| fact.key.clone())
-            .collect::<BTreeSet<_>>();
         for incident in self.active.values_mut() {
             let local_egress = incident.key.local_egress(&self.node_id);
             if !incident
@@ -1213,15 +1211,6 @@ impl State {
                 egress_changed |= local_egress;
             }
         }
-        let departed = self
-            .known
-            .keys()
-            .filter(|key| {
-                key.covered(&self.node_id, &frame.complete, &frame.remote_complete)
-                    && !seen.contains(*key)
-            })
-            .cloned()
-            .collect::<Vec<_>>();
         for key in departed {
             self.known.remove(&key);
             let group = key.budget(&self.node_id);
@@ -1245,25 +1234,16 @@ impl State {
                 let group = fact.key.budget(&self.node_id);
                 counts[group] = counts[group].checked_sub(1).ok_or_else(unavailable)?;
             }
-            if matches!(fact.outcome, Outcome::Unknown) {
-                if let Some(active) = self.active.get_mut(&fact.key)
-                    && active.fresh
-                {
-                    active.fresh = false;
-                    changed = true;
-                    egress_changed |= local_egress;
-                }
-                continue;
-            }
             let previous = self.known.get(&fact.key);
             // Repeated snapshots, wall-clock changes and sequence regression
             // cannot refresh evidence or resolve an earlier failure.
             let repeated = previous.is_some_and(|known| known.stamp == fact.stamp);
-            if previous.is_some_and(|known| {
+            let regressed = previous.is_some_and(|known| {
                 fact.sequence.is_some_and(|sequence| {
                     sequence < known.sequence || sequence == known.sequence && !repeated
                 })
-            }) {
+            });
+            if matches!(fact.outcome, Outcome::Unknown) || regressed {
                 if let Some(active) = self.active.get_mut(&fact.key)
                     && active.fresh
                 {
@@ -1572,6 +1552,78 @@ mod tests {
 
     fn active(state: &State) -> &Incident {
         state.active.values().next().expect("active incident")
+    }
+
+    #[tokio::test]
+    async fn retiring_meter_flags_preserves_the_inbox_and_delivery_cursor() -> io::Result<()> {
+        use store::alerts::history::{self, Ack, EndReason};
+
+        let fixture = Fixture::new()?;
+        let node = &fixture.node;
+        let (_, mut old) = fixture.runner(false, false)?;
+        assert!(!old.history_before_collect().await);
+        let mut legacy = Frame::default();
+        for (slot, code) in [
+            ("loss", "traffic_loss_possible"),
+            ("history", "traffic_history_gap"),
+        ] {
+            legacy.facts.push(Fact {
+                key: collect::key(Kind::TrafficContinuity, &node.id, None, slot),
+                check: None,
+                ..fact(1, Outcome::Failure(code))
+            });
+        }
+        old.accept_frame(legacy).await;
+        let mark = |id| {
+            let gate = store::update_lock(&node.directory)?;
+            history::acknowledge(&gate, &node.administrator, &node.id, |review| {
+                review.mark(Ack {
+                    episode_id: id,
+                    expected_transition_sequence: id,
+                })
+            })
+        };
+        let first = mark(Revision::INITIAL)?;
+        let db = rusqlite::Connection::open(node.directory.join("management.sqlite3"))
+            .map_err(io::Error::other)?;
+        let events =
+            || history::notification_page(&db, &node.id, crate::access::revision::Sequence::ZERO);
+        let before = events()?;
+        assert_eq!(before.1.len(), 3);
+        db.execute(
+            "UPDATE traffic_state SET loss_possible=1, history_gap=1, time_uncertain=1",
+            [],
+        )
+        .map_err(io::Error::other)?;
+        let (meter, _) = traffic::new(fixture.policy.clone()).await?;
+        meter.begin().await?;
+        for _ in 0..2 {
+            let (view, mut restarted) = new(
+                fixture.policy.clone(),
+                node.id.clone(),
+                None,
+                Some(meter.clone()),
+                true,
+                false,
+                None,
+                None,
+            )?;
+            assert!(!restarted.history_before_collect().await);
+            let sample = restarted.collect().await;
+            restarted.accept_frame(sample).await;
+            assert!(!view.0.snapshot()?.collection_error);
+            assert_eq!(events()?, before);
+            history::validate_snapshot(&db, &node.id)?;
+        }
+        assert_eq!(mark(first.id)?.acknowledgement, first.acknowledgement);
+        let summary = history::summary(&node.directory, &node.administrator)?;
+        assert_eq!(summary.unacknowledged_count, 1);
+        let last = mark(Revision::new(2)?)?;
+        assert!(last.current_ack().is_some());
+        assert_eq!(last.status, Status::Unmonitored);
+        assert_eq!(last.ended_reason, Some(EndReason::SourceUnmonitored));
+        assert_eq!(last.ended_at_unix_ms, None);
+        history::validate_snapshot(&db, &node.id)
     }
 
     #[test]

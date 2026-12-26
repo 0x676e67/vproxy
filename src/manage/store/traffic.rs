@@ -58,7 +58,7 @@ pub(in crate::manage) struct Status {
     pub(in crate::manage) clean: bool,
     /// A previous run did not confirm final persistence after forwarding ended.
     pub(in crate::manage) loss_possible: bool,
-    /// Retention/capacity/clock discontinuity omitted some historical detail.
+    /// History has gaps from capacity, clock changes or older accounting rules.
     pub(in crate::manage) history_gap: bool,
     /// UTC attribution has encountered an unavailable or discontinuous clock.
     pub(in crate::manage) time_uncertain: bool,
@@ -251,7 +251,7 @@ pub(in crate::manage) struct BucketPage {
     #[serde(deserialize_with = "Deserialize::deserialize")]
     pub(in crate::manage) next_cursor: Option<u64>,
     /// Earliest retained window for this scope and resolution before pagination.
-    /// An empty cached history can still report an explicit expiry cutoff.
+    /// An empty history can still report an explicit expiry cutoff.
     pub(in crate::manage) floor: Option<u64>,
 }
 
@@ -585,7 +585,7 @@ pub(super) fn buckets_in(
     Ok(BucketPage::new(
         status,
         items,
-        floor.map(positive_or_zero).transpose()?,
+        floor.or(cutoff).map(positive_or_zero).transpose()?,
         limit,
     ))
 }
@@ -960,11 +960,25 @@ mod tests {
         })?;
         let pages = windows.items.iter().chain(&next.items);
         assert!(snapshot.minute.iter().eq(pages));
-        assert_eq!(snapshot.totals, totals(directory, &Scope::Node)?.values);
+        let original_totals = totals(directory, &Scope::Node)?.values;
+        assert_eq!(snapshot.totals, original_totals);
         request.after = Some(next.items[0].window_id);
         let tail = snapshot.into_bucket_page(&request);
         assert!(tail.items.is_empty());
         assert_eq!(tail.floor, next.floor);
+
+        // An orderly pause outlasts minute retention without a clock jump.
+        let run = fixture.start(&gate, Some(3_720_000))?.run_id.unwrap();
+        checkpoint(&gate, &run, Some(3_720_000), &[], &[])?;
+        let expired = buckets(directory, &request)?;
+        assert!(expired.items.is_empty() && !expired.status.history_gap);
+        assert_eq!(expired.floor, Some(180_000));
+        let exported = store::read_snapshot(directory, |tx| {
+            node_snapshot_in(tx, store::read_overview(tx)?)
+        })?;
+        assert_eq!(exported.totals, original_totals);
+        assert_eq!(exported.hour.len(), 1);
+        assert_eq!(exported.into_bucket_page(&request).floor, expired.floor);
         Ok(())
     }
 

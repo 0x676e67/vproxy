@@ -77,8 +77,9 @@ on your `PATH`. Cargo defaults to `target/release/` when you have no override.
 The Web build checks the bundle against its sources and rejects demo output.
 The running server needs neither Node.js nor a separate frontend directory.
 
-Management requires [schema 31](backup-recovery.md#management-data-format).
-Keep older state and backups separate when setting up a new node.
+Management uses schema 32. [Upgrade a schema 31 node offline](backup-recovery.md#management-data-format)
+before starting this build. Keep older state and backups separate when setting
+up a new node.
 
 ## Docker
 

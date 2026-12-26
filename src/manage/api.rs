@@ -10,6 +10,7 @@ mod body;
 pub(super) mod catalog;
 mod certificates;
 mod health;
+mod logs;
 mod notifications;
 pub(super) mod pagination;
 mod password;
@@ -44,6 +45,8 @@ fn definition() -> OpenApiRouter<Arc<AppState>> {
         .merge(service::definition())
         .merge(alerts::definition())
         .merge(notifications::definition())
+        .routes(routes!(logs::access_log))
+        .routes(routes!(logs::audit_log))
         .routes(routes!(traffic::traffic_totals))
         .routes(routes!(traffic::traffic_buckets))
         .routes(routes!(remote_traffic::remote_traffic_totals))
@@ -1326,8 +1329,10 @@ async fn login(
     .map_err(|_| ApiError::internal())?;
     // Hashing/body I/O can outlive the earlier guard. Check both successful and
     // failed verification before issuing a cookie or blaming the credentials.
-    let administrator =
-        administrator.ok_or_else(|| ApiError::new(StatusCode::FORBIDDEN, "invalid_credentials"))?;
+    let Some(administrator) = administrator else {
+        log_login(&state, address, None).await;
+        return Err(ApiError::new(StatusCode::FORBIDDEN, "invalid_credentials"));
+    };
     let token = random_token()?;
     let session = Session {
         administrator: AdministratorView {
@@ -1353,9 +1358,23 @@ async fn login(
         token,
         session,
     )?;
+    log_login(&state, address, Some(view.administrator.id.clone())).await;
     let mut response = Json(view).into_response();
     response.headers_mut().insert(header::SET_COOKIE, cookie);
     Ok(response)
+}
+
+// The session decision is already final. Do not turn an audit write failure
+// into a credential rejection, or associate a failed attempt with a user.
+async fn log_login(state: &AppState, address: IpAddr, administrator: Option<AdminId>) {
+    let accepted = administrator.is_some();
+    if let Err(error) = state
+        .policy
+        .store_write(move |gate| super::store::audit::login(gate, administrator.as_ref(), address))
+        .await
+    {
+        tracing::warn!(source_ip = %address, accepted, kind = ?error.kind(), "cannot store administrator login audit");
+    }
 }
 
 /// Ambiguous duplicate session cookies fail closed; no cookie prefix matching or
@@ -1864,6 +1883,8 @@ mod tests {
         let app = managed_app();
         for path in [
             "/api/v1/node",
+            "/api/v1/logs/access",
+            "/api/v1/logs/audit",
             "/api/v1/proxy/addresses",
             "/api/v1/targets/AAAAAAAAAAAAAAAAAAAAAA/proxy/runtime",
         ] {

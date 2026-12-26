@@ -17,7 +17,7 @@ use tokio::{
 use tracing::{Level, instrument};
 
 use self::{
-    auth::AuthAdaptor,
+    auth::{AuthAdaptor, AuthError},
     conn::{
         ClientConnection, IncomingConnection,
         associate::{self, AssociatedUdpSocket, UdpAssociate},
@@ -25,9 +25,14 @@ use self::{
         connect::{self, Connect},
     },
     error::Error,
-    proto::{Address, Reply, UdpHeader},
+    proto::{Address, Method, Reply, UdpHeader},
 };
-use super::{Acceptor, Context, Handle, Server, drain_connections, io};
+use super::{
+    Acceptor, Context, Handle, Server,
+    activity::{Attempt, Outcome},
+    auth::Service,
+    drain_connections, io,
+};
 use crate::connect::{Connector, TcpConnector, UdpConnector};
 #[cfg(feature = "management")]
 use crate::{
@@ -39,6 +44,7 @@ use crate::{
 #[derive(Clone)]
 pub struct Socks5Acceptor {
     auth: Arc<AuthAdaptor>,
+    listener_port: u16,
     connector: Connector,
 }
 
@@ -58,6 +64,7 @@ impl Socks5Acceptor {
 
         Socks5Acceptor {
             auth: Arc::new(auth),
+            listener_port: ctx.bind.port(),
             connector: ctx.connector,
         }
     }
@@ -67,12 +74,12 @@ impl Acceptor for Socks5Acceptor {
     async fn accept(self, (stream, socket_addr): (TcpStream, SocketAddr), _handle: Handle) {
         if let Err(err) = handle(
             IncomingConnection::new(stream, self.auth),
-            socket_addr,
+            Attempt::new(socket_addr, self.listener_port, Service::Socks5),
             self.connector,
         )
         .await
         {
-            tracing::trace!("[SOCKS5] error: {}", err);
+            tracing::trace!(kind = ?err.kind(), os_error = err.raw_os_error(), "[SOCKS5] session ended");
         }
     }
 }
@@ -87,19 +94,10 @@ impl Socks5Server {
     }
 
     /// Create a new [`Socks5Server`] instance.
-    pub fn new(ctx: Context) -> std::io::Result<Self> {
+    pub fn new(mut ctx: Context) -> std::io::Result<Self> {
         let limit = super::connection_limit(ctx.concurrent)?;
-        let socket = if ctx.bind.is_ipv4() {
-            tokio::net::TcpSocket::new_v4()?
-        } else {
-            tokio::net::TcpSocket::new_v6()?
-        };
-
-        socket.set_nodelay(true)?;
-        socket.set_reuseaddr(true)?;
-        socket.bind(ctx.bind)?;
-        socket.listen(ctx.concurrent).map(|listener| Socks5Server {
-            listener,
+        Ok(Socks5Server {
+            listener: ctx.listen()?,
             limit,
             acceptor: Socks5Acceptor::new(ctx),
         })
@@ -153,28 +151,50 @@ impl Server for Socks5Server {
 
 async fn handle(
     conn: IncomingConnection,
-    socket_addr: SocketAddr,
+    mut attempt: Attempt,
     connector: Connector,
 ) -> std::io::Result<()> {
     let (conn, authenticated) = match conn.authenticate().await {
         Ok(authenticated) => authenticated,
         Err(error) => {
-            if error.is_rejected() {
-                tracing::trace!("[SOCKS5] authentication failed for {socket_addr}: {error}");
-                return Ok(());
-            }
-            return Err(error.into_io_error());
+            let outcome = match error {
+                AuthError::NoAcceptableMethods(Method::Password) => Outcome::AuthenticationRequired,
+                AuthError::NoAcceptableMethods(_) => Outcome::HandshakeFailed,
+                AuthError::Rejected(_) => Outcome::InvalidCredentials,
+                #[cfg(feature = "management")]
+                AuthError::Denied => Outcome::Denied,
+                AuthError::Internal(error) => {
+                    attempt.record(Outcome::Unavailable, None);
+                    return Err(error);
+                }
+                AuthError::Io(error) => {
+                    attempt.record(Outcome::HandshakeFailed, None);
+                    return Err(error);
+                }
+            };
+            attempt.record(outcome, None);
+            return Ok(());
         }
     };
 
+    attempt.identify(&authenticated);
+    let request = match conn.wait_request().await {
+        Ok(request) => request,
+        Err(error) => {
+            attempt.record(Outcome::InvalidRequest, None);
+            return Err(error.into());
+        }
+    };
     let extension = authenticated.extension;
     let connector = connector.with_source(authenticated.source);
-    let result = match conn.wait_request().await? {
+    let result = match request {
         ClientConnection::UdpAssociate(associate, address) => {
+            // UDP ASSOCIATE carries the client's endpoint, not a target.
             if authenticated.explicit_preset() {
                 // The command is implemented, but this TCP-only request is
                 // denied by policy (RFC 1928 section 6, REP 0x02).
                 // https://www.rfc-editor.org/rfc/rfc1928.html#section-6
+                attempt.record(Outcome::Denied, None);
                 associate
                     .reject(Reply::ConnectionNotAllowed, Address::unspecified())
                     .await?;
@@ -184,15 +204,18 @@ async fn handle(
                 associate,
                 address,
                 connector.udp(extension),
+                attempt,
                 #[cfg(feature = "management")]
                 &authenticated,
             )
             .await
         }
         ClientConnection::Connect(connect, address) => {
+            attempt.target_port = Some(address.port());
             let extension = match authenticated.tcp_extension() {
                 Ok(extension) => extension,
                 Err(_) => {
+                    attempt.record(Outcome::Denied, None);
                     connect
                         .reject(Reply::ConnectionNotAllowed, Address::unspecified())
                         .await?;
@@ -202,6 +225,7 @@ async fn handle(
             if connector.require_profile(extension).is_err() {
                 // Backend availability is a local implementation failure, not
                 // an invented peer protocol error or a silent native retry.
+                attempt.record(Outcome::Unavailable, None);
                 connect
                     .reject(Reply::GeneralFailure, Address::unspecified())
                     .await?;
@@ -211,13 +235,16 @@ async fn handle(
                 connect,
                 address,
                 connector.tcp(extension),
+                attempt,
                 #[cfg(feature = "management")]
                 &authenticated,
             )
             .await
         }
         ClientConnection::Bind(bind, address) => {
+            attempt.target_port = Some(address.port()).filter(|port| *port != 0);
             if authenticated.explicit_preset() {
+                attempt.record(Outcome::Denied, None);
                 bind.reject(Reply::ConnectionNotAllowed, Address::unspecified())
                     .await?;
                 return Ok(());
@@ -226,6 +253,7 @@ async fn handle(
                 bind,
                 address,
                 connector.tcp(extension),
+                attempt,
                 #[cfg(feature = "management")]
                 &authenticated,
             )
@@ -239,22 +267,17 @@ async fn handle(
     result
 }
 
-#[instrument(skip_all, fields(?address), level = Level::DEBUG)]
+#[instrument(skip_all, level = Level::DEBUG)]
 async fn handle_connect(
     connect: Connect<connect::NeedReply>,
     address: Address,
     connector: TcpConnector<'_>,
+    attempt: Attempt,
     #[cfg(feature = "management")] authenticated: &Authenticated,
 ) -> std::io::Result<()> {
     let outbound = match address {
-        Address::SocketAddress(addr) => {
-            tracing::info!("[SOCKS5][CONNECT] forwarding connection to {addr}");
-            connector.connect(addr).await
-        }
-        Address::DomainAddress(domain, port) => {
-            tracing::info!("[SOCKS5][CONNECT] forwarding connection to {domain}:{port}");
-            connector.connect((domain, port)).await
-        }
+        Address::SocketAddress(addr) => connector.connect(addr).await,
+        Address::DomainAddress(domain, port) => connector.connect((domain, port)).await,
     };
 
     match outbound {
@@ -262,6 +285,7 @@ async fn handle_connect(
             let bound_addr = match outbound.local_addr() {
                 Ok(address) => address,
                 Err(error) => {
+                    attempt.record(Outcome::Unavailable, None);
                     connect
                         .reject(reply_for_connect_error(&error), Address::unspecified())
                         .await?;
@@ -269,6 +293,7 @@ async fn handle_connect(
                 }
             };
             let mut inbound = connect.succeed(Address::from(bound_addr)).await?;
+            attempt.record(Outcome::Established, None);
             // The SOCKS reply is outside the payload writer. Both codec
             // pre-read bytes and later copy writes use the same accepted-byte
             // boundary, including partial progress before an error or cancel.
@@ -288,7 +313,7 @@ async fn handle_connect(
             let inbound = &mut inbound;
             match io::copy_bidirectional(inbound, &mut outbound).await {
                 Ok((from_client, from_server)) => {
-                    tracing::info!(
+                    tracing::trace!(
                         "[SOCKS5][CONNECT] client wrote {} bytes and received {} bytes",
                         from_client,
                         from_server
@@ -302,6 +327,7 @@ async fn handle_connect(
             outbound.shutdown().await
         }
         Err(err) => {
+            attempt.record(Outcome::UpstreamFailed, None);
             let reply = reply_for_connect_error(&err);
             connect.reject(reply, Address::unspecified()).await?;
             Err(err)
@@ -327,16 +353,18 @@ fn reply_for_connect_error(error: &std::io::Error) -> Reply {
 const MAX_UDP_DATAGRAM_SIZE: usize = u16::MAX as usize;
 const MAX_BIND_EARLY_DATA: usize = 64 * 1024;
 
-#[instrument(skip_all, fields(?address), level = Level::DEBUG)]
+#[instrument(skip_all, level = Level::DEBUG)]
 async fn handle_udp(
     associate: UdpAssociate<associate::NeedReply>,
     address: Address,
     connector: UdpConnector<'_>,
+    attempt: Attempt,
     #[cfg(feature = "management")] authenticated: &Authenticated,
 ) -> std::io::Result<()> {
     let local_ip = match associate.local_addr() {
         Ok(address) => address.ip(),
         Err(error) => {
+            attempt.record(Outcome::Unavailable, None);
             associate
                 .reject(reply_for_connect_error(&error), Address::unspecified())
                 .await?;
@@ -348,6 +376,7 @@ async fn handle_udp(
         _ => match associate.peer_addr() {
             Ok(address) => address.ip(),
             Err(error) => {
+                attempt.record(Outcome::Unavailable, None);
                 associate
                     .reject(reply_for_connect_error(&error), Address::unspecified())
                     .await?;
@@ -358,6 +387,7 @@ async fn handle_udp(
     let socket = match UdpSocket::bind(SocketAddr::from((local_ip, 0))).await {
         Ok(socket) => socket,
         Err(error) => {
+            attempt.record(Outcome::Unavailable, None);
             let reply = reply_for_connect_error(&error);
             associate.reject(reply, Address::unspecified()).await?;
             return Err(error);
@@ -366,6 +396,7 @@ async fn handle_udp(
     let listen_addr = match socket.local_addr() {
         Ok(address) => address,
         Err(error) => {
+            attempt.record(Outcome::Unavailable, None);
             let reply = reply_for_connect_error(&error);
             associate.reject(reply, Address::unspecified()).await?;
             return Err(error);
@@ -375,13 +406,14 @@ async fn handle_udp(
     let (preferred_outbound, fallback_outbound) = match connector.create_socket_dual_stack().await {
         Ok(sockets) => sockets,
         Err(error) => {
+            attempt.record(Outcome::Unavailable, None);
             let reply = reply_for_connect_error(&error);
             associate.reject(reply, Address::unspecified()).await?;
             return Err(error);
         }
     };
     let mut reply_listener = associate.succeed(Address::from(listen_addr)).await?;
-    tracing::info!("[SOCKS5][UDP] listening on: {listen_addr}");
+    attempt.record(Outcome::Established, None);
 
     // If the request does not identify a source IP, limit the association to
     // the TCP control peer. RFC 1928 permits the request address to be used as
@@ -466,7 +498,6 @@ async fn handle_udp(
     }
 
     reply_listener.shutdown().await?;
-    tracing::info!("[SOCKS5][UDP] {listen_addr} listener closed");
     Ok(())
 }
 
@@ -515,19 +546,11 @@ async fn forward_udp_request(
     let (preferred_outbound, fallback_outbound) = outbound;
     let _sent = match header.address {
         Address::SocketAddress(target) => {
-            tracing::trace!(
-                "[SOCKS5][UDP] {source} -> {target} forwarding packet, size {}",
-                packet.len()
-            );
             connector
                 .send_packet(packet, target, preferred_outbound, fallback_outbound)
                 .await?
         }
         Address::DomainAddress(domain, port) => {
-            tracing::trace!(
-                "[SOCKS5][UDP] {source} -> {domain}:{port} forwarding packet, size {}",
-                packet.len()
-            );
             connector
                 .send_packet(
                     packet,
@@ -568,7 +591,6 @@ async fn forward_udp_response(
         return Ok(());
     }
     let client = SocketAddr::new(client_ip, client_port);
-    tracing::trace!("[SOCKS5][UDP] {client} <- {remote} feedback to incoming, packet size {len}");
     let _sent = inbound
         .send_to_buffered(&buffer[..len], 0, remote.into(), client, response_buffer)
         .await?;
@@ -658,11 +680,13 @@ async fn handle_bind(
     bind: Bind<bind::NeedFirstReply>,
     address: Address,
     connector: TcpConnector<'_>,
+    mut attempt: Attempt,
     #[cfg(feature = "management")] authenticated: &Authenticated,
 ) -> std::io::Result<()> {
     let listen_ip = match connector.socket_addr(|| bind.local_addr().map(|socket| socket.ip())) {
         Ok(address) => address,
         Err(error) => {
+            attempt.record(Outcome::Unavailable, None);
             bind.reject(reply_for_connect_error(&error), Address::unspecified())
                 .await?;
             return Err(error);
@@ -671,6 +695,7 @@ async fn handle_bind(
     let listener = match TcpListener::bind(listen_ip).await {
         Ok(listener) => listener,
         Err(error) => {
+            attempt.record(Outcome::Unavailable, None);
             bind.reject(reply_for_connect_error(&error), Address::unspecified())
                 .await?;
             return Err(error);
@@ -679,15 +704,15 @@ async fn handle_bind(
     let listen_addr = match listener.local_addr() {
         Ok(address) => address,
         Err(error) => {
+            attempt.record(Outcome::Unavailable, None);
             bind.reject(reply_for_connect_error(&error), Address::unspecified())
                 .await?;
             return Err(error);
         }
     };
-    tracing::info!("[SOCKS5][BIND] listening on {listen_addr}");
-
     let mut inbound = bind.succeed(Address::from(listen_addr)).await?;
     if inbound.pending_len() > MAX_BIND_EARLY_DATA {
+        attempt.record(Outcome::InvalidRequest, None);
         let error = std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             "SOCKS5 BIND client sent too much data before the second reply",
@@ -710,7 +735,10 @@ async fn handle_bind(
         tokio::select! {
             accepted = listener.accept() => break accepted,
             read = inbound.read_early_data(&mut early_buffer) => match read {
-                Ok(0) => return Ok(()),
+                Ok(0) => {
+                    attempt.record(Outcome::HandshakeFailed, None);
+                    return Ok(());
+                }
                 Ok(len) => {
                     let buffered_len = inbound
                         .pending_len()
@@ -723,6 +751,7 @@ async fn handle_bind(
                             )
                         })?;
                     if buffered_len > MAX_BIND_EARLY_DATA {
+                        attempt.record(Outcome::InvalidRequest, None);
                         let error = std::io::Error::new(
                             std::io::ErrorKind::InvalidData,
                             "SOCKS5 BIND client sent too much data before the second reply",
@@ -734,34 +763,42 @@ async fn handle_bind(
                     }
                     early_data.extend_from_slice(&early_buffer[..len]);
                 }
-                Err(error) => return Err(error),
+                Err(error) => {
+                    attempt.record(Outcome::HandshakeFailed, None);
+                    return Err(error);
+                }
             }
         }
     };
     let (mut outbound, outbound_addr) = match accepted {
         Ok(connection) => connection,
         Err(error) => {
+            attempt.record(Outcome::Unavailable, None);
             inbound
                 .reject(reply_for_connect_error(&error), Address::unspecified())
                 .await?;
             return Err(error);
         }
     };
-    tracing::info!("[SOCKS5][BIND] accepted connection from {}", outbound_addr);
-
     let peer_error = match bind_peer_matches(&address, outbound_addr).await {
         Ok(true) => None,
         Ok(false) => Some((
             Reply::ConnectionNotAllowed,
             std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
-                format!("SOCKS5 BIND rejected unexpected peer {outbound_addr}"),
+                "SOCKS5 BIND rejected unexpected peer",
             ),
         )),
         Err(error) => Some((Reply::HostUnreachable, error)),
     };
 
     if let Some((reply, error)) = peer_error {
+        let outcome = if reply == Reply::ConnectionNotAllowed {
+            Outcome::Denied
+        } else {
+            Outcome::UpstreamFailed
+        };
+        attempt.record(outcome, None);
         // RFC 1928 section 6 requires a second BIND reply after the inbound
         // connection succeeds or fails.
         // https://www.rfc-editor.org/rfc/rfc1928.html#section-6
@@ -774,6 +811,8 @@ async fn handle_bind(
 
     match inbound.succeed(Address::from(outbound_addr)).await {
         Ok(mut inbound) => {
+            attempt.target_port = Some(outbound_addr.port());
+            attempt.record(Outcome::Established, None);
             // Neither BIND reply nor data merely buffered while waiting for
             // the peer is traffic. Count only successful writes after reply 2.
             #[cfg(feature = "management")]
@@ -798,7 +837,7 @@ async fn handle_bind(
             };
             match copied {
                 Ok((from_client, from_server)) => {
-                    tracing::info!(
+                    tracing::trace!(
                         "[SOCKS5][BIND] client wrote {} bytes and received {} bytes",
                         from_client,
                         from_server
@@ -813,6 +852,7 @@ async fn handle_bind(
             Ok(())
         }
         Err((err, mut inbound)) => {
+            attempt.record(Outcome::HandshakeFailed, None);
             inbound.shutdown().await?;
             Err(err)
         }
@@ -871,7 +911,7 @@ mod tests {
             let (stream, peer) = listener.accept().await?;
             handle(
                 IncomingConnection::new(stream, Arc::new(AuthAdaptor::no())),
-                peer,
+                Attempt::new(peer, address.port(), Service::Socks5),
                 test_connector(),
             )
             .await
@@ -1028,7 +1068,7 @@ mod tests {
                     let (stream, peer) = listener.accept().await.unwrap();
                     handle(
                         IncomingConnection::new(stream, auth),
-                        peer,
+                        Attempt::new(peer, address.port(), Service::Socks5),
                         Connector::new(
                             Some("192.0.2.1/32".parse().unwrap()),
                             None,
@@ -1140,7 +1180,7 @@ mod tests {
             let (stream, peer) = listener.accept().await?;
             handle(
                 IncomingConnection::new(stream, auth),
-                peer,
+                Attempt::new(peer, address.port(), Service::Socks5),
                 test_connector(),
             )
             .await
@@ -1382,7 +1422,7 @@ mod tests {
                         stream,
                         Arc::new(AuthAdaptor::password("codec-user", "codec-password")),
                     ),
-                    peer,
+                    Attempt::new(peer, proxy_address.port(), Service::Socks5),
                     test_connector(),
                 )
                 .await

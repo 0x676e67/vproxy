@@ -186,8 +186,8 @@ fn set_owner_as(
         let epoch = before.epoch.next()?;
         transaction
             .execute(
-                "INSERT INTO control_ownership(epoch, controller_node_id, administrator_id)
-             VALUES(?1,?2,?3)",
+                "INSERT INTO control_ownership(epoch, controller_node_id, administrator_id, recorded_at_ms)
+             VALUES(?1,?2,?3,round(unixepoch('subsec')*1000))",
                 params![epoch, controller, administrator],
             )
             .map_err(|error| sqlite_error("cannot save control ownership", error))?;
@@ -425,12 +425,23 @@ mod tests {
         assert!(apply(epoch, paused.policy.revision(), true, false).is_err());
         assert!(!store::load_policy(&node.directory)?.accepting);
         let resumed = apply(epoch, paused.policy.revision(), true, true)?;
-        let writes: u32 = store::open_existing(&node.directory, false)?
-                .query_row(
-                    "SELECT count(*) FROM proxy_policy_audit
-                     WHERE controller_node_id=?1 AND controller_epoch=2 AND source_administrator_id=?2",
-                    params![peer.node_id, node.administrator], |row| row.get(0),
-                ).map_err(io::Error::other)?;
+        let audit = serde_json::to_value(store::audit::list(
+            &node.directory,
+            &node.administrator,
+            None,
+            None,
+        )?)?;
+        let writes = audit["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|row| {
+                row["source"] == "controller"
+                    && row["actor_id"] == peer.node_id.as_str()
+                    && row["actor_revision"] == "2"
+                    && row["source_administrator_id"] == node.administrator.as_str()
+            })
+            .count();
         assert_eq!(writes, 2);
         set_owner(
             &update_lock(&node.directory)?,

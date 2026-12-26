@@ -1,10 +1,6 @@
 use std::{path::PathBuf, sync::Arc};
 
-use tokio::{
-    io::ReadBuf,
-    net::{TcpListener, TcpSocket},
-    sync::Semaphore,
-};
+use tokio::{io::ReadBuf, net::TcpListener, sync::Semaphore};
 
 use super::{
     Acceptor, Context, Handle, Server, drain_connections, drain_permits,
@@ -60,33 +56,24 @@ impl AutoDetectServer {
     }
 
     fn with_acceptor(
-        ctx: Context,
+        mut ctx: Context,
         https: impl FnOnce(
             HttpAcceptor<DefaultAcceptor>,
         ) -> std::io::Result<HttpAcceptor<RustlsAcceptor>>,
     ) -> std::io::Result<Self> {
         let capacity = ctx.concurrent;
         let limit = super::connection_limit(ctx.concurrent)?;
-        let socket = if ctx.bind.is_ipv4() {
-            TcpSocket::new_v4()?
-        } else {
-            TcpSocket::new_v6()?
-        };
-
-        socket.set_nodelay(true)?;
-        socket.set_reuseaddr(true)?;
-        socket.bind(ctx.bind)?;
-        socket.listen(ctx.concurrent).and_then(|listener| {
-            https(HttpAcceptor::new(ctx.clone())).map(|https_acceptor| AutoDetectServer {
-                listener,
-                limit,
-                capacity,
-                acceptor: (
-                    Socks5Acceptor::new(ctx.clone()),
-                    HttpAcceptor::new(ctx),
-                    https_acceptor,
-                ),
-            })
+        let listener = ctx.listen()?;
+        let https_acceptor = https(HttpAcceptor::new(ctx.clone()))?;
+        Ok(AutoDetectServer {
+            listener,
+            limit,
+            capacity,
+            acceptor: (
+                Socks5Acceptor::new(ctx.clone()),
+                HttpAcceptor::new(ctx),
+                https_acceptor,
+            ),
         })
     }
 }
@@ -126,7 +113,9 @@ impl Server for AutoDetectServer {
                             _ = connection_handle.wait_graceful_shutdown() => return,
                             result = std::future::poll_fn(|cx| conn.0.poll_peek(cx, &mut buf)) => result,
                         };
-                        if peeked.is_ok() {
+                        // EOF leaves the zero-initialized buffer untouched. There is
+                        // no protocol or TLS handshake to attribute in that case.
+                        if matches!(peeked, Ok(1)) {
                             match protocol[0] {
                                 0x05 => {
                                     let _permit = permit;

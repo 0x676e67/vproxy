@@ -110,6 +110,15 @@ pub enum Command {
         #[arg(long)]
         output: PathBuf,
     },
+    /// Upgrade a stopped schema 31 node to schema 32 after verifying a new backup
+    Upgrade {
+        /// Existing management state directory
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        /// New backup directory outside the data directory, never overwritten
+        #[arg(long)]
+        backup: PathBuf,
+    },
     /// Check a completed backup without restoring it or changing live state
     VerifyBackup {
         /// Database backup directory or the database/ directory of an identity snapshot
@@ -197,6 +206,7 @@ pub(crate) fn run(command: Command) -> io::Result<()> {
         Command::Backup { data_dir, output } => {
             return print_backup(store::create_backup(&directory(data_dir)?, &output)?);
         }
+        Command::Upgrade { data_dir, backup } => store::upgrade(&directory(data_dir)?, &backup)?,
         Command::VerifyBackup { input } => return print_backup(store::verify_backup(&input)?),
         Command::Snapshot(command) => return snapshot::run(command),
         Command::Witness(command) => return witness::run(command),

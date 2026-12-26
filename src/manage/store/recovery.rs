@@ -76,7 +76,10 @@ impl Record {
         if self.id.as_str() == node.as_str()
             || self.id.as_str() == self.source_node_id.as_str()
             || node == &self.source_node_id
-            || self.source_schema_version != SCHEMA_VERSION
+            || !matches!(
+                self.source_schema_version,
+                super::PREVIOUS_SCHEMA | SCHEMA_VERSION
+            )
             || !crate::manage::witness::digest(&self.source_database_sha256)
             || self.imported_users as usize > MAX_USERS
             || self.imported_prefixes as usize > MAX_PREFIXES
@@ -407,6 +410,7 @@ fn baseline(connection: &Connection, administrator_count: u32, record: &Record) 
             AND NOT EXISTS(SELECT 1 FROM managed_targets)
             AND NOT EXISTS(SELECT 1 FROM controller_audit)
             AND NOT EXISTS(SELECT 1 FROM administrator_audit)
+            AND NOT EXISTS(SELECT 1 FROM security_audit)
             AND NOT EXISTS(SELECT 1 FROM user_operations)
             AND NOT EXISTS(SELECT 1 FROM automation_principals)
             AND NOT EXISTS(SELECT 1 FROM automation_audit)
@@ -688,7 +692,7 @@ mod tests {
         store::verify_backup(&archive)?;
         let snapshot = archive.join(backup::ARCHIVE_FILE);
         let db = open(&snapshot, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        let retained = store::read_overview_as(&db, backup::SNAPSHOT_ID)?;
+        let retained = store::read_overview_as(&db, backup::SNAPSHOT_ID, SCHEMA_VERSION)?;
         assert_eq!(retained.recovery, ready.recovery);
         assert!(read_node(&db).is_err());
         drop(db);

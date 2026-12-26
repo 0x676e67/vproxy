@@ -37,6 +37,7 @@ use tokio::{
 
 use super::{
     Context, Handle, MAX_UDP_RELAY_PAYLOAD_SIZE, Server,
+    activity::{Attempt, Outcome},
     auth::{self, Authenticated, Service, Source, basic_credentials},
     drain_connections,
     http::genca,
@@ -313,10 +314,8 @@ impl MasqueServer {
 
 impl Server for MasqueServer {
     async fn start(self, handle: Handle) -> io::Result<()> {
-        tracing::info!(
-            "HTTP/3 CONNECT-UDP proxy server listening on {}",
-            self.endpoint.local_addr()?
-        );
+        let listener = self.endpoint.local_addr()?;
+        tracing::info!("HTTP/3 CONNECT-UDP proxy server listening on {listener}");
         let mut connections = JoinSet::new();
         let result = loop {
             tokio::select! {
@@ -335,17 +334,18 @@ impl Server for MasqueServer {
                     let tunnel_limit = self.tunnel_limit.clone();
                     let connection_handle = handle.clone();
                     connections.spawn_on(async move {
-                        if let Err(error) =
-                            serve_incoming(
-                                incoming,
-                                auth,
-                                connector,
-                                tunnel_limit,
-                                connection_handle,
-                            )
-                            .await
+                        if serve_incoming(
+                            incoming,
+                            listener.port(),
+                            auth,
+                            connector,
+                            tunnel_limit,
+                            connection_handle,
+                        )
+                        .await
+                        .is_err()
                         {
-                            tracing::debug!("[MASQUE] connection failed: {error}");
+                            tracing::debug!("[MASQUE] connection failed");
                         }
                     }, handle.runtime_handle());
                 }
@@ -486,14 +486,21 @@ fn configured_tls(
 
 async fn serve_incoming(
     incoming: Incoming,
+    listener_port: u16,
     auth: Arc<Source>,
     connector: Arc<Connector>,
     tunnel_limit: Arc<Semaphore>,
     handle: Handle,
 ) -> Result<(), BoxError> {
+    let peer = incoming.remote_address();
+    let handshake_failed = || {
+        Attempt::new(peer, listener_port, Service::Masque).record(Outcome::HandshakeFailed, None);
+    };
     let connection = tokio::select! {
         _ = handle.wait_graceful_shutdown() => return Ok(()),
-        connection = timeout(HANDSHAKE_TIMEOUT, incoming) => connection??,
+        connection = timeout(HANDSHAKE_TIMEOUT, incoming) => connection
+            .inspect_err(|_| handshake_failed())?
+            .inspect_err(|_| handshake_failed())?,
     };
     let raw_connection = connection.clone();
     let mut builder = h3::server::builder();
@@ -505,7 +512,9 @@ async fn serve_incoming(
         connection = timeout(
             HANDSHAKE_TIMEOUT,
             builder.build(h3_quinn::Connection::new(connection)),
-        ) => connection??,
+        ) => connection
+            .inspect_err(|_| handshake_failed())?
+            .inspect_err(|_| handshake_failed())?,
     };
     let sessions = Sessions::default();
     let mut datagram_task = AbortOnDrop(handle.runtime_handle().spawn(process_datagrams(
@@ -553,7 +562,7 @@ async fn serve_incoming(
                 }
                 result = tunnels.join_next(), if !tunnels.is_empty() => {
                     match result {
-                        Some(Ok(Err(error))) => tracing::debug!("[MASQUE] tunnel failed: {error}"),
+                        Some(Ok(Err(_))) => tracing::debug!("[MASQUE] tunnel failed"),
                         Some(Err(error)) => return Err(io::Error::other(error).into()),
                         _ => {}
                     }
@@ -575,6 +584,11 @@ async fn serve_incoming(
                 RequestEvent::Closed => break Ok(()),
             };
             last_accepted = Some(resolver.frame_stream.id());
+            let mut attempt = Attempt::new(
+                raw_connection.remote_address(),
+                listener_port,
+                Service::Masque,
+            );
             let (request, mut stream) =
                 match timeout(REQUEST_TIMEOUT, resolver.resolve_request()).await? {
                     Ok(request) => request,
@@ -584,13 +598,22 @@ async fn serve_incoming(
                         tracing::debug!("[MASQUE] request canceled before headers: {error}");
                         continue;
                     }
-                    Err(error) => return Err(error.into()),
+                    Err(error) => {
+                        if matches!(
+                            error,
+                            StreamError::StreamError { .. } | StreamError::HeaderTooBig { .. }
+                        ) {
+                            attempt.record(Outcome::InvalidRequest, None);
+                        }
+                        return Err(error.into());
+                    }
                 };
             // Resolving fragmented HEADERS can outlive the admission change.
             // This check is the dispatch boundary, before authentication can
             // acquire a managed lease or any request can open an outbound UDP
             // socket. A process-stop request also rejects such unstarted work.
             if handle.wait_graceful_shutdown().now_or_never().is_some() {
+                attempt.record(Outcome::Unavailable, None);
                 stream.stop_sending(Code::H3_REQUEST_REJECTED);
                 stream.stop_stream(Code::H3_REQUEST_REJECTED);
                 continue;
@@ -598,7 +621,9 @@ async fn serve_incoming(
             let authenticated = match authenticate(&auth, &request).await {
                 Ok(authenticated) => authenticated,
                 Err(error) => {
-                    match reject_authentication(&mut stream, error).await {
+                    match reject_authentication(&mut stream, error, attempt, request.headers())
+                        .await
+                    {
                         Ok(()) => {}
                         // A peer can stop receiving the 407 while it is being written.
                         Err(error @ StreamError::RemoteTerminate { .. }) => {
@@ -609,12 +634,14 @@ async fn serve_incoming(
                     continue;
                 }
             };
+            attempt.identify(&authenticated);
             if handle.wait_graceful_shutdown().now_or_never().is_some() {
                 // Authentication may have waited for a worker while the mode
                 // changed. Release its lease before outbound dispatch. Since
                 // the upper layer has processed credentials, do not advertise
                 // this request as never processed/retryable.
                 // https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1.1
+                attempt.record(Outcome::Unavailable, None);
                 stream.stop_sending(Code::H3_REQUEST_CANCELLED);
                 stream.stop_stream(Code::H3_REQUEST_CANCELLED);
                 continue;
@@ -624,6 +651,7 @@ async fn serve_incoming(
                 stream,
                 tunnel_context.clone(),
                 authenticated,
+                attempt,
             ));
         }
     }
@@ -661,7 +689,7 @@ async fn reap_tunnels(
     let mut failure = None;
     while let Some(result) = tunnels.join_next().await {
         match result {
-            Ok(Err(error)) => tracing::debug!("[MASQUE] tunnel failed while closing: {error}"),
+            Ok(Err(_)) => tracing::debug!("[MASQUE] tunnel failed while closing"),
             Err(error) if graceful || !error.is_cancelled() => {
                 failure.get_or_insert_with(|| io::Error::other(error));
             }
@@ -676,27 +704,31 @@ async fn handle_request<T>(
     mut stream: RequestStream<T, ResponseData>,
     context: Arc<TunnelContext>,
     authenticated: Authenticated,
+    mut attempt: Attempt,
 ) -> Result<(), BoxError>
 where
     T: BidiStream<ResponseData> + Send + 'static,
 {
     let Some(target) = requested_target(&request) else {
+        attempt.record(Outcome::InvalidRequest, Some(StatusCode::BAD_REQUEST));
         return reject_request(&mut stream).await;
     };
+    attempt.target_port = Some(target.1);
     let permit = match context.tunnel_limit.clone().try_acquire_owned() {
         Ok(permit) => permit,
         Err(_) => {
-            return reject_proxy_error(&mut stream, ProxyError::ConnectionLimitReached).await;
+            return reject_proxy_error(&mut stream, ProxyError::ConnectionLimitReached, attempt)
+                .await;
         }
     };
     let connect_timeout = context.connector.connect_timeout();
     let targets = match timeout(connect_timeout, tokio::net::lookup_host(&target)).await {
-        Err(_) => return reject_proxy_error(&mut stream, ProxyError::DnsTimeout).await,
-        Ok(Err(_)) => return reject_proxy_error(&mut stream, ProxyError::DnsError).await,
+        Err(_) => return reject_proxy_error(&mut stream, ProxyError::DnsTimeout, attempt).await,
+        Ok(Err(_)) => return reject_proxy_error(&mut stream, ProxyError::DnsError, attempt).await,
         Ok(Ok(targets)) => targets.collect::<Vec<_>>(),
     };
     if targets.is_empty() {
-        return reject_proxy_error(&mut stream, ProxyError::DnsError).await;
+        return reject_proxy_error(&mut stream, ProxyError::DnsError, attempt).await;
     }
     let selected_connector = authenticated
         .source
@@ -711,23 +743,14 @@ where
     .await
     {
         Err(_) => {
-            return reject_proxy_error(&mut stream, ProxyError::ConnectionTimeout).await;
+            return reject_proxy_error(&mut stream, ProxyError::ConnectionTimeout, attempt).await;
         }
         Ok(Ok(socket)) => Arc::new(socket),
         Ok(Err(error)) => {
-            return reject_proxy_error(&mut stream, ProxyError::from_io(&error)).await;
+            return reject_proxy_error(&mut stream, ProxyError::from_io(&error), attempt).await;
         }
     };
-    run_tunnel(
-        stream,
-        context.connection.clone(),
-        context.sessions.clone(),
-        socket,
-        permit,
-        context.handle.clone(),
-        authenticated,
-    )
-    .await
+    run_tunnel(stream, &context, socket, permit, authenticated, attempt).await
 }
 
 async fn authenticate(
@@ -796,6 +819,8 @@ fn uses_capsule_protocol(request: &Request<()>) -> bool {
 async fn reject_authentication<T>(
     stream: &mut RequestStream<T, ResponseData>,
     error: auth::Error,
+    attempt: Attempt,
+    headers: &http::HeaderMap,
 ) -> Result<(), StreamError>
 where
     T: BidiStream<ResponseData>,
@@ -808,6 +833,7 @@ where
         #[cfg(feature = "management")]
         auth::Error::Capacity => StatusCode::SERVICE_UNAVAILABLE,
     };
+    attempt.reject_authentication(headers, response.status());
     if response.status() == StatusCode::PROXY_AUTHENTICATION_REQUIRED {
         response.headers_mut().insert(
             PROXY_AUTHENTICATE,
@@ -877,11 +903,17 @@ impl ProxyError {
 async fn reject_proxy_error<T>(
     stream: &mut RequestStream<T, ResponseData>,
     error: ProxyError,
+    attempt: Attempt,
 ) -> Result<(), BoxError>
 where
     T: BidiStream<ResponseData>,
 {
+    let outcome = match error {
+        ProxyError::ConnectionLimitReached => Outcome::Unavailable,
+        _ => Outcome::UpstreamFailed,
+    };
     let (status, error) = error.response();
+    attempt.record(outcome, Some(status));
     stream
         .send_response(
             Response::builder()
@@ -898,17 +930,16 @@ where
 
 async fn run_tunnel<T>(
     mut stream: RequestStream<T, ResponseData>,
-    connection: quinn::Connection,
-    sessions: Sessions,
+    context: &TunnelContext,
     socket: Arc<UdpSocket>,
     _permit: OwnedSemaphorePermit,
-    handle: Handle,
     _authenticated: Authenticated,
+    attempt: Attempt,
 ) -> Result<(), BoxError>
 where
     T: BidiStream<ResponseData> + Send + 'static,
 {
-    let target = socket.peer_addr()?;
+    let connection = &context.connection;
     let stream_id = stream.id();
     let (signal, mut signals) = mpsc::unbounded_channel();
     #[cfg(feature = "management")]
@@ -923,7 +954,7 @@ where
         #[cfg(feature = "management")]
         upload: upload.clone(),
     });
-    let _registration = SessionRegistration::insert(sessions, stream_id, session);
+    let _registration = SessionRegistration::insert(context.sessions.clone(), stream_id, session);
     stream
         .send_response(
             Response::builder()
@@ -932,6 +963,7 @@ where
                 .body(())?,
         )
         .await?;
+    attempt.record(Outcome::Established, Some(StatusCode::OK));
 
     // RFC 9298 forbids the proxy from fragmenting UDP payloads. One extra byte
     // lets recv detect and discard datagrams above the common Ethernet MTU.
@@ -940,7 +972,7 @@ where
     let mut capsules = CapsuleDecoder::default();
     loop {
         tokio::select! {
-            _ = handle.wait_stopping() => {
+            _ = context.handle.wait_stopping() => {
                 stream.finish().await?;
                 return Ok(());
             }
@@ -986,10 +1018,10 @@ where
                     }
                 };
                 let Some(payload) = usable_udp_payload(&payload, length) else {
-                    tracing::trace!("[MASQUE] dropping oversized UDP datagram from {target}");
+                    tracing::trace!("[MASQUE] dropping oversized UDP datagram");
                     continue;
                 };
-                tracing::trace!("[MASQUE] received {length} UDP bytes from {target}");
+                tracing::trace!("[MASQUE] received {length} UDP bytes");
                 let datagram = encode_target_datagram(stream_id, payload)?;
                 match (
                     stream.settings().enable_datagram(),
@@ -1329,6 +1361,7 @@ mod cancellation_tests {
                 async move {
                     super::serve_incoming(
                         server.accept().await.unwrap(),
+                        server.local_addr().unwrap().port(),
                         Arc::new(source),
                         Arc::new(connector),
                         Arc::new(Semaphore::new(2)),
@@ -1873,6 +1906,7 @@ mod traffic_tests {
                 async move {
                     let _ = super::serve_incoming(
                         server.accept().await.unwrap(),
+                        server.local_addr().unwrap().port(),
                         Arc::new(Source::Managed(reader)),
                         Arc::new(connector),
                         Arc::new(Semaphore::new(4)),

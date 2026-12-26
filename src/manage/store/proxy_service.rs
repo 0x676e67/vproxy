@@ -57,7 +57,9 @@ impl State {
 
 /// Only fixed public result classes survive. Applied means that particular
 /// operation reached its desired state then, not that a socket is live now.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, utoipa::ToSchema)]
+#[derive(
+    Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize, utoipa::ToSchema,
+)]
 #[serde(rename_all = "snake_case")]
 #[schema(as = ProxyServiceOutcome)]
 pub(in crate::manage) enum Outcome {
@@ -327,8 +329,8 @@ pub(in crate::manage) fn accept(
         connection
             .execute(
                 "INSERT INTO proxy_service_operations
-                   (revision, request_id, administrator_id, owner_epoch, enabled, configuration, outcome)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'pending')",
+                   (revision, request_id, administrator_id, owner_epoch, enabled, configuration, outcome, recorded_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'pending', round(unixepoch('subsec')*1000))",
                 params![
                     revision,
                     request.request_id,

@@ -1,0 +1,75 @@
+.logs-page .ant-pro-card-body {
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
+.logs-page .management-list-toolbar {
+  column-gap: 8px;
+  margin-block-end: 4px;
+}
+
+.logs-page .ant-checkbox-wrapper {
+  min-height: 44px;
+  align-items: center;
+}
+
+.logs-page .log-origin {
+  width: 220px;
+  max-width: 100%;
+}
+
+.logs-page .ant-table-cell .ant-tag {
+  max-width: 100%;
+  white-space: normal;
+}
+
+.log-source-list .ant-select-item-option-content {
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+
+.logs-page .log-secondary {
+  color: var(--console-secondary);
+}
+
+.logs-page .log-trace {
+  padding-inline: 0;
+}
+
+.logs-page .ant-table-cell time {
+  display: inline-block;
+  max-width: 13ch;
+}
+
+@media (max-width: 900px) {
+  .logs-page .management-list-toolbar .ant-btn {
+    padding-inline: 8px;
+  }
+
+  .logs-page .management-filter-field {
+    flex-basis: 100%;
+  }
+
+  .logs-page .ant-table-cell time {
+    max-width: none;
+    font-weight: 600;
+  }
+
+  .logs-page .ant-table-cell time::after {
+    content: " UTC";
+  }
+
+  .logs-page .management-data-table tr.ant-table-row td.ant-table-cell {
+    padding-block: 4px;
+  }
+}
+
+@media (max-width: 480px) {
+  .logs-page .log-audit tr.ant-table-row td.ant-table-cell:nth-child(n + 3) {
+    display: block;
+  }
+
+  .logs-page .log-audit td.ant-table-cell:nth-child(n + 3)::before {
+    display: block;
+  }
+}

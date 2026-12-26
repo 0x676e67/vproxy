@@ -21,7 +21,7 @@ use tokio_util::codec::{Framed, FramedParts};
 use self::{associate::UdpAssociate, bind::Bind, connect::Connect};
 use super::proto;
 use super::{
-    auth::{Auth, AuthAdaptor},
+    auth::{Auth, AuthAdaptor, AuthError},
     error::Error,
     proto::{
         Address, ClientFrame, ClientFrameKind, Command, MAX_CLIENT_FRAME_LEN, Method, Reply,
@@ -67,18 +67,6 @@ async fn reject_request(
     // https://www.rfc-editor.org/rfc/rfc1928.html#section-6
     proto::write_server_frame(stream, ServerFrame::Reply(reply, address)).await?;
     stream.shutdown().await
-}
-
-/// Error returned while negotiating a SOCKS5 authentication method.
-#[derive(Debug, thiserror::Error)]
-pub enum AuthenticationError {
-    /// The client supplied credentials or methods that the server rejected.
-    #[error("{0}")]
-    Rejected(#[source] std::io::Error),
-
-    /// The negotiation failed before an authentication decision was made.
-    #[error(transparent)]
-    Io(#[from] std::io::Error),
 }
 
 /// An incoming connection before SOCKS5 method negotiation and authentication.
@@ -174,10 +162,10 @@ impl IncomingConnection {
     /// connection is closed, as required by RFC 1929 section 2.
     pub(crate) async fn authenticate(
         mut self,
-    ) -> Result<(AuthenticatedStream, Authenticated), AuthenticationError> {
+    ) -> Result<(AuthenticatedStream, Authenticated), AuthError> {
         let method = self.auth.method();
         let Some(ClientFrame::Methods(methods)) = self.framed.next().await.transpose()? else {
-            return Err(AuthenticationError::Io(std::io::Error::new(
+            return Err(AuthError::Io(std::io::Error::new(
                 std::io::ErrorKind::UnexpectedEof,
                 "client closed during SOCKS5 method negotiation",
             )));
@@ -187,10 +175,7 @@ impl IncomingConnection {
                 .send(ServerFrame::Method(Method::NoAcceptableMethods))
                 .await?;
             self.framed.get_mut().shutdown().await?;
-            return Err(AuthenticationError::Rejected(std::io::Error::new(
-                std::io::ErrorKind::Unsupported,
-                "no acceptable SOCKS5 authentication method",
-            )));
+            return Err(AuthError::NoAcceptableMethods(method));
         }
 
         self.framed.send(ServerFrame::Method(method)).await?;
@@ -198,7 +183,7 @@ impl IncomingConnection {
             self.framed.codec_mut().expect(ClientFrameKind::Password);
             let Some(ClientFrame::Password(credentials)) = self.framed.next().await.transpose()?
             else {
-                return Err(AuthenticationError::Io(std::io::Error::new(
+                return Err(AuthError::Io(std::io::Error::new(
                     std::io::ErrorKind::UnexpectedEof,
                     "client closed during SOCKS5 password authentication",
                 )));
@@ -224,31 +209,11 @@ impl IncomingConnection {
                 // RFC 1929 section 2 requires closing after a failed status.
                 // https://www.rfc-editor.org/rfc/rfc1929.html#section-2
                 self.framed.get_mut().shutdown().await?;
-                let rejected = error.is_rejected();
-                let error = std::io::Error::from(error);
-                return Err(if rejected {
-                    AuthenticationError::Rejected(error)
-                } else {
-                    AuthenticationError::Io(error)
-                });
+                return Err(error);
             }
         };
         self.framed.codec_mut().expect(ClientFrameKind::Request);
         Ok((AuthenticatedStream::new(self.framed), extension))
-    }
-}
-
-impl AuthenticationError {
-    #[inline]
-    pub fn is_rejected(&self) -> bool {
-        matches!(self, Self::Rejected(_))
-    }
-
-    #[inline]
-    pub fn into_io_error(self) -> std::io::Error {
-        match self {
-            Self::Rejected(error) | Self::Io(error) => error,
-        }
     }
 }
 
@@ -448,7 +413,7 @@ mod tests {
             )
             .authenticate()
             .await;
-            assert!(matches!(result, Err(AuthenticationError::Rejected(_))));
+            assert!(matches!(result, Err(AuthError::Rejected(_))));
         });
 
         let mut client = TcpStream::connect(address).await.unwrap();
@@ -481,7 +446,7 @@ mod tests {
             )
             .authenticate()
             .await;
-            assert!(matches!(result, Err(AuthenticationError::Io(_))));
+            assert!(matches!(result, Err(AuthError::Io(_))));
         });
 
         let mut client = TcpStream::connect(address).await.unwrap();

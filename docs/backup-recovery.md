@@ -2,11 +2,37 @@
 
 ## Management data format
 
-This build creates and opens schema 31 databases. It rejects data directories,
-backups and identity snapshots from older schemas. It never upgrades or clears
-the old database. Keep the original directory, keys and backups intact. Use
-[`manage setup prepare`](getting-started.md#2-prepare-the-node) in a separate
-directory for a new installation.
+This build runs management on schema 32. Startup, status and backup verification
+never migrate a database. To keep a schema 31 node, stop management and use the
+new binary as the account that owns the data. Finish any pending recovery review
+with the previous binary first. Keep a private, stopped copy of the whole data
+directory, separate keys and configuration if you need to roll back in place.
+
+Choose a **new** backup directory outside the data directory under an existing
+private parent. Replace the sample paths with your own.
+
+```sh
+vproxy manage upgrade --data-dir /var/lib/vproxy/management \
+  --backup /secure/backups/edge-01-schema31
+vproxy manage verify-backup --input /secure/backups/edge-01-schema31
+vproxy manage status --data-dir /var/lib/vproxy/management
+```
+
+The upgrade takes the offline locks, writes and verifies a schema 31 database
+package, then commits the schema change. Check that the backup reports
+`schema_version=31`, status reports `schema_version=32`, and both show the same
+`node_id`. Restart with the original configuration and keys. The upgrade adds
+[audit data](logs.md) and leaves older untimed records undated.
+
+An existing backup path or failed backup check stops the upgrade before any
+schema change. After an interruption, check status and the backup before
+retrying. Keep incomplete output separate. The previous binary cannot run a
+schema 32 database. A database package alone cannot restore a running node
+with its original identity.
+
+Verification accepts schema 31 and 32 packages. Restoring as a new node creates
+schema 32. For earlier schemas, keep the old state intact and
+[prepare a separate installation](getting-started.md#2-prepare-the-node).
 
 ## Back up management state
 

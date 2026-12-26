@@ -8,7 +8,7 @@ export default {
   "alerts.recentCount": "Recently ended",
   "alerts.coverage": "Observation coverage",
   "alerts.localEgress": "Local egress checks",
-  "alerts.localTraffic": "Local traffic records",
+  "alerts.localTraffic": "Local traffic checkpoints",
   "alerts.localManagementHttps": "Local management HTTPS certificates",
   "alerts.localNodeTls": "Local node mTLS certificates",
   "alerts.localProxyTls": "Local proxy TLS certificates",
@@ -32,7 +32,7 @@ export default {
   "alerts.managementHttpsHint":
     "Certificate observations describe the source node's loaded management HTTPS, node mTLS and proxy TLS identities. Dates do not prove trust, name coverage, revocation status or connectivity. Not included does not mean healthy. These reads do not load certificate files, issue certificates or expose private keys.",
   "alerts.lifecycleHint":
-    "A restart resets both lists. Persistent risks can appear again. See Events for earlier changes and read receipts.",
+    "A restart resets both lists. See Events for earlier changes and read receipts, and Traffic for gaps in historical data.",
   "alerts.observationHint":
     "Stopped monitoring, missing data and stale observations cannot establish recovery.",
   "alerts.refresh": "Read again",

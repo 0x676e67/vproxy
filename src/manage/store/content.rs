@@ -18,13 +18,16 @@ const MAX_COLUMNS: usize = 128;
 /// Hash a single validated transaction in primary key order without buffering
 /// the database. The archive has a different file header, but the schema and
 /// all rows (including any prior recovery) are unchanged.
-pub(super) fn calculate_in(connection: &rusqlite::Transaction<'_>) -> io::Result<String> {
+pub(super) fn calculate_in(
+    connection: &rusqlite::Transaction<'_>,
+    version: u32,
+) -> io::Result<String> {
     let mut hash = Sha256::new();
     hash.update(DOMAIN);
     hash.update(super::APPLICATION_ID.to_be_bytes());
-    hash.update(super::SCHEMA_VERSION.to_be_bytes());
+    hash.update(version.to_be_bytes());
     let tables = catalog(connection, &mut hash)?;
-    let required: BTreeSet<_> = super::TABLES.iter().copied().map(str::to_owned).collect();
+    let required: BTreeSet<_> = super::tables(version).map(str::to_owned).collect();
     if tables != required {
         return Err(invalid_data(
             "database content catalog is not the supported table set",

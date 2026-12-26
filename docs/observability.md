@@ -45,15 +45,29 @@ windows, aligned to UTC.
 For each scope and resolution, `retention_floor` gives the earliest recorded
 window still available, in Unix milliseconds. It stays the same across pages
 of the same snapshot, even on an empty last page or when `protocol` matches
-no rows. If the cache holds no windows for that resolution, it reports the
-node's explicit expiry cutoff when available. Otherwise an empty history
-has a null floor. `retention_gap` is true when `after` precedes the reported
-floor. Windows between readings may still be missing.
+no rows. If no windows remain, local and cached history report the node's
+expiry cutoff when available. Otherwise the floor is null. `retention_gap`
+is true when `after` precedes that floor. Normal expiry moves the cutoff
+without setting `history_gap`.
 
-Check `meter_epoch`, `history_gap`, `loss_possible` and `time_uncertain` when
-comparing intervals. A missing row or unavailable reading differs from an
-explicit zero. Local live totals can overlap the last saved checkpoint, so
-adding the two can count bytes twice. Remote node totals and history come
+Open **Traffic** to check the selected node's `meter_epoch` and any limits
+on comparisons within that epoch.
+
+- `loss_possible` means totals may omit traffic, for example after a run
+  ended without confirming its final checkpoint.
+- `history_gap` means some detail may be missing. A full history store or
+  a clock jump can leave gaps even when totals were saved. Earlier versions
+  also set this flag on normal expiry. Existing flags keep their original value.
+- `time_uncertain` means the clock was unavailable or changed unexpectedly.
+  Traffic during that interval may have no UTC window.
+
+The node logs an unclosed run when the next proxy run starts. Use the
+previous run ID and last checkpoint time to investigate. Clock and capacity
+warnings include the meter epoch and cursor.
+
+A missing row or unavailable reading differs from an explicit zero.
+Local live totals can overlap the last saved checkpoint, so adding the
+two can count bytes twice. Remote node totals and history come
 from the controller's cache. Check the status and age of a reading. Pausing a
 registration or revoking access can leave earlier readings visible. If the
 controller detects a rollback or quarantines the meter, it reports that
@@ -72,11 +86,12 @@ recoveries and stops in monitoring. Both lists reset when management restarts.
 **Events** retains changes and read receipts across restarts, up to the history
 limit. A stop in monitoring says nothing about recovery.
 
-For example, a gap in traffic history and possible missing traffic counts can
-persist across a restart. The restart ends monitoring for the two old episodes.
-The next observation can open two new episodes for the same risks. This gives
-four events and two current risks. The events alone do not establish new data
-loss. Open **Traffic** to check the affected node's counters and history.
+Failed or overdue traffic checkpoints still raise alerts. A later successful
+checkpoint can confirm recovery. Historical limits stay on **Traffic**.
+Upgrading ends monitoring of old `traffic_continuity` episodes without
+adding an event, declaring recovery or marking anything as read. Earlier
+events and read receipts remain in **Events** under the usual retention limits.
+You can still mark unread changes as read.
 
 **Mark as read** records review for all administrators on this node. It leaves
 the alert state unchanged. **Mark all as read** includes older pages up to the
@@ -89,7 +104,9 @@ Remote collection can fail independently of the remote service. An unreachable
 target has unknown health. With node mTLS configured, add `--observe-target-alerts`
 to `manage serve` to collect active targets' own observations in the background.
 The controller retains their source and records collection problems separately.
-It does not import the target's event history.
+It skips historical traffic flags from older targets during background
+collection. Reading an older target directly can still show its original
+alerts. The controller does not import the target's event history.
 Check [direct change results](nodes.md#apply-a-remote-change) on the affected
 resource.
 

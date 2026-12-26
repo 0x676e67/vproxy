@@ -6,6 +6,7 @@ import presets from "./presets/zh";
 import connections from "./connections/zh";
 import setup from "./setup/zh";
 import alerts from "./alerts/zh";
+import logs from "./logs/zh";
 import certificates from "./certificates/zh";
 import maintenance from "./maintenance/zh";
 import runtime from "./runtime/zh";
@@ -32,6 +33,7 @@ export default {
   ...connections,
   ...setup,
   ...alerts,
+  ...logs,
   ...certificates,
   ...maintenance,
   ...runtime,

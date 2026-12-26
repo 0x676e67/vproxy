@@ -621,13 +621,10 @@ impl Runner {
                 return;
             }
         };
-        frame
-            .complete
-            .extend([Kind::TrafficCheckpoint, Kind::TrafficContinuity]);
+        frame.complete.insert(Kind::TrafficCheckpoint);
         let Some(run) = observed.active_run.as_deref() else {
             return;
         };
-        let lineage = format!("{}:{}", observed.durable.meter_epoch, run);
         let stale = observed.age_millis.map_or_else(
             || {
                 Instant::now()
@@ -648,7 +645,7 @@ impl Runner {
         };
         frame.facts.push(Fact {
             key: key(Kind::TrafficCheckpoint, &self.node_id, None, "checkpoint"),
-            lineage: lineage.clone(),
+            lineage: format!("{}:{}", observed.durable.meter_epoch, run),
             stamp: format!(
                 "{}:{}:{}",
                 observed.completion_sequence, observed.checkpoint_error, stale
@@ -658,37 +655,6 @@ impl Runner {
             target: None,
             outcome,
         });
-        for (slot, failed, code) in [
-            (
-                "loss",
-                observed.durable.loss_possible,
-                "traffic_loss_possible",
-            ),
-            (
-                "history",
-                observed.durable.history_gap,
-                "traffic_history_gap",
-            ),
-            (
-                "clock",
-                observed.durable.time_uncertain,
-                "traffic_time_uncertain",
-            ),
-        ] {
-            frame.facts.push(Fact {
-                key: key(Kind::TrafficContinuity, &self.node_id, None, slot),
-                lineage: lineage.clone(),
-                stamp: failed.to_string(),
-                sequence: None,
-                check: None,
-                target: None,
-                outcome: if failed {
-                    Outcome::Failure(code)
-                } else {
-                    Outcome::Success
-                },
-            });
-        }
     }
 
     pub(super) fn policy_fact(

@@ -6,6 +6,7 @@ import UsersPage from "../pages/Users";
 import ResourcesPage from "../pages/Resources";
 import TrafficPage from "../pages/Traffic";
 import AlertsPage from "../pages/Alerts";
+import LogsPage from "../pages/Logs";
 
 const management = vi.hoisted(() =>
   vi.fn(() => {
@@ -26,6 +27,7 @@ describe("invalid URL scope workspace boundary", () => {
       ["/resources", ResourcesPage],
       ["/traffic", TrafficPage],
       ["/alerts", AlertsPage],
+      ["/logs", LogsPage],
     ] as const) {
       const render = (search: string) =>
         renderToString(

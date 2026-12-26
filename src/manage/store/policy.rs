@@ -391,8 +391,9 @@ impl Edit<'_> {
         self.connection.execute(
             "INSERT INTO proxy_policy_audit(
                 policy_revision, administrator_id, controller_node_id, controller_epoch,
-                source_administrator_id, automation_principal_id, automation_generation, action, resource_id
-             ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+                source_administrator_id, automation_principal_id, automation_generation, action, resource_id,
+                recorded_at_ms
+             ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,round(unixepoch('subsec')*1000))",
             params![self.revision, actor.administrator, actor.controller, actor.epoch,
                 actor.source, actor.principal, actor.generation, action, resource],
         ).map_err(|error| sqlite_error("cannot record proxy policy change", error))?;
