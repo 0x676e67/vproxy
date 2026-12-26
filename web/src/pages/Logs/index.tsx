@@ -12,8 +12,7 @@ import {
   Tag,
   Typography,
 } from "antd";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { ManagementClient } from "../../api/client";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   enums,
   type Query,
@@ -29,6 +28,7 @@ import { useSessionRead } from "../../hooks/useSessionRead";
 import "./logs.css";
 
 type AccessPage = ReadResult<"/logs/access">;
+type AccessQuery = Query<"/logs/access">;
 type AuditPage = ReadResult<"/logs/audit">;
 type AuditQuery = Query<"/logs/audit">;
 
@@ -48,6 +48,150 @@ const pagination = {
   hideOnSinglePage: true,
 };
 
+function AccessSearch({
+  edit,
+  search,
+}: {
+  edit: () => void;
+  search: (query: AccessQuery, minutes: number) => void;
+}) {
+  const { t } = useMessages();
+  const [source, setSource] = useState("");
+  const [period, setPeriod] = useState<number | "custom">(0);
+  const [outcome, setOutcome] = useState<Schema<"AccessOutcome"> | "">("");
+  const [since, setSince] = useState("");
+  const [until, setUntil] = useState("");
+  const custom = period === "custom";
+  // The inputs and table use the same UTC clock, independent of the browser zone.
+  const start = custom && since ? Date.parse(`${since}Z`) : undefined;
+  const end = custom && until ? Date.parse(`${until}Z`) : undefined;
+  const invalidRange = start !== undefined && end !== undefined && start >= end;
+  return (
+    <form
+      className="management-filter-bar"
+      onChange={edit}
+      onSubmit={(event) => {
+        event.preventDefault();
+        if (invalidRange) return;
+        search(
+          {
+            source_ip: source.trim() || undefined,
+            outcome: outcome || undefined,
+            since_unix_ms: start?.toString(),
+            until_unix_ms: end?.toString(),
+          },
+          custom ? 0 : period,
+        );
+      }}
+      onReset={() => {
+        setSource("");
+        setPeriod(0);
+        setOutcome("");
+        setSince("");
+        setUntil("");
+        search({}, 0);
+      }}
+    >
+      <div className="management-filter-field management-filter-identifier">
+        <label htmlFor="log-source">{t("logs.source")}</label>
+        <Input
+          id="log-source"
+          placeholder={t("logs.allSources")}
+          autoComplete="off"
+          spellCheck={false}
+          value={source}
+          onChange={(event) => setSource(event.target.value)}
+        />
+      </div>
+      <div className="management-filter-field">
+        <label htmlFor="log-period">{t("logs.period")}</label>
+        <Select<number | "custom">
+          id="log-period"
+          value={period}
+          onChange={(period) => {
+            setPeriod(period);
+            edit();
+          }}
+          options={[
+            { value: 0, label: t("logs.allTime") },
+            ...[5, 15, 60].map((value) => ({
+              value,
+              label: t("logs.minutes", { minutes: value }),
+            })),
+            { value: "custom", label: t("logs.custom") },
+          ]}
+        />
+      </div>
+      <div className="management-filter-field">
+        <label htmlFor="log-outcome">{t("logs.result")}</label>
+        <Select
+          id="log-outcome"
+          value={outcome}
+          onChange={(outcome) => {
+            setOutcome(outcome);
+            edit();
+          }}
+          options={[
+            { value: "", label: t("logs.allResults") },
+            ...enums.AccessOutcome.map((value) => ({
+              value,
+              label: t(`logs.result.${value}`),
+            })),
+          ]}
+        />
+      </div>
+      <Flex
+        wrap
+        gap={16}
+        align="end"
+        className={custom ? "log-interval" : "log-search-actions"}
+      >
+        {custom && (
+          <>
+            <div className="management-filter-field log-date">
+              <label htmlFor="log-since">{t("logs.since")}</label>
+              <Input
+                type="datetime-local"
+                id="log-since"
+                min="1970-01-01T00:00"
+                step="0.001"
+                value={since}
+                onChange={(event) => setSince(event.target.value)}
+                required={!until}
+              />
+            </div>
+            <div className="management-filter-field log-date">
+              <label htmlFor="log-until">{t("logs.until")}</label>
+              <Input
+                type="datetime-local"
+                id="log-until"
+                min="1970-01-01T00:00"
+                step="0.001"
+                value={until}
+                onChange={(event) => setUntil(event.target.value)}
+                required={!since}
+                aria-invalid={invalidRange}
+                status={invalidRange ? "error" : undefined}
+              />
+            </div>
+          </>
+        )}
+        <Flex gap={8}>
+          <Button type="primary" htmlType="submit" disabled={invalidRange}>
+            {t("logs.search")}
+          </Button>
+          <Button htmlType="reset">{t("logs.reset")}</Button>
+        </Flex>
+      </Flex>
+      {invalidRange && (
+        <Typography.Text role="status" type="danger">
+          {t("logs.invalidRange")}
+        </Typography.Text>
+      )}
+    </form>
+  );
+}
+
 function AccessLog({
   page,
   trace,
@@ -56,94 +200,23 @@ function AccessLog({
   trace: (id: string, button: HTMLElement) => void;
 }) {
   const { t } = useMessages();
-  const [source, setSource] = useState("");
-  const [minutes, setMinutes] = useState(0);
-  const [result, setResult] = useState<Schema<"AccessOutcome"> | "">("");
-  // A paused snapshot keeps the same time window while the filters change.
-  const received = useMemo(() => Date.now(), [page]);
-  const sources = new Map<string, number>();
-  for (const { source_ip } of page.items)
-    sources.set(source_ip, (sources.get(source_ip) ?? 0) + 1);
-  if (source && !sources.has(source)) sources.set(source, 0);
-  const rows = page.items.filter((entry) => {
-    if (source && entry.source_ip !== source) return false;
-    if (result && entry.outcome !== result) return false;
-    if (!minutes) return true;
-    if (entry.observed_at_unix_ms === null) return false;
-    const age = received - Number(entry.observed_at_unix_ms);
-    return age >= 0 && age <= minutes * 60_000;
-  });
+  const gap = page.truncated && (
+    <Alert showIcon type="warning" title={t("logs.accessGap")} />
+  );
+  if (!page.items.length && gap) return gap;
   return (
     <>
-      <div className="management-filter-bar">
-        <div className="management-filter-field management-filter-identifier">
-          <label htmlFor="log-source">{t("logs.source")}</label>
-          <Select
-            id="log-source"
-            showSearch
-            virtual={false}
-            classNames={{ popup: { root: "log-source-list" } }}
-            value={source}
-            onChange={setSource}
-            options={[
-              { value: "", label: t("logs.allSources") },
-              ...Array.from(sources, ([value, count]) => ({
-                value,
-                label: `${value} · ${count}`,
-              })),
-            ]}
-          />
-        </div>
-        <div className="management-filter-field">
-          <label htmlFor="log-period">{t("logs.period")}</label>
-          <Select
-            id="log-period"
-            value={minutes}
-            onChange={setMinutes}
-            options={[
-              { value: 0, label: t("logs.allTime") },
-              ...[5, 15, 60].map((value) => ({
-                value,
-                label: t("logs.minutes", { minutes: value }),
-              })),
-            ]}
-          />
-        </div>
-        <div className="management-filter-field">
-          <label htmlFor="log-outcome">{t("logs.result")}</label>
-          <Select
-            id="log-outcome"
-            value={result}
-            onChange={setResult}
-            options={[
-              { value: "", label: t("logs.allResults") },
-              ...enums.AccessOutcome.map((value) => ({
-                value,
-                label: t(`logs.result.${value}`),
-              })),
-            ]}
-          />
-        </div>
-      </div>
       <Typography.Text type="secondary">
-        {t("logs.accessScope", { count: rows.length })}
-        {source && " " + t("logs.sharedIp")}
-        {minutes > 0 &&
-          page.items.some((item) => item.observed_at_unix_ms === null) &&
-          " " + t("logs.excluded")}
+        {t("logs.accessScope", { count: page.items.length })}{" "}
+        {page.items.length > 0 && t("logs.sharedIp")}
       </Typography.Text>
-      {page.truncated && (
-        <Alert showIcon type="warning" title={t("logs.accessGap")} />
-      )}
+      {gap}
       <DataTable
-        key={`${source}/${minutes}/${result}`}
         size="small"
         tableLayout="fixed"
         pagination={pagination}
-        locale={{
-          emptyText: t(page.items.length ? "logs.noMatch" : "logs.noAccess"),
-        }}
-        dataSource={rows.map((entry, index) => ({
+        locale={{ emptyText: t("logs.noAccess") }}
+        dataSource={page.items.map((entry, index) => ({
           ...entry,
           key: `${entry.credential_id}/${index}`,
         }))}
@@ -404,9 +477,6 @@ function AuditSearch({ search }: { search: (query: AuditQuery) => void }) {
   );
 }
 
-const readAccess = (client: ManagementClient, signal: AbortSignal) =>
-  client.accessLog(signal);
-
 function Workspace() {
   const { t } = useMessages();
   const [selection, setSelection] = useState<{
@@ -415,8 +485,30 @@ function Workspace() {
   } | null>(null);
   const query = selection?.query;
   const [automatic, setAutomatic] = useState(true);
+  const [editing, setEditing] = useState(false);
   const origin = useRef<HTMLElement | null>(null);
-  const access = useSessionRead(readAccess, { retain: "failure" });
+  const [filter, setFilter] = useState<{ query: AccessQuery; minutes: number }>(
+    { query: {}, minutes: 0 },
+  );
+  const access = useSessionRead(
+    useCallback(
+      (client, signal) => {
+        const { query: criteria, minutes } = filter;
+        // Recompute a rolling window only when requesting a new snapshot.
+        return client.accessLog(
+          minutes
+            ? {
+                ...criteria,
+                since_unix_ms: String(Date.now() - minutes * 60_000),
+              }
+            : criteria,
+          signal,
+        );
+      },
+      [filter],
+    ),
+    { retain: "failure" },
+  );
   const audit = useSessionRead(
     useCallback(
       (client, signal) => client.auditLog(query ?? {}, signal),
@@ -424,31 +516,49 @@ function Workspace() {
     ),
     { enabled: !!query, retain: "failure" },
   );
-  const { refresh, blocked, loading, error, value } = query ? audit : access;
+  const { refresh, blocked, loading, error } = query ? audit : access;
   const seconds = query ? 30 : 5;
+  const draft = !query && editing;
+  const pollable = !error && !draft && (!!query || !filter.query.until_unix_ms);
   useEffect(() => {
-    if (!automatic || blocked || loading) return;
+    if (!automatic || !pollable || blocked || loading) return;
     const timer = setInterval(() => {
       if (document.visibilityState === "visible") void refresh();
     }, seconds * 1000);
     return () => clearInterval(timer);
-  }, [automatic, blocked, loading, refresh, seconds]);
-  const notice = error ? (
-    <Alert
-      showIcon
-      type="error"
-      title={t(errorMessage(error))}
-      description={value ? t("logs.previous") : undefined}
-    />
-  ) : (
-    loading && !value && <span role="status">{t("logs.loading")}</span>
-  );
+  }, [automatic, pollable, blocked, loading, refresh, seconds]);
+  const accessPage =
+    access.error &&
+    (access.error.kind !== "network" || !access.value?.items.length)
+      ? null
+      : access.value;
+  const page = query ? audit.value : accessPage;
+  let notice;
+  if (draft) {
+    notice = <span role="status">{t("logs.pending")}</span>;
+  } else if (error) {
+    const message =
+      !query && error.code === "invalid_query"
+        ? "logs.invalidQuery"
+        : errorMessage(error);
+    notice = (
+      <Alert
+        showIcon
+        type="error"
+        title={t(message)}
+        description={page ? t("logs.previous") : undefined}
+      />
+    );
+  } else if (loading && !page) {
+    notice = <span role="status">{t("logs.loading")}</span>;
+  }
   return (
     <PageContainer className="management-page logs-page" title={t("menu.logs")}>
       <ProCard variant="outlined">
         <div className="management-list-toolbar">
           <Checkbox
-            checked={automatic}
+            checked={automatic && pollable}
+            disabled={!pollable}
             onChange={(e) => setAutomatic(e.target.checked)}
           >
             {t("logs.auto", { seconds })}
@@ -456,7 +566,7 @@ function Workspace() {
           <Button
             icon={<ReloadOutlined aria-hidden />}
             loading={loading}
-            disabled={blocked}
+            disabled={blocked || draft}
             onClick={() => void refresh()}
           >
             {t("logs.refresh")}
@@ -486,10 +596,17 @@ function Workspace() {
               label: t("logs.access"),
               children: (
                 <Flex vertical gap={16}>
+                  <AccessSearch
+                    edit={() => setEditing(true)}
+                    search={(query, minutes) => {
+                      setEditing(false);
+                      setFilter({ query, minutes });
+                    }}
+                  />
                   {!query && notice}
-                  {access.value && (
+                  {accessPage && (
                     <AccessLog
-                      page={access.value}
+                      page={accessPage}
                       trace={(id, button) => {
                         origin.current = button;
                         setSelection({

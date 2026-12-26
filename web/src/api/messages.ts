@@ -81,6 +81,7 @@ const serverMessages = new Map<string, MessageKey>([
   ["alerts_changed", "alerts.changed"],
   ["invalid_alert_query", "alerts.invalidQuery"],
   ["alerts_unavailable", "alerts.unavailable"],
+  ["access_log_unavailable", "logs.unavailable"],
   ["invalid_traffic_query", "traffic.invalidQuery"],
   ["traffic_busy", "traffic.busy"],
   ["traffic_unavailable", "traffic.unavailable"],

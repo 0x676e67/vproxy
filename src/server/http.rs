@@ -968,7 +968,6 @@ mod security_tests {
                 tracing_subscriber::fmt()
                     .with_max_level(Level::TRACE)
                     .with_ansi(false)
-                    .without_time()
                     .with_writer(move || writer.clone())
                     .finish(),
             )
@@ -1127,11 +1126,14 @@ mod security_tests {
             Protocol, Reader,
             tests::{ROUTED_LOGIN as LOGIN, routed_policy as policy, secret},
         };
+        use crate::server::activity::{self, Outcome};
         use crate::server::auth::Source;
         use futures_util::stream;
         use http_body_util::StreamBody;
         use tokio_util::sync::CancellationToken;
 
+        let node = "AQEBAQEBAQEBAQEBAQEBAQ";
+        activity::set_node_id(node);
         tokio::time::timeout(Duration::from_secs(10), async {
         let reader = Reader::new(policy(1, 1)).unwrap();
         let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1214,19 +1216,22 @@ mod security_tests {
         servers.shutdown().await;
         let output = log.text();
         assert!(!output.contains(LOGIN) && !output.contains(&token));
-        let mut decisions = output.lines().filter(|line| line.contains("proxy access"));
+        let mut decisions = output.lines().filter_map(|line| activity::decode(line, 42, node).unwrap());
         for outcome in [
-            "authentication_required",
-            "established",
-            "unavailable",
-            "denied",
-            "invalid_credentials",
-            "unavailable",
+            Outcome::AuthenticationRequired,
+            Outcome::Established,
+            Outcome::Unavailable,
+            Outcome::Denied,
+            Outcome::InvalidCredentials,
+            Outcome::Unavailable,
         ] {
-            let line = decisions.next().unwrap();
-            assert!(line.contains(&format!("outcome=\"{outcome}\"")));
-            assert_eq!(line.contains("credential_id="), outcome == "established");
-            assert_eq!(line.contains("user_id="), outcome == "established");
+            let entry = decisions.next().unwrap();
+            assert_eq!(entry.outcome, outcome);
+            assert_eq!(entry.source_ip, proxy_address.ip());
+            assert_eq!(entry.listener_port, proxy_address.port());
+            assert_eq!(entry.target_port, Some(origin_address.port()));
+            assert_eq!(entry.credential_id.is_some(), outcome == Outcome::Established);
+            assert_eq!(entry.user_id.is_some(), outcome == Outcome::Established);
         }
         assert!(decisions.next().is_none());
     }).await.expect("managed HTTP streaming regression must finish");

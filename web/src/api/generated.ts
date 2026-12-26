@@ -6,7 +6,7 @@ export interface components {
         AccessLogEntry: {
             credential_id: components["schemas"]["Id"] | null;
             listener_port: number;
-            observed_at_unix_ms: components["schemas"]["Counter"] | null;
+            observed_at_unix_ms: components["schemas"]["Counter"];
             outcome: components["schemas"]["AccessOutcome"];
             protocol: components["schemas"]["AccessProtocol"];
             source_ip: string;
@@ -1060,6 +1060,12 @@ export interface components {
             after?: components["schemas"]["AlertCursor"];
             limit?: number;
         };
+        access_log_query: {
+            source_ip?: string;
+            outcome?: components["schemas"]["AccessOutcome"];
+            since_unix_ms?: components["schemas"]["Counter"];
+            until_unix_ms?: components["schemas"]["Counter"];
+        };
         audit_log_query: {
             resource_id?: components["schemas"]["Id"];
             policy_revision?: components["schemas"]["Revision"];
@@ -1126,7 +1132,7 @@ export interface components {
 export const limits = {"default-json-body-bytes":4096,"json-body-timeout-seconds":5,"max-registered-targets":128,"password-change-json-body-bytes":16384,"request-timeout-seconds":10} as const;
 
 export const schemas = {
-  AccessLogEntry: {"properties":{"credential_id":{"oneOf":[{"$ref":"#/$defs/Id"},{"type":"null"}]},"listener_port":{"format":"int32","minimum":0,"type":"integer"},"observed_at_unix_ms":{"oneOf":[{"$ref":"#/$defs/Counter"},{"type":"null"}]},"outcome":{"$ref":"#/$defs/AccessOutcome"},"protocol":{"$ref":"#/$defs/AccessProtocol"},"source_ip":{"type":"string"},"status":{"format":"int32","minimum":0,"type":["integer","null"]},"target_port":{"format":"int32","minimum":0,"type":["integer","null"]},"user_id":{"oneOf":[{"$ref":"#/$defs/Id"},{"type":"null"}]}},"required":["observed_at_unix_ms","source_ip","listener_port","protocol","outcome","user_id","credential_id","target_port","status"],"type":"object"},
+  AccessLogEntry: {"properties":{"credential_id":{"oneOf":[{"$ref":"#/$defs/Id"},{"type":"null"}]},"listener_port":{"format":"int32","minimum":0,"type":"integer"},"observed_at_unix_ms":{"$ref":"#/$defs/Counter"},"outcome":{"$ref":"#/$defs/AccessOutcome"},"protocol":{"$ref":"#/$defs/AccessProtocol"},"source_ip":{"type":"string"},"status":{"format":"int32","minimum":0,"type":["integer","null"]},"target_port":{"format":"int32","minimum":0,"type":["integer","null"]},"user_id":{"oneOf":[{"$ref":"#/$defs/Id"},{"type":"null"}]}},"required":["observed_at_unix_ms","source_ip","listener_port","protocol","outcome","user_id","credential_id","target_port","status"],"type":"object"},
   AccessLogPage: {"properties":{"items":{"items":{"$ref":"#/$defs/AccessLogEntry"},"type":"array"},"truncated":{"type":"boolean"}},"required":["items","truncated"],"type":"object"},
   AccessOutcome: {"enum":["authentication_required","invalid_credentials","denied","unavailable","invalid_request","upstream_failed","established","tls_failed","handshake_failed"],"type":"string"},
   AccessProtocol: {"enum":["http","https","socks5","masque"],"type":"string"},
@@ -1302,6 +1308,7 @@ export const schemas = {
   list_unread_episodes_query: {"type":"object","additionalProperties":false,"properties":{"before":{"$ref":"#/$defs/Revision"},"through":{"$ref":"#/$defs/Sequence"}},"required":[]},
   list_alert_events_query: {"type":"object","additionalProperties":false,"properties":{"before":{"$ref":"#/$defs/Revision"},"limit":{"default":25,"maximum":50,"minimum":1,"type":"integer"},"origin_node_id":{"$ref":"#/$defs/Id"},"episode_id":{"$ref":"#/$defs/Revision"}},"required":[]},
   list_alerts_query: {"type":"object","additionalProperties":false,"properties":{"state":{"default":"active","enum":["active","recent"],"type":"string"},"after":{"$ref":"#/$defs/AlertCursor"},"limit":{"default":10,"maximum":16,"minimum":1,"type":"integer"}},"required":[]},
+  access_log_query: {"type":"object","additionalProperties":false,"properties":{"source_ip":{"type":"string"},"outcome":{"$ref":"#/$defs/AccessOutcome"},"since_unix_ms":{"$ref":"#/$defs/Counter"},"until_unix_ms":{"$ref":"#/$defs/Counter"}},"required":[]},
   audit_log_query: {"type":"object","additionalProperties":false,"properties":{"resource_id":{"$ref":"#/$defs/Id"},"policy_revision":{"$ref":"#/$defs/Revision"}},"required":[]},
   list_addresses_query: {"type":"object","additionalProperties":false,"properties":{"after":{"$ref":"#/$defs/Id"},"limit":{"default":25,"maximum":50,"minimum":1,"type":"integer"}},"required":[]},
   list_credentials_query: {"type":"object","additionalProperties":false,"properties":{"after":{"$ref":"#/$defs/Id"},"limit":{"default":25,"maximum":50,"minimum":1,"type":"integer"},"user_id":{"$ref":"#/$defs/Id"}},"required":[]},
@@ -1352,6 +1359,7 @@ export const queries = {
   "/alert-episodes": schemas.list_unread_episodes_query.properties,
   "/alert-events": schemas.list_alert_events_query.properties,
   "/alerts": schemas.list_alerts_query.properties,
+  "/logs/access": schemas.access_log_query.properties,
   "/logs/audit": schemas.audit_log_query.properties,
   "/operations-alerts": schemas.list_alerts_query.properties,
   "/proxy/addresses": schemas.list_addresses_query.properties,
@@ -1389,7 +1397,7 @@ export const reads = {
   "/alert-summary": {"method":"GET","status":200,"params":{},"response":"AlertHistorySummary","maxBytes":32768,"query":null},
   "/alerts": {"method":"GET","status":200,"params":{},"response":"AlertPage","maxBytes":32768,"query":"list_alerts_query"},
   "/auth/session": {"method":"GET","status":200,"params":{},"response":"SessionView","query":null},
-  "/logs/access": {"method":"GET","status":200,"params":{},"response":"AccessLogPage","maxBytes":65536,"query":null},
+  "/logs/access": {"method":"GET","status":200,"params":{},"response":"AccessLogPage","maxBytes":65536,"query":"access_log_query"},
   "/logs/audit": {"method":"GET","status":200,"params":{},"response":"AuditLogPage","maxBytes":65536,"query":"audit_log_query"},
   "/node": {"method":"GET","status":200,"params":{},"response":"NodeView","query":null},
   "/notifications/webhook": {"method":"GET","status":200,"params":{},"response":"WebhookStatus","maxBytes":32768,"query":null},

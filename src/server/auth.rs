@@ -23,7 +23,7 @@ impl From<AuthMode> for Source {
 #[derive(Clone, Copy)]
 #[cfg_attr(
     feature = "management",
-    derive(serde::Serialize, utoipa::ToSchema),
+    derive(serde::Serialize, serde::Deserialize, utoipa::ToSchema),
     serde(rename_all = "snake_case"),
     schema(as = AccessProtocol)
 )]

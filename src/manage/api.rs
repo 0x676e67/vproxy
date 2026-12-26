@@ -205,6 +205,7 @@ pub(super) fn run(args: Args) -> io::Result<()> {
     // egress loader can attach programs or any listener can bind.
     let author = Arc::new(super::store::lock(&directory)?);
     let (overview, recovery_key) = super::store::recovery::startup(&directory)?;
+    crate::server::activity::set_node_id(overview.node_id.as_str());
     let (tls, acme, certificate_source, service_tls) = match (
         args.acme
             .prepare(origin.value(), &directory, author.clone())?,

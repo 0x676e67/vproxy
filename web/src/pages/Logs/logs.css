@@ -23,9 +23,18 @@
   white-space: normal;
 }
 
-.log-source-list .ant-select-item-option-content {
-  overflow-wrap: anywhere;
-  white-space: normal;
+.logs-page .log-search-actions {
+  align-self: flex-end;
+}
+
+.logs-page .log-interval {
+  flex-basis: 100%;
+  min-width: 0;
+}
+
+.logs-page .log-date {
+  flex-basis: 18rem;
+  max-width: 21rem;
 }
 
 .logs-page .log-secondary {

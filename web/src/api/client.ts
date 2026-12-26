@@ -543,8 +543,8 @@ export class ManagementClient {
     return value;
   }
 
-  accessLog(signal: AbortSignal) {
-    return this.get("/logs/access", signal);
+  accessLog(query: Query<"/logs/access">, signal: AbortSignal) {
+    return this.get("/logs/access", signal, { query });
   }
 
   auditLog(query: Query<"/logs/audit">, signal: AbortSignal) {
